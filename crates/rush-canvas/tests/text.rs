@@ -17,22 +17,24 @@ impl TextMeasurer for Mock {
             line_gap: 0.0,
         }
     }
-}
 
-impl GlyphSource for Mock {
-    fn for_each_glyph(&self, text: &str, font: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap)) {
-        let s = (font.size * 0.5).round() as u32;
-        let g = GlyphBitmap {
-            width: s,
-            height: s,
-            left: 0,
-            top: -(s as i32),
-            coverage: vec![255; (s * s) as usize],
-            rgba: Vec::new(),
+    fn outlines(&self, text: &str, font: &FontSpec) -> Vec<GlyphOutline> {
+        let s = font.size * 0.5;
+        let square = vec![
+            OutlineSeg::Move([0.0, 0.0]),
+            OutlineSeg::Line([s, 0.0]),
+            OutlineSeg::Line([s, -s]),
+            OutlineSeg::Line([0.0, -s]),
+            OutlineSeg::Close,
+        ];
+        let glyph = |i: usize| GlyphOutline {
+            x: i as f32 * font.size,
+            y: 0.0,
+            char: i as u32,
+            color: None,
+            segs: square.clone(),
         };
-        for (i, _) in text.chars().enumerate() {
-            f(i as f32 * font.size, &g);
-        }
+        (0..text.chars().count()).map(glyph).collect()
     }
 }
 
@@ -95,7 +97,6 @@ fn fill_text_baselines() {
 
 #[test]
 fn fill_text_transforms_and_max_width() {
-    // Escala uniforme: caminho rápido, fonte de 20px.
     let c = draw(|c| c.scale(2.0, 2.0), "A", 10.0, 20.0);
     assert_eq!(ink(&c), Some((20, 30, 30, 40)));
     // maxWidth condensa na horizontal.

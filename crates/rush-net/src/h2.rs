@@ -333,8 +333,11 @@ impl H2Conn {
             }
             fields.push((k, v.clone()));
         }
-        if let Some(b) = body {
-            fields.push(("content-length".into(), b.len().to_string()));
+        // Também sem corpo: há servidor que recusa o POST vazio sem tamanho
+        // (411).
+        if body.is_some() || matches!(method, "POST" | "PUT" | "PATCH") {
+            let n = body.map_or(0, |b| b.len());
+            fields.push(("content-length".into(), n.to_string()));
         }
         // Espera vaga (MAX_CONCURRENT_STREAMS) e aloca o id já com o
         // codificador tomado: o id e o bloco saem em ordem.
@@ -462,23 +465,31 @@ impl H2Conn {
                         nothing: !got,
                     });
                 }
-                if t0.elapsed() >= clock.stall {
-                    // Nada chegou na conexão inteira durante a espera: ela
-                    // está morta (o próximo pedido abre outra).
-                    if st.last_recv == since {
-                        st.dead = Some("parada (sem quadros)".into());
-                        sh.cv.notify_all();
-                    }
+                let waited = t0.elapsed();
+                // Nada chegou na conexão inteira durante a espera: ela está
+                // morta (o próximo pedido abre outra).
+                let silent = waited >= clock.probe && st.last_recv == since;
+                if silent {
+                    st.dead = Some("parada (sem quadros)".into());
+                    sh.cv.notify_all();
+                }
+                if silent || waited >= clock.stall {
                     let got = st.streams.get(&id).is_some_and(|s| s.got_any);
                     return Err(RecvErr {
                         err: clock.timeout_error(),
-                        nothing: !got,
+                        // Depois do prazo inteiro, o lento é o servidor.
+                        nothing: !got && waited < clock.stall,
                     });
                 }
+                let next = if waited < clock.probe {
+                    clock.probe
+                } else {
+                    clock.stall
+                };
                 let wait = clock
                     .wait()
                     .unwrap_or(Duration::from_millis(1))
-                    .min(clock.stall.saturating_sub(t0.elapsed()))
+                    .min(next.saturating_sub(waited))
                     .max(Duration::from_millis(1));
                 st = sh
                     .cv
@@ -495,7 +506,7 @@ impl H2Conn {
                 id,
                 cur: Vec::new(),
                 pos: 0,
-                clock: *clock,
+                clock: clock.body(),
                 finished: false,
             },
         ))

@@ -253,3 +253,27 @@ fn janela_tem_acessores() {
         assert_eq!(t.eval(src), want, "{src}");
     }
 }
+
+/// O ponteiro parado sobre uma página que muda troca de elemento, mas não se
+/// mexeu: nada de `mousemove`.
+#[test]
+fn a_still_pointer_does_not_move() {
+    let mut t = Tab::new(
+        "<style>body{margin:0}div{height:20px}</style><div id=a></div><div id=b></div>\
+         <script>var log = [];\
+         for (const k of ['pointermove', 'mousemove', 'mouseover'])\
+           addEventListener(k, e => log.push(k + ' ' + e.target.id));</script>",
+    );
+    t.settle();
+    t.eval("b.getBoundingClientRect().top");
+    t.web.mouse_move(&mut t.page, 5.0, 10.0);
+    assert_eq!(
+        t.eval("log.splice(0).join()"),
+        "mouseover a,pointermove a,mousemove a"
+    );
+    t.eval("a.style.display = 'none'; b.getBoundingClientRect().top");
+    t.web.mouse_move(&mut t.page, 5.0, 10.0);
+    assert_eq!(t.eval("log.splice(0).join()"), "mouseover b");
+    t.web.mouse_move(&mut t.page, 6.0, 10.0);
+    assert_eq!(t.eval("log.splice(0).join()"), "pointermove b,mousemove b");
+}

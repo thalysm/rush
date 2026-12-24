@@ -360,6 +360,46 @@ pixel 300 90
 }
 
 #[test]
+fn lazy_frames_open_when_they_get_near() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            concat!(
+                "<!doctype html><body style='margin:0;height:20000px'>",
+                title_log!(),
+                "<iframe loading=lazy src='@B/f?perto'></iframe>
+                 <iframe loading=lazy src='@B/f?meio' style='position:absolute;top:6000px'></iframe>
+                 <iframe loading=lazy src='@B/f?longe' style='position:absolute;top:15000px'></iframe>
+                 <iframe loading=lazy src='@B/f?solto' style='position:absolute;top:18000px' id=solto></iframe>
+                 <script>onmessage=function(e){L('q:'+e.data);if(e.data==='?meio')solto.loading='eager'}</script>"
+            ),
+        ),
+        (
+            "/f",
+            "",
+            "<script>parent.postMessage(location.search,'*')</script>",
+        ),
+    ]);
+    let out = drive(
+        "lazy",
+        &format!("http://{host}/"),
+        "until q:?perto
+wait 500
+title
+wheel 5500
+until q:?meio
+until q:?solto
+wait 300
+title
+",
+    );
+    let titles: Vec<&str> = out.lines().filter(|l| l.starts_with("título")).collect();
+    assert!(!titles[0].contains("meio"), "{out}");
+    assert!(!titles[1].contains("longe"), "{out}");
+}
+
+#[test]
 fn embedding_rules_are_enforced() {
     let ok = "<body><script>parent.postMessage('ok'+location.search,'*')</script>";
     let pages: Vec<(&'static str, &'static str, &'static str)> = vec![
