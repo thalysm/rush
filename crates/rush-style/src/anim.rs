@@ -105,11 +105,9 @@ fn hover_compound<'a>(c: &'a rush_css::Compound, out: &mut Vec<&'a rush_css::Com
 }
 
 /// Os compostos com `:hover` das folhas de um shadow root e, à parte, os dos
-/// argumentos de `::slotted()`.
-pub(crate) fn shadow_hover_compounds(
-    sheets: &[Stylesheet],
-) -> (Vec<rush_css::Compound>, Vec<rush_css::Compound>) {
-    let (mut own, mut slotted) = (Vec::new(), Vec::new());
+/// argumentos de `::slotted()` e o que vem depois de `::part()`.
+pub(crate) fn shadow_hover_compounds(sheets: &[Stylesheet]) -> [Vec<rush_css::Compound>; 3] {
+    let (mut own, mut slotted, mut part) = (Vec::new(), Vec::new(), Vec::new());
     for sel in sheets
         .iter()
         .flat_map(|s| s.rules.iter())
@@ -118,6 +116,9 @@ pub(crate) fn shadow_hover_compounds(
         hover_walk(sel, &mut own);
         for c in &sel.subject().slotted {
             hover_compound(c, &mut slotted);
+        }
+        if let Some(p) = &sel.subject().part {
+            hover_compound(&p.state, &mut part);
         }
     }
     let uniq = |list: Vec<&rush_css::Compound>| {
@@ -129,7 +130,7 @@ pub(crate) fn shadow_hover_compounds(
         }
         out
     };
-    (uniq(own), uniq(slotted))
+    [own, slotted, part].map(uniq)
 }
 
 /// Elementos cujo `:hover` muda algo pelas folhas dos shadow roots: os de
@@ -145,7 +146,7 @@ pub fn shadow_hover_sensitive(doc: &Document, memo: &crate::StyleMemo) -> Vec<No
             doc.element(n).is_some() && list.iter().any(|c| crate::match_compound(doc, c, n))
         };
         if !sh.hover.is_empty() {
-            crate::with_host(host, || {
+            crate::with_host(Some(host), || {
                 out.extend(doc.descendants(*root).filter(|&n| hit(&sh.hover, n)));
                 let host_rule =
                     |c: &rush_css::Compound| c.wants_host() && crate::match_compound(doc, c, host);
@@ -156,6 +157,20 @@ pub fn shadow_hover_sensitive(doc: &Document, memo: &crate::StyleMemo) -> Vec<No
         }
         if !sh.slotted_hover.is_empty() {
             out.extend(doc.children(host).filter(|&n| hit(&sh.slotted_hover, n)));
+        }
+    }
+    let parts: Vec<&rush_css::Compound> = memo
+        .roots
+        .values()
+        .chain(&memo.parts)
+        .flat_map(|s| &s.part_hover)
+        .collect();
+    if !parts.is_empty() {
+        for root in doc.shadows().values() {
+            out.extend(doc.descendants(*root).filter(|&n| {
+                doc.element(n).is_some_and(|e| e.attr("part").is_some())
+                    && parts.iter().any(|c| crate::match_compound(doc, c, n))
+            }));
         }
     }
     HOVER_ALL.with(|a| a.set(false));

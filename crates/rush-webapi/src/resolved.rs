@@ -192,9 +192,9 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
             let layer = i64::from(r.layer);
             // De fora para dentro; com `!important`, ao contrário.
             let (origin, layer) = if d.important {
-                (OWN + r.depth, -layer)
+                (OWN.saturating_add_signed(r.depth), -layer)
             } else {
-                (OWN - r.depth, layer)
+                (OWN.saturating_add_signed(-r.depth), layer)
             };
             let order = u64::from(r.order);
             let rank = (d.important, origin, layer, r.specificity, order, di);

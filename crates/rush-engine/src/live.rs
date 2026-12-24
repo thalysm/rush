@@ -4027,6 +4027,97 @@ mod tests {
         assert!(l.stats.restyles > 100);
     }
 
+    /// Estados de campos, idioma, direção e `::part()`: refazer só o que
+    /// mudou dá o mesmo que a cascata inteira.
+    #[test]
+    fn states_restyle_like_the_full_cascade() {
+        let css = "input:valid{width:10px} input:invalid{width:11px} input:user-invalid{top:1px}\
+            form:invalid{height:1px} form:valid > p{height:2px} fieldset:invalid b{left:1px}\
+            form:has(:invalid) i{left:2px} input:invalid + b{right:1px} :indeterminate{right:2px}\
+            input:default{bottom:1px} b:lang(pt){margin-top:1px} :lang(en) > i{margin-top:2px}\
+            i:dir(rtl){margin-left:3px} x-a:not(:defined){padding-top:1px} x-a:defined b{padding-top:2px}\
+            x-a::part(k){padding-left:3px} form:invalid x-a::part(k){padding-left:4px}\
+            .z::part(k m):lang(pt){padding-right:5px} section::part(ext){padding-right:6px}";
+        let html = format!(
+            "<style>{css}</style><body><div id=r><form id=f><p><b>x</b></p>\
+             <fieldset><input id=t required><b>x</b><i>y</i></fieldset>\
+             <input id=n type=number min=3 value=1><b>x</b><input id=c type=checkbox required>\
+             <input id=p name=g type=radio><input id=q name=g type=radio required checked>\
+             <x-a id=a class=z><template shadowrootmode=open><b part=k>x</b><i part='k m'>y</i>\
+             <section exportparts='k: ext'><template shadowrootmode=open><b part=k>x</b></template>\
+             </section></template><b>z</b></x-a></form><p lang=en><i>a</i><b>b</b></p></div>"
+        );
+        let mut p = page(&html);
+        let root = el(&p, "r");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut seed = 7u32;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        let mut mark = p.doc.journal_pos();
+        let [t, n, c, a] = ["t", "n", "c", "a"].map(|k| el(&p, k));
+        let radios = ["p", "q"].map(|k| el(&p, k));
+        for step in 0..400 {
+            let all: Vec<NodeId> = p
+                .doc
+                .deep_nodes()
+                .into_iter()
+                .filter(|&x| x != root && p.doc.element(x).is_some())
+                .collect();
+            let any = all[4 + rnd(all.len() - 4)];
+            let mut set = |n: NodeId, k: &str, vals: &[&str]| match vals[rnd(vals.len())] {
+                "-" => {
+                    p.doc.remove_attr(n, k);
+                }
+                v => p.doc.set_attr(n, k, v),
+            };
+            match step % 13 {
+                0 => set(t, "value", &["", "a", "-"]),
+                1 => set(n, "value", &["1", "3", "x", ""]),
+                2 => set(t, "required", &["", "-"]),
+                3 => set(any, "lang", &["pt", "en-US", "-"]),
+                4 => set(any, "dir", &["rtl", "ltr", "-"]),
+                5 => set(any, "part", &["k", "k m", "-"]),
+                6 => set(a, "class", &["z", "-"]),
+                7 => set(n, "disabled", &["", "-"]),
+                8 => {
+                    let on = rnd(2) == 0;
+                    p.doc.set_on(c, Some(on));
+                }
+                9 => {
+                    let (at, on) = (radios[rnd(2)], rnd(3) == 0);
+                    p.doc.set_on(at, Some(on));
+                    radios.iter().for_each(|&r| p.doc.touch_control(r));
+                }
+                10 => p
+                    .doc
+                    .set_control([t, n, c][rnd(3)], 1 << rnd(4), rnd(2) == 0),
+                11 if step > 200 => p.doc.define("x-a"),
+                _ => set(c, "type", &["checkbox", "text"]),
+            }
+            let log: Vec<_> = p.doc.changes_since(mark).unwrap().to_vec();
+            mark = p.doc.journal_pos();
+            for ch in log {
+                match ch {
+                    rush_dom::Change::Attr { node, detail, .. } => {
+                        l.invalidate_change(&p, node, detail.as_deref())
+                    }
+                    rush_dom::Change::Subtree(n) => l.invalidate_subtree(&p, n),
+                    rush_dom::Change::Children(n) => l.invalidate_children(&p, n),
+                    rush_dom::Change::Full => l.invalidate_dom(),
+                }
+            }
+            l.frame(&p, step as f64, view, &Mono);
+            let want = rush_style::compute_styles(&p.doc, &p.sheets, &ctx(400.0, 300.0));
+            for x in p.doc.deep_nodes() {
+                let e = p.doc.element(x);
+                assert_eq!(l.styles().get(x), want.get(x), "passo {step}: {e:?}");
+            }
+        }
+    }
+
     #[test]
     fn width_animation_takes_slow_path() {
         let p = page(

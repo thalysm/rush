@@ -286,6 +286,13 @@ pub struct Document {
     /// Caixas marcadas e opções escolhidas depois de carregar, quando já não
     /// seguem o atributo (ver [`Document::is_on`]).
     picked: NodeMap<bool>,
+    /// Estados dos campos que não estão nos atributos.
+    controls: NodeMap<Control>,
+    /// O atributo `value` guarda o valor atual de um `<input>`; aqui fica o
+    /// de fábrica dos que já mudaram (`None`: não havia atributo).
+    factory: NodeMap<Option<Box<str>>>,
+    /// Componentes registrados (`customElements.define`).
+    defined: std::collections::HashSet<Box<str>>,
     /// Elemento do `#fragmento` do endereço (`:target`).
     target: Option<NodeId>,
     /// Diário das últimas mudanças (ver [`Document::changes_since`]).
@@ -305,6 +312,27 @@ fn on_attr(tag: &str) -> &'static str {
         "selected"
     } else {
         "checked"
+    }
+}
+
+/// Estados de um campo que nem os atributos nem [`Document::is_on`] dizem.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Control(u8);
+
+impl Control {
+    /// `setCustomValidity()` com um texto.
+    pub const CUSTOM_ERROR: u8 = 1;
+    /// O valor veio da pessoa, e não da página.
+    pub const TYPED: u8 = 1 << 1;
+    /// A pessoa terminou de mexer nele, ou tentou enviar o formulário.
+    pub const TOUCHED: u8 = 1 << 2;
+    /// `indeterminate = true`.
+    pub const INDETERMINATE: u8 = 1 << 3;
+    /// Componente que participa de formulários (`formAssociated`).
+    pub const FIELD: u8 = 1 << 4;
+
+    pub fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
     }
 }
 
@@ -473,6 +501,9 @@ impl Document {
             template_owners: Default::default(),
             specials: Default::default(),
             picked: Default::default(),
+            controls: Default::default(),
+            factory: Default::default(),
+            defined: Default::default(),
             target: None,
             journal: Vec::new(),
             journal_base: 0,
@@ -505,6 +536,9 @@ impl Document {
             template_owners: self.template_owners.clone(),
             specials: self.specials.clone(),
             picked: self.picked.clone(),
+            controls: self.controls.clone(),
+            factory: self.factory.clone(),
+            defined: self.defined.clone(),
             target: self.target,
             journal: Vec::new(),
             journal_base: self.journal_base + self.journal.len() as u64,
@@ -591,16 +625,97 @@ impl Document {
             None => self.picked.remove(&id),
         };
         if self.is_on(id) != before {
-            self.epoch += 1;
-            self.log(Change::Attr {
-                node: id,
-                style: false,
-                detail: Some(Box::new(AttrChange {
-                    name: name.into(),
-                    tokens: Vec::new(),
-                })),
-            });
+            self.log_state(id, name);
         }
+    }
+
+    /// Anota no diário um estado que os seletores veem e que não é atributo.
+    fn log_state(&mut self, node: NodeId, name: &str) {
+        self.epoch += 1;
+        self.log(Change::Attr {
+            node,
+            style: false,
+            detail: Some(Box::new(AttrChange {
+                name: name.into(),
+                tokens: Vec::new(),
+            })),
+        });
+    }
+
+    pub fn control(&self, id: NodeId) -> Control {
+        self.controls.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Liga ou desliga estados de [`Control`].
+    pub fn set_control(&mut self, id: NodeId, flags: u8, on: bool) {
+        let old = self.control(id);
+        let new = Control(if on { old.0 | flags } else { old.0 & !flags });
+        if new != old {
+            self.controls.insert(id, new);
+            self.log_state(id, ":control");
+        }
+    }
+
+    /// Algo fora de `id` (os outros rádios do grupo) mudou o que ele casa.
+    pub fn touch_control(&mut self, id: NodeId) {
+        self.log_state(id, ":control");
+    }
+
+    /// Guarda o valor de fábrica, antes da primeira mudança do `value`.
+    pub fn keep_default(&mut self, id: NodeId) {
+        if !self.factory.contains_key(&id) {
+            let v = self.element(id).and_then(|e| e.attr("value"));
+            let v = v.map(Box::from);
+            self.factory.insert(id, v);
+        }
+    }
+
+    /// O valor do campo já é outro que não o do atributo do HTML.
+    pub fn is_dirty(&self, id: NodeId) -> bool {
+        self.factory.contains_key(&id)
+    }
+
+    /// `defaultValue` de um `<input>`.
+    pub fn default_value(&self, id: NodeId) -> Option<&str> {
+        match self.factory.get(&id) {
+            Some(v) => v.as_deref(),
+            None => self.element(id).and_then(|e| e.attr("value")),
+        }
+    }
+
+    /// Troca o valor de fábrica de um campo já mudado; `false` se ele ainda
+    /// é o do atributo.
+    pub fn set_default_value(&mut self, id: NodeId, v: &str) -> bool {
+        let slot = self.factory.get_mut(&id);
+        slot.map(|d| *d = Some(v.into())).is_some()
+    }
+
+    /// O campo volta a seguir o atributo (`form.reset()`); devolve o valor
+    /// de fábrica, se ele tinha mudado.
+    pub fn take_default(&mut self, id: NodeId) -> Option<Option<Box<str>>> {
+        self.factory.remove(&id)
+    }
+
+    /// O componente `name` foi registrado: os elementos dele passam a casar
+    /// `:defined`.
+    pub fn define(&mut self, name: &str) {
+        if self.defined.insert(name.into()) {
+            let of: Vec<NodeId> = self
+                .deep_nodes()
+                .into_iter()
+                .filter(|&n| self.is_tag(n, name))
+                .collect();
+            for n in of {
+                self.log_state(n, ":defined");
+            }
+        }
+    }
+
+    /// `:defined`: tudo, menos o componente sem registro.
+    pub fn is_defined(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|e| {
+            e.ns != Ns::Html || !e.tag.contains('-') || self.defined.contains(&e.tag)
+        })
     }
 
     /// Elemento que `:target` casa.
@@ -613,16 +728,8 @@ impl Document {
         if old == id {
             return;
         }
-        self.epoch += 1;
         for node in [old, id].into_iter().flatten() {
-            self.log(Change::Attr {
-                node,
-                style: false,
-                detail: Some(Box::new(AttrChange {
-                    name: ":target".into(),
-                    tokens: Vec::new(),
-                })),
-            });
+            self.log_state(node, ":target");
         }
     }
 
@@ -921,6 +1028,8 @@ impl Document {
         while let Some(n) = stack.pop() {
             stack.extend(self.children(n));
             self.picked.remove(&n);
+            self.controls.remove(&n);
+            self.factory.remove(&n);
             if self.target == Some(n) {
                 self.target = None;
             }

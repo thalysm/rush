@@ -98,11 +98,62 @@ pub enum Pseudo {
     Fullscreen,
     /// `:target`: o elemento do `#fragmento` do endereço.
     Target,
-    /// Sempre casa (`:defined`, `:scope` fora de `:has`).
-    Always,
+    /// `:defined`: o componente já foi registrado (o que não é componente
+    /// sempre está).
+    Defined,
+    /// `:valid` / `:invalid` (o booleano é "válido").
+    Valid(bool),
+    /// `:user-valid` / `:user-invalid`: só depois que a pessoa mexeu.
+    UserValid(bool),
+    /// `:indeterminate`.
+    Indeterminate,
+    /// `:default`.
+    Default,
+    /// `:lang()`: faixas de idioma.
+    Lang(Vec<Box<str>>),
+    /// `:dir()`: `ltr`, `rtl` ou um nome futuro, que não casa.
+    Dir(Box<str>),
     /// Válido, mas nunca casa: o que o Rush ainda não tem (`:autofill`) ou
     /// não revela (`:visited`). Com o nome, sem os dois-pontos.
     Never(Box<str>),
+}
+
+impl Pseudo {
+    /// Depende da posição entre os irmãos ou dos filhos.
+    pub fn structural(&self) -> bool {
+        matches!(
+            self,
+            Pseudo::FirstChild
+                | Pseudo::LastChild
+                | Pseudo::OnlyChild
+                | Pseudo::FirstOfType
+                | Pseudo::LastOfType
+                | Pseudo::NthChild { .. }
+                | Pseudo::Nth(_)
+                | Pseudo::Empty
+        )
+    }
+}
+
+/// O que `::part()` pede de quem está dentro do shadow root.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// Todas elas, em qualquer ordem.
+    pub names: Vec<Box<str>>,
+    /// As pseudo-classes e o pseudo-elemento que vêm depois.
+    pub state: Compound,
+}
+
+fn langs_css(l: &[Box<str>]) -> String {
+    let one = |l: &str| {
+        let plain = l.starts_with(|c: char| c.is_ascii_alphabetic())
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        match plain {
+            true => l.to_string(),
+            false => format!("\"{l}\""),
+        }
+    };
+    l.iter().map(|l| one(l)).collect::<Vec<_>>().join(", ")
 }
 
 /// Argumentos das pseudo-classes `:nth-*`.
@@ -157,6 +208,9 @@ pub enum PseudoElement {
     /// `::slotted(x)`: os nós que o `<slot>` recebeu e casam
     /// [`Compound::slotted`].
     Slotted,
+    /// `::part(x)`: elementos do shadow root do host que têm a parte `x`
+    /// ([`Compound::part`]).
+    Part,
     /// Outros (`::-webkit-scrollbar-thumb`...): reconhecidos, nunca gerados.
     Other,
 }
@@ -213,12 +267,14 @@ pub struct Compound {
     pub pseudo_element: Option<PseudoElement>,
     /// Argumento de `::slotted()`.
     pub slotted: Vec<Compound>,
+    pub part: Option<Box<Part>>,
 }
 
 impl Compound {
     fn honored(&self) -> bool {
         self.pseudo_element != Some(PseudoElement::Other)
             && self.slotted.iter().all(Compound::honored)
+            && self.part.iter().all(|p| p.state.honored())
             && self.pseudos.iter().all(|p| match p {
                 Pseudo::Never(name) => &**name == "visited",
                 Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::HostContext(l) => {
@@ -444,7 +500,15 @@ impl Compound {
                 Pseudo::PopoverOpen => ":popover-open".into(),
                 Pseudo::Modal => ":modal".into(),
                 Pseudo::Fullscreen => ":fullscreen".into(),
-                Pseudo::Always => String::new(),
+                Pseudo::Defined => ":defined".into(),
+                Pseudo::Valid(true) => ":valid".into(),
+                Pseudo::Valid(false) => ":invalid".into(),
+                Pseudo::UserValid(true) => ":user-valid".into(),
+                Pseudo::UserValid(false) => ":user-invalid".into(),
+                Pseudo::Indeterminate => ":indeterminate".into(),
+                Pseudo::Default => ":default".into(),
+                Pseudo::Lang(l) => format!(":lang({})", langs_css(l)),
+                Pseudo::Dir(d) => format!(":dir({d})"),
                 Pseudo::Scope => ":scope".into(),
                 Pseudo::Host(None) => ":host".into(),
                 Pseudo::Host(Some(l)) => format!(":host({})", compounds_css(l)),
@@ -473,10 +537,17 @@ impl Compound {
                 PseudoElement::MeterBar => "::-webkit-meter-bar",
                 PseudoElement::MeterValue => "::-webkit-meter-optimum-value",
                 PseudoElement::Slotted => "::slotted",
+                PseudoElement::Part => "::part",
                 PseudoElement::Other => "::-pseudo",
             });
             if pe == PseudoElement::Slotted {
                 out.push_str(&format!("({})", compounds_css(&self.slotted)));
+            }
+            if let Some(p) = &self.part {
+                out.push_str(&format!("({})", p.names.join(" ")));
+                if p.state != Compound::default() {
+                    p.state.write_css(out);
+                }
             }
         }
         if out.len() == start {
@@ -493,6 +564,12 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
         a += best.0;
         b += best.1;
         t += best.2;
+    }
+    if let Some(p) = &c.part {
+        let inner = spec_of(&p.state);
+        a += inner.0;
+        b += inner.1;
+        t += inner.2;
     }
     for p in &c.pseudos {
         match p {
@@ -521,7 +598,6 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
                 b += 1 + ((best >> 10) & 1023);
                 t += best & 1023;
             }
-            Pseudo::Always => {}
             Pseudo::Host(Some(list)) | Pseudo::HostContext(list) => {
                 let best = list.iter().map(spec_of).max().unwrap_or((0, 0, 0));
                 a += best.0;
@@ -717,6 +793,15 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                         if element && f.eq_ignore_ascii_case("slotted") {
                             c.slotted = compound_list(args)?;
                             c.pseudo_element = Some(PseudoElement::Slotted);
+                        } else if element && &**f == "part" {
+                            if c.pseudo_element.is_some() {
+                                return None;
+                            }
+                            let (part, used) = parse_part(args, &t[t.len().min(close + 1)..])?;
+                            c.part = Some(Box::new(part));
+                            c.pseudo_element = Some(PseudoElement::Part);
+                            i = t.len().min(close + 1) + used;
+                            break;
                         } else if element {
                             if !ELEMENT_FUNCTIONS.contains(&&**f) {
                                 return None;
@@ -734,6 +819,32 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
         }
     }
     Some((c, i))
+}
+
+/// `::part(a b)` e o que vem colado depois (`:hover`, `::before`).
+fn parse_part(args: &[Token], after: &[Token]) -> Option<(Part, usize)> {
+    let mut names = Vec::new();
+    for t in args {
+        match t {
+            Token::Ident(n) => names.push(n.clone()),
+            Token::Whitespace => {}
+            _ => return None,
+        }
+    }
+    let (state, used) = match after.first() {
+        Some(Token::Colon) => parse_compound(after)?,
+        _ => (Compound::default(), 0),
+    };
+    // Só estados: a parte não mostra a estrutura de onde está.
+    let shape = !state.classes.is_empty()
+        || !state.attrs.is_empty()
+        || state.id.is_some()
+        || matches!(
+            state.pseudo_element,
+            Some(PseudoElement::Part | PseudoElement::Slotted)
+        )
+        || state.pseudos.iter().any(Pseudo::structural);
+    (!names.is_empty() && !shape).then_some((Part { names, state }, used))
 }
 
 /// Onde fecha o parêntese aberto logo antes de `from`.
@@ -756,7 +867,6 @@ pub(crate) fn matching_paren(t: &[Token], from: usize) -> Option<usize> {
 
 /// Pseudo-elementos com argumento que o Rush reconhece e não gera.
 const ELEMENT_FUNCTIONS: &[&str] = &[
-    "part",
     "highlight",
     "cue",
     "picker",
@@ -773,12 +883,6 @@ const NEVER: &[&str] = &[
     "visited",
     "autofill",
     "-webkit-autofill",
-    "valid",
-    "invalid",
-    "user-valid",
-    "user-invalid",
-    "indeterminate",
-    "default",
     "open",
     "playing",
     "paused",
@@ -840,7 +944,13 @@ fn simple_pseudo(name: &str) -> Option<Pseudo> {
         "popover-open" => Pseudo::PopoverOpen,
         "modal" => Pseudo::Modal,
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
-        "defined" => Pseudo::Always,
+        "defined" => Pseudo::Defined,
+        "valid" => Pseudo::Valid(true),
+        "invalid" => Pseudo::Valid(false),
+        "user-valid" => Pseudo::UserValid(true),
+        "user-invalid" => Pseudo::UserValid(false),
+        "indeterminate" => Pseudo::Indeterminate,
+        "default" => Pseudo::Default,
         "scope" => Pseudo::Scope,
         "host" => Pseudo::Host(None),
         "only-of-type" => Pseudo::Nth(Box::new(Nth {
@@ -933,9 +1043,23 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
             }
             Pseudo::Has(list)
         }
-        "lang" | "dir" | "state" | "active-view-transition-type" => {
-            Pseudo::Never(format!("{name}()").into())
+        "lang" => {
+            let one = |p: &[Token]| match trim_ws(p) {
+                [Token::Ident(l) | Token::Str(l)] => Some(l.clone()),
+                // `*-CH` sem aspas.
+                [Token::Delim('*')] => Some("*".into()),
+                [Token::Delim('*'), Token::Ident(l)] if l.starts_with('-') => {
+                    Some(format!("*{l}").into())
+                }
+                _ => None,
+            };
+            Pseudo::Lang(split_commas(args).map(one).collect::<Option<_>>()?)
         }
+        "dir" => match trim_ws(args) {
+            [Token::Ident(d)] => Pseudo::Dir(d.to_ascii_lowercase().into()),
+            _ => return None,
+        },
+        "state" | "active-view-transition-type" => Pseudo::Never(format!("{name}()").into()),
         _ => return None,
     })
 }

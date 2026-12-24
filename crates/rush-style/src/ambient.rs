@@ -15,6 +15,8 @@ pub(crate) struct Ambient {
     hover: (Vec<NodeId>, bool),
     state: crate::state::Snapshot,
     units: Vec<(FontSpec, FontUnits)>,
+    checks: Option<crate::validity::Checks>,
+    drafts: crate::fields::DraftList,
 }
 
 impl Ambient {
@@ -29,6 +31,8 @@ impl Ambient {
             hover: crate::anim::hover_state(),
             state: crate::state::snapshot(),
             units: crate::units::export_units(),
+            checks: crate::validity::checks(),
+            drafts: crate::fields::export_drafts(),
         }
     }
 
@@ -45,5 +49,7 @@ impl Ambient {
         crate::anim::set_hover_state(&self.hover);
         crate::state::restore(&self.state);
         crate::units::import_units(&self.units);
+        crate::validity::restore_checks(self.checks);
+        crate::fields::import_drafts(&self.drafts);
     }
 }

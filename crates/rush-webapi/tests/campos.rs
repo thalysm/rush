@@ -683,3 +683,80 @@ fn only_what_can_have_focus_gets_it() {
     t.js("host.attachShadow({mode: 'open', delegatesFocus: true}).innerHTML = '<b>x</b><input id=i>'");
     assert_eq!(t.js("at(host) + host.shadowRoot.activeElement.id"), "hosti");
 }
+
+/// Os `id` que casam `sel`.
+fn hits(t: &mut T, sel: &str) -> String {
+    t.js(&format!(
+        "Array.from(document.querySelectorAll('{sel}'), e => e.id).join()"
+    ))
+}
+
+#[test]
+fn field_states_match_selectors() {
+    let mut t = T::new(
+        "<style>input:invalid { color: rgb(255, 0, 0) } form:valid { color: rgb(0, 128, 0) }
+         input:user-invalid { outline-width: 3px; outline-style: solid }</style>
+         <form id=f><fieldset id=s><input id=a required><input id=m type=email value=x>
+         <input id=n type=number min=3 value=1><input id=p pattern=[0-9]+ value=a>
+         <input id=o value=x disabled required></fieldset>
+         <input id=c type=checkbox checked><input id=r type=radio name=g><button id=b>ok</button>
+         <button id=b2>ok</button></form><progress id=g></progress>",
+    );
+    assert_eq!(hits(&mut t, ":invalid"), "f,s,a,m,n,p");
+    assert_eq!(hits(&mut t, "input:valid, button:valid"), "c,r,b,b2");
+    assert_eq!(hits(&mut t, ":indeterminate"), "r,g");
+    assert_eq!(hits(&mut t, ":default"), "c,b");
+    assert_eq!(hits(&mut t, ":user-invalid"), "");
+    assert_eq!(t.js("getComputedStyle(a).color"), "rgb(255, 0, 0)");
+    t.js("a.value = 'z'; m.value = 'a@b.co'; n.value = 4; p.value = '12'; c.indeterminate = true");
+    assert_eq!(hits(&mut t, ":invalid"), "");
+    assert_eq!(hits(&mut t, ":indeterminate"), "c,r,g");
+    assert_eq!(t.js("getComputedStyle(a).color"), "rgb(0, 0, 0)");
+    assert_eq!(t.js("getComputedStyle(f).color"), "rgb(0, 128, 0)");
+    assert_eq!(
+        t.js("a.setCustomValidity('x'); [a.matches(':invalid'), a.validity.customError, a.validationMessage].join()"),
+        "true,true,x"
+    );
+    // Só depois de tentar enviar os erros são da pessoa.
+    t.js("a.setCustomValidity(''); a.value = ''; b.click()");
+    assert_eq!(hits(&mut t, ":user-invalid"), "a");
+    assert_eq!(t.js("getComputedStyle(a).outlineWidth"), "3px");
+    t.js("f.reset()");
+    assert_eq!(hits(&mut t, ":user-invalid"), "");
+    // `minlength` só pesa no que a pessoa digitou, e o erro só aparece
+    // quando ela sai do campo.
+    t.js("a.minLength = 3; a.value = 'x'");
+    assert_eq!(t.js("a.matches(':valid')"), "true");
+    t.js("a.value = ''; a.focus()");
+    t.kind("ab");
+    assert_eq!(
+        t.js("[a.matches(':invalid'), a.matches(':user-invalid')].join()"),
+        "true,false"
+    );
+    t.js("a.blur()");
+    assert_eq!(
+        t.js("[a.validity.tooShort, a.matches(':user-invalid')].join()"),
+        "true,true"
+    );
+}
+
+#[test]
+fn language_direction_definition_and_parts() {
+    let mut t = T::new(
+        "<style>x-a::part(k) { color: rgb(255, 0, 0) } x-a::part(k):hover { color: rgb(0, 0, 255) }
+         x-a:defined { top: 1px }</style><p id=a lang=pt-BR><b id=b>x</b><i id=i lang=en>y</i></p>
+         <div id=d dir=rtl><b id=e>x</b><input id=j dir=ltr></div><x-a id=x></x-a>",
+    );
+    assert_eq!(hits(&mut t, "body :lang(pt)"), "a,b");
+    assert_eq!(hits(&mut t, "body :lang(\\\"en-US\\\", en)"), "i");
+    assert_eq!(hits(&mut t, "body :dir(rtl)"), "d,e");
+    assert_eq!(hits(&mut t, "x-a:not(:defined)"), "x");
+    t.js("x.attachShadow({ mode: 'open' }).innerHTML = '<b part=\"k z\">x</b>'");
+    let color = "getComputedStyle(x.shadowRoot.firstChild).color";
+    assert_eq!(t.js(color), "rgb(255, 0, 0)");
+    t.js("x.shadowRoot.firstChild.setAttribute('part', 'z')");
+    assert_eq!(t.js(color), "rgb(0, 0, 0)");
+    t.js("customElements.define('x-a', class extends HTMLElement {})");
+    assert_eq!(hits(&mut t, "x-a:defined"), "x");
+    assert_eq!(t.js("CSS.supports('selector(a::part(b))')"), "true");
+}

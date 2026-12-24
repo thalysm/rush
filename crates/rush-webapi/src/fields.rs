@@ -883,7 +883,7 @@ pub(crate) fn bad_input(s: &State, id: NodeId) -> bool {
         None => {
             &*e.tag == "input"
                 && input_type(s, id) == "number"
-                && s.defaults.contains_key(&id)
+                && s.doc.is_dirty(id)
                 && !raw.is_empty()
                 && number::parse(raw).is_none()
         }
@@ -942,21 +942,13 @@ pub(crate) fn note_default(s: &mut State, id: NodeId) {
     let own = s.doc.is_tag(id, "input")
         && (dom::is_text_input_type(&input_type(s, id))
             || matches!(&*input_type(s, id), "color" | "range"));
-    if own && !s.defaults.contains_key(&id) {
-        let v = s.doc.element(id).and_then(|e| e.attr("value"));
-        let v = v.map(str::to_string);
-        s.defaults.insert(id, v);
+    if own {
+        s.doc.keep_default(id);
     }
 }
 
 pub(crate) fn default_of(s: &State, id: NodeId) -> String {
-    match s.defaults.get(&id) {
-        Some(v) => v.clone().unwrap_or_default(),
-        None => {
-            let e = s.doc.element(id);
-            e.and_then(|e| e.attr("value")).unwrap_or("").to_string()
-        }
-    }
+    s.doc.default_value(id).unwrap_or("").to_string()
 }
 
 /// O JS trocou o valor: o que estava pela metade não vale mais.
@@ -1092,6 +1084,52 @@ pub(crate) fn js_bad_input(rt: &mut Runtime, _: Value, args: &[Value]) -> Result
     Ok(Value::Bool(with(|s| bad_input(s, id))))
 }
 
+/// `N.validity(el)`: os problemas do campo, um bit por membro de
+/// `ValidityState`, na ordem de `VALIDITY`.
+pub(crate) fn js_validity(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = dom::node_arg(rt, args, 0)?;
+    let bits = with(|s| {
+        shown::set_drafts(s.drafts.clone());
+        rush_style::validity::problems(&s.doc, id)
+    });
+    Ok(Value::Number(bits.into()))
+}
+
+pub(crate) fn js_will_validate(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = dom::node_arg(rt, args, 0)?;
+    let yes = with(|s| rush_style::validity::will_validate(&s.doc, id));
+    Ok(Value::Bool(yes))
+}
+
+/// `N.hasControl(el, estado)` e `N.setControl(el, estado, ligado)`: ver
+/// `rush_dom::Control`.
+pub(crate) fn js_has_control(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = dom::node_arg(rt, args, 0)?;
+    let flag = control_flag(args);
+    Ok(Value::Bool(with(|s| s.doc.control(id).has(flag))))
+}
+
+pub(crate) fn js_set_control(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = dom::node_arg(rt, args, 0)?;
+    let flag = control_flag(args);
+    let on = matches!(args.get(2), Some(Value::Bool(true)));
+    with(|s| s.doc.set_control(id, flag, on));
+    Ok(Value::Undefined)
+}
+
+fn control_flag(args: &[Value]) -> u8 {
+    match args.get(1) {
+        Some(Value::Number(n)) => *n as u8,
+        _ => 0,
+    }
+}
+
+/// As conferências que os campos pedem ao motor de JS e à rede.
+pub(crate) const CHECKS: rush_style::validity::Checks = rush_style::validity::Checks {
+    pattern: rush_js::pattern_matches,
+    url: |s| crate::url::Url::parse(s).is_some(),
+};
+
 pub(crate) fn js_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
     let id = dom::node_arg(rt, args, 0)?;
     let v = with(|s| default_of(s, id));
@@ -1102,10 +1140,7 @@ pub(crate) fn js_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<V
 pub(crate) fn js_set_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
     let id = dom::node_arg(rt, args, 0)?;
     let v = dom::str_arg(rt, args, 1)?;
-    let dirty = with(|s| {
-        let slot = s.defaults.get_mut(&id);
-        slot.map(|d| *d = Some(v.clone())).is_some()
-    });
+    let dirty = with(|s| s.doc.set_default_value(id, &v));
     if !dirty {
         dom::set_attr(rt, id, "value", &v);
     }

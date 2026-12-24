@@ -368,6 +368,27 @@ impl Features {
     }
 }
 
+/// O que decide se um campo é válido.
+const FIELD_ATTRS: &[&str] = &[
+    "value",
+    "required",
+    "pattern",
+    "min",
+    "max",
+    "step",
+    "type",
+    "minlength",
+    "maxlength",
+    "multiple",
+    "readonly",
+    "disabled",
+    "name",
+    "form",
+    "checked",
+    "selected",
+    ":control",
+];
+
 /// Onde um composto está, visto do elemento que muda.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pos {
@@ -392,6 +413,12 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         Pseudo::Modal => &["data-rush-modal", "data-rush-fullscreen"],
         Pseudo::Fullscreen => &["data-rush-fullscreen"],
         Pseudo::Target => &[":target"],
+        Pseudo::Defined => &[":defined"],
+        Pseudo::Valid(_) | Pseudo::UserValid(_) => FIELD_ATTRS,
+        Pseudo::Indeterminate => &["value", "checked", "type", "name", ":control"],
+        Pseudo::Default => &["checked", "selected", "type", "form"],
+        Pseudo::Lang(_) => &["lang", "xml:lang"],
+        Pseudo::Dir(_) => &["dir", "type", "value"],
         Pseudo::FirstChild
         | Pseudo::LastChild
         | Pseudo::OnlyChild
@@ -415,7 +442,6 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         | Pseudo::Scope
         | Pseudo::Host(_)
         | Pseudo::HostContext(_)
-        | Pseudo::Always
         | Pseudo::Never(_) => &[],
     }
 }
@@ -540,7 +566,7 @@ impl Invalidation {
     }
 
     fn add_compound(&mut self, c: &Compound, pos: Pos) {
-        if pos != Pos::Subject && c.pseudos.iter().any(structural) {
+        if pos != Pos::Subject && c.pseudos.iter().any(Pseudo::structural) {
             self.reach_children(c);
             if pos != Pos::Desc && c.pseudos.iter().any(|p| matches!(p, Pseudo::Empty)) {
                 self.empty.add(c, &self.subject);
@@ -556,6 +582,39 @@ impl Invalidation {
                 Pseudo::Disabled(_) => {
                     self.desc
                         .add_attr("disabled", &Arc::default(), &Targets::any());
+                }
+                Pseudo::Lang(_) => {
+                    for a in ["lang", "xml:lang"] {
+                        self.desc.add_attr(a, &Arc::default(), &Targets::any());
+                    }
+                }
+                Pseudo::Dir(_) => {
+                    self.desc.add_attr("dir", &Arc::default(), &Targets::any());
+                }
+                Pseudo::Valid(_) => {
+                    self.desc
+                        .add_attr("disabled", &Arc::default(), &Targets::any());
+                    // O formulário e o `<fieldset>` seguem os campos de
+                    // dentro, e o `<select>`, as opções: como um `:has()`.
+                    let holds = |t: &str| matches!(t, "form" | "fieldset" | "select");
+                    if c.tag.as_ref().map_or(true, |t| holds(t)) {
+                        self.any_has = true;
+                        let to = self.subject.clone();
+                        for a in FIELD_ATTRS {
+                            self.has.add_attr(a, &Arc::default(), &to);
+                        }
+                        if pos != Pos::Subject {
+                            self.has_deep = true;
+                            self.watch(
+                                c,
+                                pos,
+                                HasRel {
+                                    desc: true,
+                                    ..HasRel::default()
+                                },
+                            );
+                        }
+                    }
                 }
                 Pseudo::Not(list) | Pseudo::Is(list) => {
                     for x in list {
@@ -592,15 +651,7 @@ impl Invalidation {
                                 }
                             }
                         }
-                        let deep = DeepHas {
-                            reads: reads(c),
-                            compound: c.clone(),
-                            rel,
-                            pos,
-                        };
-                        if !self.deep_has.contains(&deep) {
-                            self.deep_has.push(deep);
-                        }
+                        self.watch(c, pos, rel);
                     }
                     for (_, s) in list {
                         self.add_selector(s, Pos::Has);
@@ -612,6 +663,19 @@ impl Invalidation {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// `c`, fora do sujeito, depende do que `rel` alcança.
+    fn watch(&mut self, c: &Compound, pos: Pos, rel: HasRel) {
+        let deep = DeepHas {
+            reads: reads(c),
+            compound: c.clone(),
+            rel,
+            pos,
+        };
+        if !self.deep_has.contains(&deep) {
+            self.deep_has.push(deep);
         }
     }
 
@@ -874,21 +938,6 @@ struct HasRel {
     desc: bool,
     /// Irmãos seguintes.
     sib: bool,
-}
-
-/// Pseudo-classe que depende da posição entre os irmãos ou dos filhos.
-fn structural(p: &Pseudo) -> bool {
-    matches!(
-        p,
-        Pseudo::FirstChild
-            | Pseudo::LastChild
-            | Pseudo::OnlyChild
-            | Pseudo::FirstOfType
-            | Pseudo::LastOfType
-            | Pseudo::NthChild { .. }
-            | Pseudo::Nth(_)
-            | Pseudo::Empty
-    )
 }
 
 fn widest(a: Pos, b: Pos) -> Pos {

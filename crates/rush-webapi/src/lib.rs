@@ -334,6 +334,7 @@ impl WebRuntime {
     }
 
     fn enter(&mut self, page: &mut Page) {
+        rush_style::validity::set_checks(fields::CHECKS);
         let mut s = self
             .state
             .take()
@@ -2659,7 +2660,6 @@ fn collect_detached(rt: &mut Runtime) {
                 s.img_blobs.remove(id);
                 s.carets.remove(id);
                 s.field_scroll.remove(id);
-                s.defaults.remove(id);
                 webgl::forget(s, *id);
             }
             freed += ids.len();

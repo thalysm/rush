@@ -2136,6 +2136,8 @@
   }
   function submitForm(form, submitter, checked) {
     var novalidate = form.hasAttribute('novalidate') || !!submitter && submitter.hasAttribute('formnovalidate');
+    // Quem tentou enviar já pode ver os erros (`:user-invalid`).
+    Array.from(form.elements).forEach(function (el) { N.setControl(el, 4, true); });
     if (!checked && !novalidate && !reportForm(form)) return;
     N.formSubmitting(form);
     trustedFlag = true;
@@ -2206,7 +2208,12 @@
   function preActivate(input) {
     if (input.localName !== 'input') return null;
     var type = (input.getAttribute('type') || '').toLowerCase();
-    if (type === 'checkbox') { var old = input.checked; input.checked = !old; return function (ok) { if (!ok) input.checked = old; else changed(input); }; }
+    if (type === 'checkbox') {
+      var old = input.checked, half = input.indeterminate;
+      input.checked = !old;
+      input.indeterminate = false;
+      return function (ok) { if (!ok) { input.checked = old; input.indeterminate = half; } else changed(input); };
+    }
     if (type === 'radio') {
       if (input.checked) return null;
       var prev = input.form ? Array.from(input.form.elements) : Array.from(D.querySelectorAll('input[type=radio]'));

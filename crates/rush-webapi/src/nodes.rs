@@ -1238,6 +1238,7 @@ fn ce_define(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     }
     let found = with(|s| {
         s.nodes.ce_defs.insert(name.clone(), observed);
+        s.doc.define(&name);
         let mut out = Vec::new();
         shadow_walk(s, NodeId::ROOT, &mut |n| {
             if s.doc.element(n).is_some_and(|e| {

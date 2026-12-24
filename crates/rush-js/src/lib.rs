@@ -46,3 +46,14 @@ pub use vm::{
     set_stack_budget, CompileStats, ConsoleHook, ConsoleLevel, HeapStats, JsError, NativeFn,
     RealmId, Root, Runtime, MAX_REALMS, VALUE_SIZE,
 };
+
+/// `text` inteiro casa a expressão do atributo `pattern` de um campo (com a
+/// flag `v`, como o HTML pede)? `None`: a expressão é inválida ou demorou
+/// demais.
+pub fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
+    let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    // Sozinha, para que um parêntese solto não feche o de fora.
+    regexp::compile(&units(pattern), "v").ok()?;
+    let whole = regexp::compile(&units(&format!("^(?:{pattern})$")), "v").ok()?;
+    Some(whole.exec(&units(text), 0).ok()?.is_some())
+}

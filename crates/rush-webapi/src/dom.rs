@@ -3458,31 +3458,29 @@ fn get_checked(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn set_checked(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    if rt_bool(rt, arg(args, 0)) {
-        // Rádios do mesmo grupo se desmarcam.
-        let others: Vec<NodeId> = with(|s| {
-            let e = s.doc.element(id);
-            let is_radio = input_type(s, id) == "radio";
-            let name = e.and_then(|e| e.attr("name")).map(str::to_string);
-            match (is_radio, name) {
-                (true, Some(n)) => s
-                    .doc
-                    .descendants(NodeId::ROOT)
-                    .filter(|&d| {
-                        d != id
-                            && s.doc.is_tag(d, "input")
-                            && s.doc.element(d).and_then(|e| e.attr("name")) == Some(n.as_str())
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            }
-        });
-        for o in others {
-            set_on(o, Some(false));
-        }
-        set_on(id, Some(true));
-    } else {
-        set_on(id, Some(false));
+    let on = rt_bool(rt, arg(args, 0));
+    // Os outros rádios do grupo.
+    let others: Vec<NodeId> = with(|s| {
+        let e = s.doc.element(id);
+        let name = e.and_then(|e| e.attr("name")).map(str::to_string);
+        let Some(name) = name.filter(|_| input_type(s, id) == "radio") else {
+            return Vec::new();
+        };
+        let twin = |&d: &NodeId| {
+            d != id
+                && s.doc.is_tag(d, "input")
+                && s.doc.element(d).and_then(|e| e.attr("name")) == Some(name.as_str())
+        };
+        s.doc.descendants(NodeId::ROOT).filter(twin).collect()
+    });
+    for &o in others.iter().filter(|_| on) {
+        set_on(o, Some(false));
+    }
+    let was = with(|s| s.doc.is_on(id));
+    set_on(id, Some(on));
+    if was != on {
+        // `:indeterminate` e o `required` valem para o grupo inteiro.
+        with(|s| others.iter().for_each(|&o| s.doc.touch_control(o)));
     }
     Ok(Value::Undefined)
 }
@@ -3891,7 +3889,7 @@ fn form_reset(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
         } else if tag.as_deref() == Some("input") {
             let def = with(|s| {
                 crate::fields::replaced(s, n);
-                s.defaults.remove(&n)
+                s.doc.take_default(n)
             });
             match def {
                 Some(Some(v)) => set_attr(rt, n, "value", &v),
@@ -3907,7 +3905,11 @@ fn form_reset(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
                 set_on(o, None);
             }
         }
-        with(|s| s.carets.remove(&n));
+        with(|s| {
+            s.carets.remove(&n);
+            let seen = rush_dom::Control::TYPED | rush_dom::Control::TOUCHED;
+            s.doc.set_control(n, seen, false);
+        });
     }
     Ok(Value::Undefined)
 }

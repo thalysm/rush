@@ -187,6 +187,7 @@
       var s = internalsOf(this);
       s.flags = Object.assign({}, flags); s.validity = null;
       s.msg = msg === undefined ? '' : String(msg);
+      N.setControl(s.el, 1, VALIDITY.some(function (k) { return s.flags[k]; }));
     },
     checkValidity: function () {
       var ok = this.validity.valid;
@@ -215,6 +216,8 @@
     var i = Object.create(ElementInternals.prototype);
     def(i, '__i', { el: this, flags: {}, msg: '', states: new Set(), aria: {}, validity: null, value: null });
     def(this, '__internals', true);
+    // O navegador valida quem entra em formulários (`Control::FIELD`).
+    if (this.constructor.formAssociated) N.setControl(this, 16, true);
     return i;
   });
 

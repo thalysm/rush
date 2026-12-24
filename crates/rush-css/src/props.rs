@@ -718,12 +718,7 @@ pub(crate) static PROPS: [Entry; 439] = [
          bold | bolder | lighter | <number 1+> ] || [ normal | ultra-condensed | \
          extra-condensed | condensed | semi-condensed | semi-expanded | expanded | \
          extra-expanded | ultra-expanded ] || normal ]? <font-size> [ / <line-height> ]? \
-         <font-family> | caption | icon | menu | message-box | small-caption | status-bar | \
-         -apple-system-body | -apple-system-headline | -apple-system-subheadline | \
-         -apple-system-caption1 | -apple-system-caption2 | -apple-system-footnote | \
-         -apple-system-short-body | -apple-system-short-headline | \
-         -apple-system-short-subheadline | -apple-system-short-caption1 | \
-         -apple-system-short-footnote | -apple-system-tall-body",
+         <font-family> | caption | icon | menu | message-box | small-caption | status-bar",
     ),
     e(
         "font-size",

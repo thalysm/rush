@@ -144,6 +144,17 @@ pub fn set_drafts(d: Rc<Drafts>) {
     DRAFTS.with(|x| *x.borrow_mut() = d);
 }
 
+/// Os rascunhos, para outra thread.
+pub(crate) type DraftList = Vec<(NodeId, Draft)>;
+
+pub(crate) fn export_drafts() -> DraftList {
+    DRAFTS.with_borrow(|d| d.iter().map(|(n, d)| (*n, d.clone())).collect())
+}
+
+pub(crate) fn import_drafts(list: &DraftList) {
+    set_drafts(Rc::new(list.iter().cloned().collect()));
+}
+
 /// As partes de um campo de data: as que estão sendo digitadas ou as do
 /// atributo `value`.
 pub fn draft_of(node: NodeId, e: &ElementData, kind: Kind) -> Draft {
