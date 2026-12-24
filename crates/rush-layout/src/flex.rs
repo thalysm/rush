@@ -431,7 +431,8 @@ impl<'a> Lay<'a> {
                         s.map_or(Vec::new(), |s| l.box_items(s, Rect::new(x, y, w, h), p.key))
                     };
                     let old = boxed(self, p.y, p.h).len().min(ni);
-                    let new = boxed(self, y, h);
+                    let mut new = boxed(self, y, h);
+                    canvas::own(&mut new, p.node);
                     (self.layer, self.key, self.ctx) = saved;
                     items.by_ref().take(old).for_each(drop);
                     self.items.extend(new);

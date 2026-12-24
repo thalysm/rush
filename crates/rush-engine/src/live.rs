@@ -110,6 +110,8 @@ struct BgOrigin {
     tile: Rect,
     pos: [rush_style::BgPos; 2],
     repeat: [bool; 2],
+    /// A área de posicionamento (a do ladrilho, se não for o fundo da tela).
+    area: Option<[f32; 2]>,
 }
 
 /// O que mudou num quadro.
@@ -397,7 +399,7 @@ enum Restyle {
 fn tag_prop(p: TagProp) -> Prop {
     match p {
         TagProp::Color => Prop::Color,
-        TagProp::Background => Prop::BackgroundColor,
+        TagProp::Background | TagProp::FixedBg(_) => Prop::BackgroundColor,
         TagProp::Border => Prop::BorderColor,
         TagProp::BgPosition => Prop::BackgroundPosition,
         TagProp::Svg(_) => Prop::Color,
@@ -2205,11 +2207,16 @@ impl Live {
             if plain {
                 continue;
             }
+            let moves_bg =
+                live && base.bg_layers.is_some() && props.contains(&Prop::BackgroundPosition);
             // Valores que só o layout aplica (ou animações já paradas):
-            // entram direto no estilo.
+            // entram direto no estilo. A página não tem itens próprios para
+            // remendar, só os ladrilhos do fundo.
             let mut wrote_layout_prop = false;
             for (p, v) in &vals {
-                if !live || !p.is_patchable() {
+                let patched =
+                    p.is_patchable() && (!canvas || moves_bg && *p == Prop::BackgroundPosition);
+                if !live || !patched {
                     anim::write(*p, s, v);
                     wrote_layout_prop = true;
                 }
@@ -2235,11 +2242,7 @@ impl Live {
             }
             // Fundo que anda (`background-position`, ex. "shimmer"): os
             // ladrilhos são marcados e deslocados no remendo.
-            if live
-                && !canvas
-                && base.bg_layers.is_some()
-                && props.contains(&Prop::BackgroundPosition)
-            {
+            if moves_bg {
                 s.tag_node = n.0 + 1;
                 s.paint_tag |= rush_style::TAG_BG;
                 self.color_nodes.insert((n, Prop::BackgroundPosition));
@@ -2384,6 +2387,8 @@ impl Live {
                                     tile: *rect,
                                     pos: b.bg_position,
                                     repeat: b.bg_repeat,
+                                    area: matches!(doc.tag(t.node), Some("html" | "body"))
+                                        .then_some([tree.canvas_area.w, tree.canvas_area.h]),
                                 })
                             }
                             _ => None,
@@ -2634,7 +2639,8 @@ impl Live {
                             d
                         }
                     };
-                    let (dx, dy) = (shift(0, clip.w, o.tile.w), shift(1, clip.h, o.tile.h));
+                    let [w, h] = o.area.unwrap_or([clip.w, clip.h]);
+                    let (dx, dy) = (shift(0, w, o.tile.w), shift(1, h, o.tile.h));
                     let next = o.tile.translate(dx, dy);
                     changed = *rect != next;
                     *rect = next;
@@ -3292,6 +3298,37 @@ mod tests {
             }
         }
         assert_eq!(l.stats.layouts, 1);
+    }
+
+    #[test]
+    fn page_background_animates() {
+        // O degradê que passeia pela tela: só os ladrilhos se movem.
+        let p = page(
+            "<style>@keyframes g { from { background-position: 0 0 } to { background-position: 100% 0 } }\
+             body { margin: 0; height: 300px; background: linear-gradient(90deg, red, blue) no-repeat;\
+             background-size: 400% 100%; animation: g 1s linear }</style>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let up = l.frame(&p, 500.0, view, &Mono);
+        assert!(!up.full && !up.page.is_empty(), "{up:?}");
+        let tile = l.tree.items.iter().find_map(|i| match i {
+            DisplayItem::Gradient { rect, .. } => Some(*rect),
+            _ => None,
+        });
+        assert_eq!(tile, Some(Rect::new(-600.0, 0.0, 1600.0, 300.0)));
+        // A cor da tela também anda.
+        let p = page(
+            "<style>@keyframes c { from { background-color: #000 } to { background-color: #fff } }\
+             body { background: #000; animation: c 1s linear }</style>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        l.frame(&p, 500.0, view, &Mono);
+        assert!(
+            l.tree.background.r.abs_diff(128) < 3,
+            "{:?}",
+            l.tree.background
+        );
     }
 
     #[test]

@@ -649,7 +649,9 @@ impl<'a> Lay<'a> {
             c.border_width = [0.0; 4];
             out.extend(self.box_items(&c, rect, at.0));
         } else {
-            out.extend(self.box_items(s, rect, at.0));
+            let mut own = self.box_items(s, rect, at.0);
+            canvas::own(&mut own, node);
+            out.extend(own);
         }
         self.layer = layer;
         if self.wants_box(node, s) {

@@ -20,6 +20,7 @@
 //! Flex, grid, tabelas, colunas de texto e o contexto inline moram em módulos
 //! próprios.
 
+mod canvas;
 mod control;
 pub mod find;
 mod flex;
@@ -194,6 +195,8 @@ pub struct LayoutTree {
     /// O fundo que o documento pediu, antes de cair no branco: translúcido
     /// (ou transparente) num `<iframe>`, deixa ver a página de fora.
     pub canvas: Color,
+    /// Área que posiciona as imagens de fundo da tela.
+    pub canvas_area: Rect,
     /// Itens cuja cor o motor troca sem layout (`ComputedStyle::paint_tag`).
     pub tags: Vec<PaintTag>,
     pub sticky: Vec<StickyBox>,
@@ -360,6 +363,9 @@ pub enum TagProp {
     Svg(NodeId),
     /// `box-shadow` (índice da sombra na lista do elemento).
     BoxShadow(usize),
+    /// Uma camada do fundo com `background-attachment: fixed`, à espera dos
+    /// ladrilhos (não sai do layout; ver [`canvas`]).
+    FixedBg(u8),
 }
 
 /// Item da display list cuja cor segue uma propriedade de um elemento.
@@ -543,6 +549,7 @@ pub fn layout_with_cache(
         order: tree_order(doc),
         frames,
         box_scrolls,
+        canvas_from: None,
         scroll_stack: Vec::new(),
         sticky_out: Vec::new(),
         scrolls_out: Vec::new(),
@@ -558,6 +565,7 @@ pub fn layout_with_cache(
     let mut background = Color::WHITE;
     let mut canvas = Color::TRANSPARENT;
     let mut height = 0.0;
+    let mut root = Rect::default();
     if let Some(html) = doc.document_element() {
         if let Some(s) = l.style(html) {
             // O papel por baixo da página, no `color-scheme` da raiz.
@@ -567,20 +575,16 @@ pub fn layout_with_cache(
                 Color::WHITE
             };
             background = base;
-            let body_bg = doc.body().and_then(|b| l.style(b)).map(|b| b.background);
-            if !s.background.is_transparent() {
-                background = s.background;
-            } else if let Some(bg) = body_bg.filter(|c| !c.is_transparent()) {
-                background = bg;
-            }
-            if !s.background.is_transparent() || body_bg.is_some_and(|c| !c.is_transparent()) {
-                canvas = background;
-            }
-            if background.a < 255 {
-                background = base;
+            l.canvas_from = l.canvas_source(html);
+            if let Some(from) = l.canvas_from.and_then(|n| l.style(n)) {
+                if !from.background.is_transparent() {
+                    canvas = from.background;
+                    background = canvas.over(base);
+                }
             }
             if s.display != Display::None {
                 height = l.block(html, 0.0, 0.0, viewport_w);
+                root = l.out.rect;
                 l.root_content = l.root_content.max(l.out.content_h);
                 // Absolutos sem ancestral posicionado e fixos: bloco contêiner inicial.
                 for _ in 0..8 {
@@ -610,6 +614,7 @@ pub fn layout_with_cache(
     }
     let page_h = height.max(viewport_h);
     let page_bounds = Rect::new(0.0, 0.0, viewport_w, page_h);
+    let canvas_area = l.paint_canvas(root, page_bounds);
     l.close_sticky(0, page_bounds);
     if std::env::var_os("RUSH_LAYOUT_STATS").is_some_and(|v| v != "0") {
         let s = &l.stats;
@@ -637,6 +642,7 @@ pub fn layout_with_cache(
     }
     let links = std::mem::take(&mut l.links);
     let mut sticky = l.take_sticky();
+    l.pin_backgrounds(&mut sticky);
     let scrolls = std::mem::take(&mut l.scrolls_out);
     let (items, fixed, tags, texts) = l.finish(&mut sticky, page_h);
     let mut tree = LayoutTree {
@@ -647,6 +653,7 @@ pub fn layout_with_cache(
         height: page_h,
         background,
         canvas,
+        canvas_area,
         tags,
         sticky,
         scrolls,
@@ -1185,6 +1192,8 @@ struct Lay<'a> {
     numbers: RefCell<rush_dom::NodeMap<i64>>,
     frames: Option<&'a Frames>,
     box_scrolls: &'a rush_dom::NodeMap<[f32; 2]>,
+    /// Quem deu o fundo à tela (`<html>` ou `<body>`): não o pinta de novo.
+    canvas_from: Option<NodeId>,
     /// Contêineres de rolagem abertos em volta do que se diagrama.
     scroll_stack: Vec<sticky::Scroller>,
     sticky_out: Vec<sticky::Draft>,
@@ -2916,11 +2925,15 @@ impl<'a> Lay<'a> {
                 }
             }
         }
-        if !is_canvas {
+        if !is_canvas || self.paints_own_box(node, s) {
             let mut bg = match legend {
                 Some((l, _)) => self.fieldset_items(s, rect, l, box_key),
+                None if self.canvas_from == Some(node) => {
+                    self.box_items(&canvas::without_background(s), rect, box_key)
+                }
                 None => self.box_items(s, rect, box_key),
             };
+            canvas::own(&mut bg, node);
             if s.bg_clip_text() && s.visible {
                 // Glifos do conteúdo (na camada do elemento) como máscara.
                 let own = self.layer;
@@ -3295,68 +3308,87 @@ impl<'a> Lay<'a> {
         let pos_tag = tag_of(s, TagProp::BgPosition);
         let slack = pos_tag.is_some();
         for (i, layer) in layers.iter().enumerate().rev() {
-            let (size, pos, rep) = match lists {
-                Some(l) => (
-                    l.size(i, s.bg_size),
-                    l.position(i, s.bg_position),
-                    l.repeat(i, s.bg_repeat),
-                ),
-                None => (s.bg_size, s.bg_position, s.bg_repeat),
-            };
             let (clip, cradii) = boxed(lists.map_or(BgBox::Border, |l| l.clip(i)));
-            let mut area = boxed(lists.map_or(BgBox::Padding, |l| l.origin(i))).0;
             if lists.is_some_and(|l| l.is_fixed(i)) {
-                // `background-attachment: fixed`: a área é a janela.
-                area = Rect::new(rect.x, rect.y, self.viewport.w, self.viewport.h);
+                // Os ladrilhos são da janela: entram no fim, em `finish`.
+                out.push((
+                    DisplayItem::Image {
+                        rect: clip,
+                        clip,
+                        radii: cradii,
+                        image: canvas::blank(),
+                        alpha: 1.0,
+                    },
+                    Some((canvas::UNOWNED, TagProp::FixedBg(i as u8))),
+                ));
+                continue;
             }
-            match layer {
-                BgImage::Gradient(g) => {
-                    let tiles = bg_tiles_in(None, area, clip, size, pos, rep, BG_TILE_CAP, slack);
-                    // O degradê é relativo ao ladrilho: resolve uma vez
-                    // (todos têm o mesmo tamanho).
-                    let Some(first) = tiles.first() else {
-                        continue;
-                    };
-                    let Some(gr) = resolve_gradient(g, Rect::new(0.0, 0.0, first.w, first.h))
-                    else {
-                        continue;
-                    };
-                    let gr = Arc::new(gr);
-                    for t in tiles {
-                        out.push((
-                            DisplayItem::Gradient {
-                                rect: t,
-                                clip,
-                                radii: cradii,
-                                gradient: gr.clone(),
-                                alpha: 1.0,
-                            },
-                            pos_tag,
-                        ));
-                    }
-                }
-                BgImage::Url(u) => {
-                    if let Some(pic) = self.images.get(&**u) {
-                        let nat = Some((pic.width, pic.height));
-                        let size = image_size(pic, size);
-                        for dest in bg_tiles_in(nat, area, clip, size, pos, rep, BG_TILE_CAP, slack)
-                        {
-                            out.push((
-                                DisplayItem::Image {
-                                    rect: dest,
-                                    clip,
-                                    radii: cradii,
-                                    image: pic.image.clone(),
-                                    alpha: 1.0,
-                                },
-                                pos_tag,
-                            ));
-                        }
-                    }
-                }
+            let area = boxed(lists.map_or(BgBox::Padding, |l| l.origin(i))).0;
+            for d in self.bg_layer((s, i, layer), area, (clip, cradii), slack, BG_TILE_CAP) {
+                out.push((d, pos_tag));
             }
         }
         out
+    }
+
+    /// Ladrilhos da camada `i` do fundo de `s`, posicionada em `area` e
+    /// pintada em `clip`.
+    fn bg_layer(
+        &self,
+        (s, i, layer): (&ComputedStyle, usize, &BgImage),
+        area: Rect,
+        (clip, radii): (Rect, Radii),
+        slack: bool,
+        cap: usize,
+    ) -> Vec<DisplayItem> {
+        let (size, pos, rep) = match s.bg_lists() {
+            Some(l) => (
+                l.size(i, s.bg_size),
+                l.position(i, s.bg_position),
+                l.repeat(i, s.bg_repeat),
+            ),
+            None => (s.bg_size, s.bg_position, s.bg_repeat),
+        };
+        match layer {
+            BgImage::Gradient(g) => {
+                let tiles = bg_tiles_in(None, area, clip, size, pos, rep, cap, slack);
+                // O degradê é relativo ao ladrilho: resolve uma vez (todos
+                // têm o mesmo tamanho).
+                let gradient = tiles
+                    .first()
+                    .and_then(|t| resolve_gradient(g, Rect::new(0.0, 0.0, t.w, t.h)))
+                    .map(Arc::new);
+                let Some(gradient) = gradient else {
+                    return Vec::new();
+                };
+                let item = |rect| DisplayItem::Gradient {
+                    rect,
+                    clip,
+                    radii,
+                    gradient: gradient.clone(),
+                    alpha: 1.0,
+                };
+                tiles.into_iter().map(item).collect()
+            }
+            BgImage::Url(u) => {
+                let Some(pic) = self.images.get(&**u) else {
+                    return Vec::new();
+                };
+                let nat = Some((pic.width, pic.height));
+                let size = image_size(pic, size);
+                let item = |rect| DisplayItem::Image {
+                    rect,
+                    clip,
+                    radii,
+                    image: pic.image.clone(),
+                    alpha: 1.0,
+                };
+                bg_tiles_in(nat, area, clip, size, pos, rep, cap, slack)
+                    .into_iter()
+                    .map(item)
+                    .collect()
+            }
+        }
     }
 
     /// `background-clip: text`: o fundo de `s` sobre `rect` numa camada
