@@ -543,6 +543,8 @@ pub struct Inh {
     pub underline_offset: Option<Len>,
     /// `user-select: none`.
     pub user_select_none: bool,
+    /// `cursor` (`None` = `auto`).
+    pub cursor: Option<&'static str>,
     /// `border-spacing` (x, y) em px.
     pub border_spacing: [f32; 2],
     /// `border-collapse: collapse`.
@@ -919,6 +921,7 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
                 }
             }
         }
+        "cursor" => inh!(cursor),
         "user-select" | "-webkit-user-select" | "-moz-user-select" => inh!(user_select_none),
         "border-spacing" => inh!(border_spacing),
         "border-collapse" => inh!(border_collapse),
@@ -1802,6 +1805,15 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
                 return Some(false);
             };
             s.ext_mut().object_position = Some(pos);
+            true
+        }
+        "cursor" => {
+            let Some(word) = crate::cursor::parse(vals) else {
+                return Some(false);
+            };
+            if s.inh().cursor != word {
+                s.inh_mut().cursor = word;
+            }
             true
         }
         "text-indent" => {

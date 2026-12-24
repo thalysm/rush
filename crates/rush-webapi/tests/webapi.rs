@@ -1927,6 +1927,19 @@ fn smooth_scrolling_moves_a_frame_at_a_time() {
     web.scrolled(&mut page, 0.0, 700.0);
     frame(&mut page, &mut web, 300.0);
     assert_eq!(eval(&mut page, &mut web, "scrollY"), "700");
+    // A página larga também anda para o lado aos poucos.
+    let js = "document.body.style.width = '2000px'; document.body.offsetWidth";
+    assert_eq!(eval(&mut page, &mut web, js), "2000");
+    let js = "scrollTo({left: 5000, behavior: 'smooth'}); scrollX";
+    assert_eq!(eval(&mut page, &mut web, js), "0");
+    frame(&mut page, &mut web, 100.0);
+    let js = "scrollX > 0 && scrollX < 1200";
+    assert_eq!(eval(&mut page, &mut web, js), "true");
+    frame(&mut page, &mut web, 800.0);
+    assert_eq!(
+        eval(&mut page, &mut web, "scrollX + ',' + scrollY"),
+        "1200,700"
+    );
     let bad = "try { scrollTo({behavior: 'x'}) } catch (e) { e.name }";
     assert_eq!(eval(&mut page, &mut web, bad), "TypeError");
 }

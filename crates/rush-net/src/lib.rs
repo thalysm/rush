@@ -1032,6 +1032,15 @@ impl Inner {
         if prefs.dnt {
             h.push(("dnt".into(), "1".into()));
         }
+        // Quem não quer o que está guardado avisa também os caches do caminho
+        // (Fetch, "HTTP-network-or-cache fetch").
+        if matches!(cur.cache, CacheMode::NoStore | CacheMode::Reload) {
+            for name in ["pragma", "cache-control"] {
+                if !has(&h, name) {
+                    h.push((name.into(), "no-cache".into()));
+                }
+            }
+        }
         // Intervalos de bytes valem sobre o corpo sem compressão (como o
         // Chrome faz com mídia).
         let enc = if has(&h, "range") {
@@ -1949,7 +1958,7 @@ pub fn normal_url(url: &str) -> Option<String> {
 /// página, que não acessa a rede; ADR 0005).
 pub fn resolve_url(base: &str, href: &str) -> Option<String> {
     let href = href.trim();
-    if href.starts_with("javascript:") || href.starts_with("mailto:") || href.starts_with("tel:") {
+    if href.starts_with("javascript:") {
         return None;
     }
     let joined = match Url::parse(base) {
@@ -2101,6 +2110,10 @@ mod tests {
             Some("https://b.com/p")
         );
         assert_eq!(n.resolve("https://a.com/", "javascript:void(0)"), None);
+        // Os links de outros programas também são endereços.
+        for u in ["mailto:ana@x.test?subject=oi", "tel:+5511"] {
+            assert_eq!(n.resolve("https://a.com/x/", u).as_deref(), Some(u));
+        }
     }
 
     #[test]

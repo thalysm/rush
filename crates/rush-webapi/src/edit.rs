@@ -742,6 +742,23 @@ pub(crate) fn press(rt: &mut Runtime, root: NodeId, at: (f32, f32), mods: Modifi
     }
 }
 
+/// Botão direito: o cursor vai para o ponto, a não ser que ele esteja
+/// dentro da seleção.
+pub(crate) fn context_press(rt: &mut Runtime, root: NodeId, at: (f32, f32)) {
+    use crate::ranges::is_after;
+    let to = with(|s| {
+        let p = hit(s, root, at)?;
+        let kept = points(s).is_some_and(|(a, b)| {
+            let (a, b) = in_order(s, a, b);
+            a != b && !is_after(s, a, p) && !is_after(s, p, b)
+        });
+        (!kept).then_some(p)
+    });
+    if let Some(p) = to {
+        select(rt, p, p);
+    }
+}
+
 pub(crate) fn dragging(s: &State) -> bool {
     s.edit.drag.is_some()
 }

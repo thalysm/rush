@@ -73,7 +73,8 @@ details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 details:not([open]) > :not(summary:first-of-type) { display: none; }
 caption { text-align: center; }
 
-a:link { color: light-dark(#0b57d0, #9e9eff); text-decoration: underline; }
+a:link { color: light-dark(#0b57d0, #9e9eff); text-decoration: underline; cursor: pointer; }
+area:link { cursor: pointer; }
 u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
 mark { background-color: yellow; color: black; }
@@ -88,6 +89,9 @@ input, button, select, textarea {
   color: fieldtext; background-color: field; font-weight: normal; font-style: normal;
   line-height: normal; text-transform: none; text-indent: 0; text-align: start; text-shadow: none;
 }
+input, textarea { cursor: text; }
+button, select, input:disabled, textarea:disabled, input:is([type=button], [type=submit], [type=reset], [type=image],
+  [type=checkbox], [type=radio], [type=file], [type=color], [type=range]) { cursor: default; }
 input { border: 2px solid light-dark(#767676, #858585); border-radius: 2px; padding: 1px 2px; -rush-native-border: 1; }
 input[type=search] { box-sizing: border-box; }
 input[type=date], input[type=time], input[type=datetime-local], input[type=month], input[type=week] {

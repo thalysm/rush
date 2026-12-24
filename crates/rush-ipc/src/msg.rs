@@ -6,6 +6,7 @@
 //! números e enumerações; o navegador trata o renderer como hostil e encerra
 //! o processo na primeira mensagem inválida.
 
+use crate::ctxmenu::{MenuAsk, MenuFile, MenuOrder};
 use crate::dialog::{DialogAnswer, DialogAsk};
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::fill::{FillCmd, FillEvent};
@@ -13,11 +14,12 @@ use crate::find::{FindCmd, FindNote};
 use crate::forms::FormState;
 use crate::picker::{PickerAnswer, PickerAsk};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
+use crate::savepage::{SavePage, SavedPage};
 use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -31,6 +33,8 @@ pub const MAX_PANIC: usize = 32 << 10;
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
+/// A maior palavra do `cursor` do CSS tem 13 letras.
+const MAX_CURSOR: usize = 16;
 /// Cabeçalhos por pedido ou resposta.
 pub const MAX_HEADERS: usize = 256;
 /// Retângulos de dano por quadro.
@@ -100,6 +104,9 @@ pub enum Button {
     Left,
     Middle,
     Right,
+    /// Botões laterais: voltar e avançar.
+    Back,
+    Forward,
 }
 
 /// Entrada do usuário sobre a página. Coordenadas em px CSS relativos ao
@@ -117,11 +124,8 @@ pub enum InputEvent {
         button: Button,
         mods: Mods,
     },
-    /// Rolagem vertical (px CSS); `smooth` anima (roda com dentes).
-    Wheel {
-        dy: f32,
-        smooth: bool,
-    },
+    /// A roda girou com o ponteiro onde o último `MouseMove` o deixou.
+    Wheel(crate::wheel::Wheel),
     /// Tecla pressionada (`KeyboardEvent.key`).
     Key {
         key: String,
@@ -154,6 +158,8 @@ pub enum InputEvent {
     TextInput(String),
     Paste(String),
     ScrollTo(f32),
+    /// Rolagem horizontal da página (a barra de baixo).
+    ScrollToX(f32),
     /// Texto do IME: o provisório (troca o anterior) ou, com `commit`, o
     /// definitivo.
     Compose {
@@ -275,18 +281,14 @@ pub struct Frame {
     /// Altura do documento e rolagem (px CSS), para a barra de rolagem.
     pub page_height: f32,
     pub scroll_y: f32,
+    /// O mesmo na horizontal.
+    pub page_width: f32,
+    pub scroll_x: f32,
     /// Custo do quadro no renderer (µs), para medir.
     pub paint_us: u32,
     /// Vídeos que o navegador compõe direto na janela, sem esperar o
     /// renderer (ver [`VideoLayer`]). Lista completa a cada quadro.
     pub videos: Vec<VideoLayer>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cursor {
-    Default,
-    Pointer,
-    Text,
 }
 
 /// Onde abrir um link pedido pela página.
@@ -432,12 +434,6 @@ pub enum ToRenderer {
     Stop,
     /// Busca de texto na página (`Ctrl+F`).
     Find(FindCmd),
-    /// Consulta de menu de contexto (botão direito em `x, y` CSS).
-    ContextQuery {
-        id: u32,
-        x: f32,
-        y: f32,
-    },
     /// Dados do `localStorage` da origem carregados pelo navegador.
     StorageData {
         id: u32,
@@ -521,6 +517,10 @@ pub enum ToRenderer {
     /// A pessoa quer sair desta página: dispare `beforeunload` e responda
     /// com `BeforeUnloadDone` e o mesmo número.
     BeforeUnload(u64),
+    /// O que a pessoa escolheu no menu de contexto.
+    Menu(MenuOrder),
+    /// Montar uma cópia do documento para gravar (ver [`crate::savepage`]).
+    SavePage(SavePage),
     /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
     /// vem no `Viewport`; aqui, px físicos por px CSS e toque.
     Device(Option<(f32, bool)>),
@@ -772,8 +772,11 @@ pub enum ToBrowser {
     /// A página quer andar no histórico da aba (`history.go`).
     HistoryGo(i32),
     Frame(Frame),
-    Cursor(Cursor),
+    /// O ponteiro que a página quer: uma palavra do `cursor` do CSS.
+    Cursor(String),
     HoverLink(Option<String>),
+    /// A dica (`title`) do que está sob o ponteiro.
+    Hint(Option<String>),
     Open {
         url: String,
         disposition: Disposition,
@@ -835,12 +838,6 @@ pub enum ToBrowser {
     Find(FindNote),
     /// O que está preenchido na página (muda conforme a pessoa mexe).
     Form(FormState),
-    ContextMenu {
-        id: u32,
-        x: f32,
-        y: f32,
-        link: Option<String>,
-    },
     Favicon {
         width: u32,
         height: u32,
@@ -931,6 +928,18 @@ pub enum ToBrowser {
         id: u64,
         block: bool,
     },
+    /// Botão direito (ou tecla Menu) na página: o que há ali (ver
+    /// [`crate::ctxmenu`]).
+    Menu(Box<MenuAsk>),
+    /// A imagem pedida com `MenuCmd::Image`.
+    MenuFile(MenuFile),
+    /// Um arquivo da cópia pedida com `ToRenderer::SavePage`.
+    SavedPage(SavedPage),
+    /// A página não cancelou a tecla com `Ctrl` do `Input` desse número: um
+    /// atalho que espera por ela (`Ctrl+S`) pode agir.
+    KeyFree(u64),
+    /// Uma entrada cujo efeito é da janela (zoom, voltar e avançar).
+    Unhandled(crate::wheel::Unhandled),
     /// Formulário enviado por `POST` no documento principal. O navegador
     /// confere o endereço e navega levando o corpo.
     NavigatePost {
@@ -1008,11 +1017,22 @@ fn get_view(d: &mut Dec) -> Result<Viewport> {
     })
 }
 
-fn put_mods(e: &mut Enc, m: Mods) {
+fn get_button(d: &mut Dec) -> Result<Button> {
+    Ok(match d.u8()? {
+        0 => Button::Left,
+        1 => Button::Middle,
+        2 => Button::Right,
+        3 => Button::Back,
+        4 => Button::Forward,
+        _ => return Err(DecodeError("botão inválido")),
+    })
+}
+
+pub(crate) fn put_mods(e: &mut Enc, m: Mods) {
     e.u8(m.bits());
 }
 
-fn get_mods(d: &mut Dec) -> Result<Mods> {
+pub(crate) fn get_mods(d: &mut Dec) -> Result<Mods> {
     Mods::from_bits(d.u8()?)
 }
 
@@ -1152,10 +1172,9 @@ impl ToRenderer {
                         e.u8(*button as u8);
                         put_mods(&mut e, *mods);
                     }
-                    InputEvent::Wheel { dy, smooth } => {
+                    InputEvent::Wheel(w) => {
                         e.u8(3);
-                        e.f32(*dy);
-                        e.bool(*smooth);
+                        w.put(&mut e);
                     }
                     InputEvent::Key { key, mods } => {
                         e.u8(4);
@@ -1207,6 +1226,10 @@ impl ToRenderer {
                     InputEvent::ScrollTo(y) => {
                         e.u8(11);
                         e.f32(*y);
+                    }
+                    InputEvent::ScrollToX(x) => {
+                        e.u8(20);
+                        e.f32(*x);
                     }
                     InputEvent::Compose { text, commit } => {
                         e.u8(12);
@@ -1312,13 +1335,6 @@ impl ToRenderer {
             ToRenderer::Find(c) => {
                 let mut e = Enc::new(17);
                 crate::find::put_cmd(&mut e, c);
-                e.finish()
-            }
-            ToRenderer::ContextQuery { id, x, y } => {
-                let mut e = Enc::new(18);
-                e.u32(*id);
-                e.f32(*x);
-                e.f32(*y);
                 e.finish()
             }
             ToRenderer::StorageData { id, entries } => {
@@ -1443,6 +1459,16 @@ impl ToRenderer {
             ToRenderer::BeforeUnload(id) => {
                 let mut e = Enc::new(131);
                 e.u64(*id);
+                e.finish()
+            }
+            ToRenderer::Menu(o) => {
+                let mut e = Enc::new(140);
+                crate::ctxmenu::put_order(&mut e, o);
+                e.finish()
+            }
+            ToRenderer::SavePage(o) => {
+                let mut e = Enc::new(141);
+                crate::savepage::put_order(&mut e, o);
                 e.finish()
             }
             ToRenderer::Fill(c) => {
@@ -1593,18 +1619,10 @@ impl ToRenderer {
                     2 => InputEvent::Click {
                         x: get_coord(&mut d)?,
                         y: get_coord(&mut d)?,
-                        button: match d.u8()? {
-                            0 => Button::Left,
-                            1 => Button::Middle,
-                            2 => Button::Right,
-                            _ => return Err(DecodeError("botão inválido")),
-                        },
+                        button: get_button(&mut d)?,
                         mods: get_mods(&mut d)?,
                     },
-                    3 => InputEvent::Wheel {
-                        dy: d.f32_in(-1.0e9, 1.0e9)?,
-                        smooth: d.bool()?,
-                    },
+                    3 => InputEvent::Wheel(crate::wheel::Wheel::get(&mut d)?),
                     4 => InputEvent::Key {
                         key: d.str(MAX_KEY)?,
                         mods: get_mods(&mut d)?,
@@ -1612,23 +1630,13 @@ impl ToRenderer {
                     5 => InputEvent::MouseDown {
                         x: get_coord(&mut d)?,
                         y: get_coord(&mut d)?,
-                        button: match d.u8()? {
-                            0 => Button::Left,
-                            1 => Button::Middle,
-                            2 => Button::Right,
-                            _ => return Err(DecodeError("botão inválido")),
-                        },
+                        button: get_button(&mut d)?,
                         mods: get_mods(&mut d)?,
                     },
                     6 => InputEvent::MouseUp {
                         x: get_coord(&mut d)?,
                         y: get_coord(&mut d)?,
-                        button: match d.u8()? {
-                            0 => Button::Left,
-                            1 => Button::Middle,
-                            2 => Button::Right,
-                            _ => return Err(DecodeError("botão inválido")),
-                        },
+                        button: get_button(&mut d)?,
                         mods: get_mods(&mut d)?,
                     },
                     7 => InputEvent::KeyDown {
@@ -1646,6 +1654,7 @@ impl ToRenderer {
                     9 => InputEvent::TextInput(d.str(MAX_TEXT)?),
                     10 => InputEvent::Paste(d.str(MAX_BODY)?),
                     11 => InputEvent::ScrollTo(d.f32_in(0.0, 1.0e9)?),
+                    20 => InputEvent::ScrollToX(d.f32_in(0.0, 1.0e9)?),
                     12 => InputEvent::Compose {
                         text: d.str(MAX_TEXT)?,
                         commit: d.bool()?,
@@ -1707,11 +1716,6 @@ impl ToRenderer {
             }
             16 => ToRenderer::Stop,
             17 => ToRenderer::Find(crate::find::get_cmd(&mut d)?),
-            18 => ToRenderer::ContextQuery {
-                id: d.u32()?,
-                x: get_coord(&mut d)?,
-                y: get_coord(&mut d)?,
-            },
             19 => {
                 let id = d.u32()?;
                 let n = d.count(MAX_STORAGE_ENTRIES, 8)?;
@@ -1811,6 +1815,8 @@ impl ToRenderer {
             122 => ToRenderer::Picked(crate::picker::get_answer(&mut d)?),
             130 => ToRenderer::DialogDone(crate::dialog::get_answer(&mut d)?),
             131 => ToRenderer::BeforeUnload(d.u64()?),
+            140 => ToRenderer::Menu(crate::ctxmenu::get_order(&mut d)?),
+            141 => ToRenderer::SavePage(crate::savepage::get_order(&mut d)?),
             120 => ToRenderer::Fill(crate::fill::get_cmd(&mut d)?),
             82 => {
                 let (dpr, touch) = (d.f32()?, d.bool()?);
@@ -1979,6 +1985,8 @@ impl ToBrowser {
                 }
                 e.f32(f.page_height);
                 e.f32(f.scroll_y);
+                e.f32(f.page_width);
+                e.f32(f.scroll_x);
                 e.u32(f.paint_us);
                 e.len(f.videos.len());
                 for v in &f.videos {
@@ -2002,12 +2010,17 @@ impl ToBrowser {
             }
             ToBrowser::Cursor(c) => {
                 let mut e = Enc::new(10);
-                e.u8(*c as u8);
+                e.str(c);
                 e.finish()
             }
             ToBrowser::HoverLink(l) => {
                 let mut e = Enc::new(11);
                 e.opt_str(l.as_deref());
+                e.finish()
+            }
+            ToBrowser::Hint(t) => {
+                let mut e = Enc::new(144);
+                e.opt_str(t.as_deref());
                 e.finish()
             }
             ToBrowser::Open { url, disposition } => {
@@ -2128,14 +2141,6 @@ impl ToBrowser {
             ToBrowser::Form(f) => {
                 let mut e = Enc::new(155);
                 f.put(&mut e);
-                e.finish()
-            }
-            ToBrowser::ContextMenu { id, x, y, link } => {
-                let mut e = Enc::new(25);
-                e.u32(*id);
-                e.f32(*x);
-                e.f32(*y);
-                e.opt_str(link.as_deref());
                 e.finish()
             }
             ToBrowser::Favicon {
@@ -2376,9 +2381,34 @@ impl ToBrowser {
                 crate::picker::put_ask(&mut e, a);
                 e.finish()
             }
+            ToBrowser::Unhandled(u) => {
+                let mut e = Enc::new(135);
+                u.put(&mut e);
+                e.finish()
+            }
             ToBrowser::Dialog(a) => {
                 let mut e = Enc::new(130);
                 crate::dialog::put_ask(&mut e, a);
+                e.finish()
+            }
+            ToBrowser::Menu(a) => {
+                let mut e = Enc::new(140);
+                crate::ctxmenu::put_ask(&mut e, a);
+                e.finish()
+            }
+            ToBrowser::MenuFile(f) => {
+                let mut e = Enc::new(141);
+                crate::ctxmenu::put_file(&mut e, f);
+                e.finish()
+            }
+            ToBrowser::SavedPage(f) => {
+                let mut e = Enc::new(142);
+                crate::savepage::put_file(&mut e, f);
+                e.finish()
+            }
+            ToBrowser::KeyFree(seq) => {
+                let mut e = Enc::new(143);
+                e.u64(*seq);
                 e.finish()
             }
             ToBrowser::UnloadGuard { nav, on } => {
@@ -2525,6 +2555,8 @@ impl ToBrowser {
                     pixels,
                     page_height: d.f32_in(0.0, 1.0e9)?,
                     scroll_y: d.f32_in(0.0, 1.0e9)?,
+                    page_width: d.f32_in(0.0, 1.0e9)?,
+                    scroll_x: d.f32_in(0.0, 1.0e9)?,
                     paint_us: d.u32()?,
                     videos: {
                         let n = d.count(MAX_VIDEO_LAYERS, 37)?;
@@ -2566,12 +2598,7 @@ impl ToBrowser {
                     },
                 })
             }
-            10 => ToBrowser::Cursor(match d.u8()? {
-                0 => Cursor::Default,
-                1 => Cursor::Pointer,
-                2 => Cursor::Text,
-                _ => return Err(DecodeError("cursor inválido")),
-            }),
+            10 => ToBrowser::Cursor(d.str(MAX_CURSOR)?),
             11 => ToBrowser::HoverLink(d.opt_str(MAX_URL)?),
             12 => ToBrowser::Open {
                 url: d.str(MAX_URL)?,
@@ -2663,12 +2690,6 @@ impl ToBrowser {
             24 => ToBrowser::Find(crate::find::get_note(&mut d)?),
             150 => ToBrowser::Typed(d.bool()?),
             155 => ToBrowser::Form(FormState::get(&mut d)?),
-            25 => ToBrowser::ContextMenu {
-                id: d.u32()?,
-                x: get_coord(&mut d)?,
-                y: get_coord(&mut d)?,
-                link: d.opt_str(MAX_URL)?,
-            },
             26 => {
                 let width = d.u32()?;
                 let height = d.u32()?;
@@ -2891,6 +2912,11 @@ impl ToBrowser {
             110 => ToBrowser::Frames(crate::frames::FrameOut::get(&mut d)?),
             122 => ToBrowser::Picker(crate::picker::get_ask(&mut d)?),
             130 => ToBrowser::Dialog(crate::dialog::get_ask(&mut d)?),
+            140 => ToBrowser::Menu(Box::new(crate::ctxmenu::get_ask(&mut d)?)),
+            141 => ToBrowser::MenuFile(crate::ctxmenu::get_file(&mut d)?),
+            142 => ToBrowser::SavedPage(crate::savepage::get_file(&mut d)?),
+            143 => ToBrowser::KeyFree(d.u64()?),
+            144 => ToBrowser::Hint(d.opt_str(MAX_TEXT)?),
             131 => ToBrowser::UnloadGuard {
                 nav: d.u64()?,
                 on: d.bool()?,
@@ -2899,6 +2925,7 @@ impl ToBrowser {
                 id: d.u64()?,
                 block: d.bool()?,
             },
+            135 => ToBrowser::Unhandled(crate::wheel::Unhandled::get(&mut d)?),
             120 => ToBrowser::Fill(crate::fill::get_event(&mut d)?),
             121 => ToBrowser::NavigatePost {
                 url: d.str(MAX_URL)?,

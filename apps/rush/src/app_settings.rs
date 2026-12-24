@@ -126,6 +126,9 @@ impl App {
         self.cfg.metrics = Metrics::from_settings(&s);
         self.cfg.keymap = Keymap::from_settings(&s.shortcuts);
         self.apply_runtime_prefs();
+        if old.content.default_zoom != s.content.default_zoom {
+            self.refresh_zoom();
+        }
         if old.appearance.start_compact != s.appearance.start_compact {
             self.compact = s.appearance.start_compact;
             self.peek = false;
@@ -270,6 +273,10 @@ impl App {
         }
         // Permissões dos sites (lista, revogar): decisões no perfil.
         if let Some(r) = privileged::handle_permissions_op(Some(&url), &req) {
+            self.send_privileged(tab, r);
+            return;
+        }
+        if let Some(r) = privileged::handle_zoom_op(Some(&url), &req) {
             self.send_privileged(tab, r);
             return;
         }
@@ -470,6 +477,9 @@ impl App {
         let Some(action) = self.cfg.keymap.lookup(&chord) else {
             return false;
         };
+        if self.offer_shortcut(action) {
+            return false;
+        }
         self.run_action(action);
         true
     }
@@ -501,14 +511,14 @@ impl App {
             Action::Back => self.back(),
             Action::Forward => self.forward(),
             Action::Reload => self.reload(),
+            Action::ReloadFresh => self.reload_fresh(),
+            Action::SavePage => self.save_page(),
+            Action::OpenFile => self.open_file(),
             Action::Home => self.go_home(),
             Action::Find => self.open_find(),
-            Action::ZoomIn => self.set_zoom(self.active_zoom() + super::ZOOM_STEP),
-            Action::ZoomOut => self.set_zoom(self.active_zoom() - super::ZOOM_STEP),
-            Action::ZoomReset => {
-                let z = self.cfg.default_zoom();
-                self.set_zoom(z);
-            }
+            Action::ZoomIn => self.zoom_by(1),
+            Action::ZoomOut => self.zoom_by(-1),
+            Action::ZoomReset => self.zoom_reset(),
             Action::ToggleCompact => {
                 self.compact = !self.compact;
                 self.peek = false;
@@ -729,7 +739,7 @@ impl App {
     pub(super) fn restore_tab(&mut self, t: &SavedTab) -> rush_core::TabId {
         let id = self.tabs.open();
         let clock = self.shared.tick();
-        let zoom = self.cfg.default_zoom();
+        let zoom = self.zoom_of(t.url().unwrap_or(""));
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.history = rush_core::History::from_entries(t.history.clone(), t.index)
                 .with_scrolls(&t.scrolls);

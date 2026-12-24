@@ -740,6 +740,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         crate::edit::keep_tree(s, epoch, &tree);
     }
     s.doc_height = tree.height;
+    s.doc_width = tree.scroll_width;
     s.stats.sync_layouts += 1;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     s.stats.sync_layout_ms += ms;
@@ -972,8 +973,10 @@ pub(crate) fn is_root_scroller(s: &State, id: NodeId) -> bool {
 /// O mais perto de `to` que `id` alcança.
 pub(crate) fn reachable(s: &State, id: NodeId, to: [f32; 2]) -> [f32; 2] {
     let max = if is_root_scroller(s, id) {
-        // Só a rolagem vertical da janela se move aos poucos.
-        [s.scroll.0, (s.doc_height - s.viewport.1).max(0.0)]
+        [
+            (s.doc_width - s.viewport.0).max(0.0),
+            (s.doc_height - s.viewport.1).max(0.0),
+        ]
     } else {
         s.box_scrolls.get(&id).map_or([0.0; 2], |b| b.max)
     };
@@ -1079,7 +1082,7 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
 }
 
 dim!(scroll_width, |s, id, b| if is_root_scroller(s, id) {
-    s.viewport.0
+    s.doc_width.max(s.viewport.0)
 } else {
     content_extent(s, id, b)[0]
 });
@@ -1219,11 +1222,17 @@ fn set_scroll_left(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 pub(crate) fn request_scroll(s: &mut State, x: f32, y: f32) {
     // Além do fim conhecido e com o documento mudado desde o layout: pode
     // haver mais página agora (conteúdo criado logo antes de rolar).
-    if y > s.doc_height - s.viewport.1 && s.boxes.is_some() && !boxes_fresh(s) {
+    let past = y > s.doc_height - s.viewport.1 || x > (s.doc_width - s.viewport.0).max(0.0);
+    if past && s.boxes.is_some() && !boxes_fresh(s) {
         flush_sync_layout_for(s, None);
     }
     let max_y = (s.doc_height - s.viewport.1).max(0.0);
-    let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let max_x = (s.doc_width - s.viewport.0).max(0.0);
+    let x = if x.is_finite() {
+        x.clamp(0.0, max_x)
+    } else {
+        0.0
+    };
     let y = if y.is_finite() {
         y.clamp(0.0, max_y.max(y.min(0.0)))
     } else {

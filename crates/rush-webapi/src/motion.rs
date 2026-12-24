@@ -115,8 +115,8 @@ fn snapped(s: &mut State, id: NodeId, to: [f32; 2], by: bool) -> Option<[f32; 2]
     };
     let (rect, max) = if geom::is_root_scroller(s, id) {
         let (w, h) = s.viewport;
-        let end = (s.doc_height - h).max(0.0);
-        (Rect::new(scroll[0], scroll[1], w, h), [scroll[0], end])
+        let end = [(s.doc_width - w).max(0.0), (s.doc_height - h).max(0.0)];
+        (Rect::new(scroll[0], scroll[1], w, h), end)
     } else {
         let c = s.box_scrolls.get(&id)?;
         let r = place(id)?;

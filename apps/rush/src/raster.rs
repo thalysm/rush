@@ -19,8 +19,9 @@ use rush_paint::Canvas;
 pub struct Work {
     /// Pintura completa (conteúdo novo, tamanho novo ou salto grande).
     pub full: bool,
-    /// Linhas deslocadas (px físicos; positivo = conteúdo subiu).
-    pub shifted: i32,
+    /// Colunas e linhas deslocadas (px físicos; positivo = o conteúdo foi
+    /// para a esquerda ou subiu).
+    pub shifted: (i32, i32),
     /// Pixels pintados.
     pub painted: u64,
 }
@@ -29,8 +30,9 @@ pub struct PageRaster {
     px: Vec<u32>,
     w: u32,
     h: u32,
-    /// Rolagem (px físicos) que o buffer mostra; `None` = conteúdo inválido.
-    scroll: Option<i32>,
+    /// Rolagem `(x, y)` (px físicos) que o buffer mostra; `None` = conteúdo
+    /// inválido.
+    scroll: Option<(i32, i32)>,
     /// Identidade do conteúdo pintado (aba, geração do layout, escala).
     key: u64,
     /// Documento de um quadro sem fundo próprio: o buffer é pré-multiplicado
@@ -109,7 +111,7 @@ impl PageRaster {
         key: u64,
         (w, h): (u32, u32),
         scale: f32,
-        scroll: i32,
+        scroll: (i32, i32),
         damage: &[Rect],
         glyphs: &dyn GlyphSource,
     ) -> (Work, Option<Rect>) {
@@ -136,21 +138,33 @@ impl PageRaster {
             return (work, Some(whole));
         };
         let mut changed: Option<Rect> = None;
-        let d = scroll - old;
-        if d != 0 {
-            if d.unsigned_abs() >= h {
+        let (dx, d) = (scroll.0 - old.0, scroll.1 - old.1);
+        if (dx, d) != (0, 0) {
+            if d.unsigned_abs() >= h || dx.unsigned_abs() >= w {
                 work.full = true;
                 work.painted += self.paint(tree, scale, scroll, whole, glyphs);
             } else {
-                self.shift(d);
-                work.shifted = d;
-                let n = d.unsigned_abs() as f32;
-                let strip = if d > 0 {
-                    Rect::new(0.0, h as f32 - n, w as f32, n)
-                } else {
-                    Rect::new(0.0, 0.0, w as f32, n)
-                };
-                work.painted += self.paint(tree, scale, scroll, strip, glyphs);
+                work.shifted = (dx, d);
+                if d != 0 {
+                    self.shift(d);
+                    let n = d.unsigned_abs() as f32;
+                    let strip = if d > 0 {
+                        Rect::new(0.0, h as f32 - n, w as f32, n)
+                    } else {
+                        Rect::new(0.0, 0.0, w as f32, n)
+                    };
+                    work.painted += self.paint(tree, scale, (old.0, scroll.1), strip, glyphs);
+                }
+                if dx != 0 {
+                    self.shift_across(dx);
+                    let n = dx.unsigned_abs() as f32;
+                    let strip = if dx > 0 {
+                        Rect::new(w as f32 - n, 0.0, n, h as f32)
+                    } else {
+                        Rect::new(0.0, 0.0, n, h as f32)
+                    };
+                    work.painted += self.paint(tree, scale, scroll, strip, glyphs);
+                }
             }
             self.scroll = Some(scroll);
             changed = Some(whole);
@@ -163,8 +177,8 @@ impl PageRaster {
                 .iter()
                 .map(|r| {
                     let m = Rect::new(
-                        r.x * scale,
-                        r.y * scale - scroll as f32,
+                        r.x * scale - scroll.0 as f32,
+                        r.y * scale - scroll.1 as f32,
                         r.w * scale,
                         r.h * scale,
                     )
@@ -185,7 +199,13 @@ impl PageRaster {
     }
 
     /// Compara o que os remendos deixaram com uma pintura do zero.
-    fn check(&mut self, tree: &LayoutTree, scale: f32, scroll: i32, glyphs: &dyn GlyphSource) {
+    fn check(
+        &mut self,
+        tree: &LayoutTree,
+        scale: f32,
+        scroll: (i32, i32),
+        glyphs: &dyn GlyphSource,
+    ) {
         let whole = Rect::new(0.0, 0.0, self.w as f32, self.h as f32);
         let had = self.px.clone();
         self.paint(tree, scale, scroll, whole, glyphs);
@@ -217,12 +237,25 @@ impl PageRaster {
         }
     }
 
+    /// O mesmo com as colunas: para a esquerda (`d > 0`) ou para a direita.
+    fn shift_across(&mut self, d: i32) {
+        let n = d.unsigned_abs() as usize;
+        for row in self.px.chunks_exact_mut(self.w as usize) {
+            let len = row.len();
+            if d > 0 {
+                row.copy_within(n..len, 0);
+            } else {
+                row.copy_within(0..len - n, n);
+            }
+        }
+    }
+
     /// Pinta `r` (px físicos do buffer, alinhado) do zero. Devolve os pixels.
     fn paint(
         &mut self,
         tree: &LayoutTree,
         scale: f32,
-        scroll: i32,
+        scroll: (i32, i32),
         r: Rect,
         glyphs: &dyn GlyphSource,
     ) -> u64 {
@@ -242,10 +275,11 @@ impl PageRaster {
             }
             c.fill_rect(r, tree.background);
         }
+        let (dx, dy) = (-(scroll.0 as f32), -(scroll.1 as f32));
         if r.w * r.h > 256.0 * 256.0 {
-            c.draw_list_parallel(&tree.items, 0.0, -(scroll as f32), scale, glyphs);
+            c.draw_list_parallel(&tree.items, dx, dy, scale, glyphs);
         } else {
-            c.draw_list(&tree.items, 0.0, -(scroll as f32), scale, glyphs);
+            c.draw_list(&tree.items, dx, dy, scale, glyphs);
         }
         c.reset_clip();
         // `RUSH_PAINT_TREE=1`: as camadas e os itens de uma pintura lenta
@@ -267,8 +301,8 @@ impl PageRaster {
             static N: AtomicU32 = AtomicU32::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 2 {
                 let area = Rect::new(
-                    r.x / scale,
-                    (r.y + scroll as f32) / scale,
+                    (r.x + scroll.0 as f32) / scale,
+                    (r.y + scroll.1 as f32) / scale,
                     r.w / scale,
                     r.h / scale,
                 );
@@ -283,13 +317,14 @@ impl PageRaster {
 }
 
 /// Pinta a parte que rola do documento em `px` (`w`×`h` px físicos), com a
-/// linha `top` do documento no alto (captura de tela).
+/// coluna `left` do documento na esquerda e a linha `top` no alto (captura
+/// de tela).
 pub fn paint_page(
     px: &mut [u32],
     (w, h): (u32, u32),
     tree: &LayoutTree,
     scale: f32,
-    top: i32,
+    (left, top): (i32, i32),
     glyphs: &dyn GlyphSource,
 ) {
     let mut c = Canvas::new(px, w, h);
@@ -298,7 +333,8 @@ pub fn paint_page(
         c.fill_rect(whole, Color::WHITE);
     }
     c.fill_rect(whole, tree.background);
-    c.draw_list_parallel(&tree.items, 0.0, -(top as f32), scale, glyphs);
+    let (dx, dy) = (-(left as f32), -(top as f32));
+    c.draw_list_parallel(&tree.items, dx, dy, scale, glyphs);
 }
 
 /// Tela sobre `px`, pré-multiplicada (`clear`) ou opaca.
@@ -434,7 +470,7 @@ mod tests {
 
     fn fresh(tree: &LayoutTree, scroll: i32) -> Vec<u32> {
         let mut r = PageRaster::new();
-        r.update(tree, 1, (40, 60), 1.5, scroll, &[], &NoGlyphs);
+        r.update(tree, 1, (40, 60), 1.5, (0, scroll), &[], &NoGlyphs);
         r.pixels().to_vec()
     }
 
@@ -442,11 +478,11 @@ mod tests {
     fn scroll_shift_matches_full_paint() {
         let tree = page();
         let mut r = PageRaster::new();
-        let (w, _) = r.update(&tree, 1, (40, 60), 1.5, 0, &[], &NoGlyphs);
+        let (w, _) = r.update(&tree, 1, (40, 60), 1.5, (0, 0), &[], &NoGlyphs);
         assert!(w.full);
         for s in [7, 30, 29, 100, 13, 13, 500, 470] {
-            let (w, _) = r.update(&tree, 1, (40, 60), 1.5, s, &[], &NoGlyphs);
-            assert!(w.full || w.painted < 40 * 60 || w.shifted == 0);
+            let (w, _) = r.update(&tree, 1, (40, 60), 1.5, (0, s), &[], &NoGlyphs);
+            assert!(w.full || w.painted < 40 * 60 || w.shifted == (0, 0));
             assert_eq!(r.pixels(), &fresh(&tree, s)[..], "rolagem {s}");
         }
         // Dano repinta só a área pedida.
@@ -455,15 +491,43 @@ mod tests {
             1,
             (40, 60),
             1.5,
-            470,
+            (0, 470),
             &[Rect::new(0.0, 320.0, 5.0, 5.0)],
             &NoGlyphs,
         );
         assert!(!w.full && w.painted < 40 * 60);
         assert!(ch.is_some());
         // Conteúdo novo: pinta tudo.
-        let (w, _) = r.update(&tree, 2, (40, 60), 1.5, 470, &[], &NoGlyphs);
+        let (w, _) = r.update(&tree, 2, (40, 60), 1.5, (0, 470), &[], &NoGlyphs);
         assert!(w.full);
+    }
+
+    #[test]
+    fn sideways_scroll_matches_full_paint() {
+        let items = (0..200)
+            .map(|i| DisplayItem::Rect {
+                rect: Rect::new((i % 20) as f32 * 10.0, (i / 20) as f32 * 20.0, 10.0, 20.0),
+                color: Color::rgb(i as u8, (i * 7) as u8, 255 - i as u8),
+            })
+            .collect();
+        let tree = LayoutTree {
+            items,
+            height: 200.0,
+            width: 27.0,
+            scroll_width: 200.0,
+            background: Color::WHITE,
+            ..Default::default()
+        };
+        let show = |r: &mut PageRaster, at| r.update(&tree, 1, (40, 60), 1.5, at, &[], &NoGlyphs);
+        let mut r = PageRaster::new();
+        show(&mut r, (0, 0));
+        for at in [(7, 0), (30, 12), (12, 30), (200, 30), (200, 0), (190, 5)] {
+            let (w, _) = show(&mut r, at);
+            assert!(w.full || w.painted < 2 * 40 * 60);
+            let mut fresh = PageRaster::new();
+            show(&mut fresh, at);
+            assert_eq!(r.pixels(), fresh.pixels(), "rolagem {at:?}");
+        }
     }
 
     #[test]

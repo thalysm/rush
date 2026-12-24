@@ -1866,7 +1866,7 @@ fn closest(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 
 // --------------------------------------------------- foco e geometria
 
-pub(crate) fn is_contenteditable(doc: &rush_dom::Document, id: NodeId) -> bool {
+pub fn is_contenteditable(doc: &rush_dom::Document, id: NodeId) -> bool {
     let mut cur = Some(id);
     while let Some(n) = cur {
         if let Some(e) = doc.element(n) {
@@ -4655,7 +4655,7 @@ fn queue_media_event(s: &mut State, id: NodeId, kind: &'static str) {
     });
 }
 
-fn resolve_media_src(s: &State, id: NodeId) -> String {
+pub(crate) fn resolve_media_src(s: &State, id: NodeId) -> String {
     let raw = s
         .doc
         .element(id)

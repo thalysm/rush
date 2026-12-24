@@ -97,7 +97,7 @@ impl App {
     }
 
     pub(super) fn open_find(&mut self) {
-        self.ctx_menu = None;
+        self.x.menu = None;
         self.blur_url();
         self.find.open = true;
         self.find.focus = true;

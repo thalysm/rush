@@ -163,3 +163,28 @@ O JS, o layout e a pintura dividem uma thread. Numa página como a galeria da Ne
 Quadros por segundo rolando a galeria (1280×820, a mesma máquina, uma medição de cada):
 antes 10 a 87; depois 17 a 240. Os valores baixos, de 17 a 19, são os segundos em que
 chegam levas de capas: ali a rolagem ainda engasga.
+
+## Adendo (dezembro de 2026): o evento `wheel`, para o lado e `Ctrl`+roda
+
+A página agora ouve a roda, e só quem pode cancelar a segura (`renderer/wheel.rs`):
+
+- **Sem ouvinte, ou só passivos** (os de `window`, `document` e `<body>` são passivos se
+  a página não disser o contrário, como no Chrome): a página rola na hora, inclusive com
+  um script no meio. Quem ouve recebe os passos depois do quadro, somados e com
+  `cancelable: false`. O elemento sob o ponteiro é procurado uma vez por gesto, e os
+  passos seguintes vão para ele: procurá-lo a cada entrega custava de 1 a 8 ms na página
+  de 1600 cartões; assim a entrega custa 0,14 ms, no máximo a cada 150 ms.
+- **Ouvinte não passivo no caminho do ponteiro**: é perguntado no primeiro passo. Se não
+  cancelar, o resto do gesto (até 500 ms sem passos ou o ponteiro andar 10 px) segue sem
+  esperar por ele; se cancelar, cada passo pergunta de novo.
+- **Script ocupado ou ouvinte lento**: quem pode cancelar tem 400 ms (o prazo do Firefox).
+  Depois disso a página rola, e o evento chega sem poder ser cancelado. O `Ctrl`+roda é a
+  exceção: espera a resposta, porque o zoom muda o layout.
+- **`Ctrl`+roda e botões laterais** são da janela: o renderer responde
+  `ToBrowser::Unhandled`, e o navegador só atende ao que a pessoa acabou de fazer naquela
+  aba (o zoom, até a soma dos passos mandados). Botão lateral sem resposta em 500 ms anda
+  no histórico assim mesmo.
+
+A página rola para o lado quando algo dela passa da janela (`LayoutTree::scroll_width`: o
+`<body>` e o que foi pintado; uma caixa vazia não conta). O histórico guarda só a altura:
+voltar a uma página rolada para o lado a mostra do começo da linha.
