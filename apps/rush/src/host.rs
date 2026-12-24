@@ -30,6 +30,7 @@ use rush_ipc::{
     read_message, write_message, Commit, FetchRequest, Frame, Surface, ToBrowser, ToRenderer,
     Viewport, WsEventMsg,
 };
+use rush_net::csp::Referrer;
 
 use crate::convert;
 use crate::internal::AppLoader;
@@ -386,8 +387,9 @@ pub struct Host {
     pub sandbox: String,
     /// Tempo para criar o processo (ms).
     pub spawn_ms: f64,
-    /// Política e dono do próximo documento ([`Host::protect`]).
-    protect: (Vec<(bool, String)>, String),
+    /// Políticas do próximo documento ([`Host::protect`]): as CSP, o dono e
+    /// a do `Referer`.
+    protect: (Vec<(bool, String)>, String, u8),
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -591,9 +593,11 @@ impl Host {
             .and_then(rush_sys::Child::cpu_time)
     }
 
-    /// Políticas de segurança (CSP) do próximo [`commit`](Self::commit), e o
-    /// endereço que `'self'` quer dizer nelas (vazio: o do documento).
-    pub fn protect(&mut self, mut policy: Vec<(bool, String)>, owner: String) {
+    /// Os cabeçalhos do próximo [`commit`](Self::commit) que dizem o que o
+    /// documento pode (CSP, `Referrer-Policy`), e o endereço que `'self'` quer
+    /// dizer neles (vazio: o do documento).
+    pub fn protect(&mut self, headers: &[(String, String)], owner: String) {
+        let mut policy = rush_net::csp::Policy::from_headers(headers);
         policy.truncate(rush_ipc::MAX_POLICIES);
         for (_, p) in &mut policy {
             // Uma que não cabe na mensagem não pode sumir: fecha tudo.
@@ -601,13 +605,13 @@ impl Host {
                 *p = "default-src 'none'".into();
             }
         }
-        self.protect = (policy, owner);
+        self.protect = (policy, owner, Referrer::code(referrer_of(headers)));
     }
 
     /// Entrega o documento buscado pelo navegador (ou o erro da busca) e
     /// trava o processo na origem dele.
     pub fn commit(&mut self, nav: u64, url: &str, res: Result<Resource, String>) {
-        let (policy, owner) = std::mem::take(&mut self.protect);
+        let (policy, owner, referrer) = std::mem::take(&mut self.protect);
         let (final_url, commit) = match res {
             Ok(r) => (
                 r.url.clone(),
@@ -620,6 +624,7 @@ impl Host {
                     error: None,
                     policy,
                     owner,
+                    referrer,
                 },
             ),
             Err(e) => (
@@ -633,6 +638,7 @@ impl Host {
                     error: Some(e.chars().take(4000).collect()),
                     policy: Vec::new(),
                     owner: String::new(),
+                    referrer: 0,
                 },
             ),
         };
@@ -1292,8 +1298,10 @@ pub fn orb_should_strip(req: &Request, res: &Response) -> bool {
     let html = mime == "text/html";
     let xml = (mime == "text/xml" || mime == "application/xml" || mime.ends_with("+xml"))
         && !mime.contains("svg");
-    let opaque_fetch = matches!(req.destination, Destination::Fetch)
-        && res.kind == rush_engine::ResponseType::Opaque;
+    let opaque_fetch = matches!(
+        req.destination,
+        Destination::Fetch | Destination::EventSource
+    ) && res.kind == rush_engine::ResponseType::Opaque;
     json || ((html || xml) && nosniff) || opaque_fetch
 }
 
@@ -1871,6 +1879,14 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
         attachment: None,
         headers: Vec::new(),
     })
+}
+
+/// `Referrer-Policy` de uma resposta.
+pub fn referrer_of(headers: &[(String, String)]) -> Option<Referrer> {
+    let told = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("referrer-policy"));
+    told.rev().find_map(|(_, v)| Referrer::header(v))
 }
 
 /// Um formulário enviado por `POST` pela aba. `from`: endereço e origem de

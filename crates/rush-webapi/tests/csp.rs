@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rush_csp::Policy;
+use rush_csp::{Policy, Referrer};
 use rush_engine::{Guarded, Page, Request, Resource, ResourceLoader, Response};
 use rush_webapi::{Options, WebRuntime};
 
@@ -19,10 +19,13 @@ impl ResourceLoader for Net {
         rush_webapi::url::resolve(base, href)
     }
     fn request(&self, req: &Request) -> Result<Response, String> {
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("{} {}", req.method, req.url));
+        self.0.lock().unwrap().push(format!(
+            "{} {} {:?} {}",
+            req.method,
+            req.url,
+            req.destination,
+            req.asker.referrer.map_or("-", Referrer::name)
+        ));
         let name = req.url.rsplit('/').next().unwrap_or("");
         let (kind, body) = match name.rsplit_once('.') {
             Some((_, "js")) => ("text/javascript", script(name)),
@@ -192,6 +195,29 @@ fn connections_frames_and_forms_follow_the_policy() {
         assert!(seen.contains(want), "{want}: {seen}");
     }
     assert!(t.asked("POST https://a.test/r"));
+}
+
+#[test]
+fn requests_say_what_they_are_and_how_much_to_tell() {
+    let html =
+        "<meta name=referrer content=same-origin><script src=a.js referrerpolicy=origin></script>";
+    let mut t = Tab::open(&[], html);
+    t.eval(
+        "fetch('/1'); fetch('/2', { referrerPolicy: 'unsafe-url' }); fetch('/3', { referrer: '' });\
+         const r = new Request('/4', { referrerPolicy: 'origin' }); fetch(new Request(r));\
+         new EventSource('https://b.test/5'); 0",
+    );
+    t.settle();
+    for want in [
+        "a.js Script origin",
+        "/1 Fetch same-origin",
+        "/2 Fetch unsafe-url",
+        "/3 Fetch no-referrer",
+        "/4 Fetch origin",
+        "/5 EventSource same-origin",
+    ] {
+        assert!(t.asked(want), "{want}: {:?}", t.net.0.lock().unwrap());
+    }
 }
 
 #[test]

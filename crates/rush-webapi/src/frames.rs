@@ -8,6 +8,7 @@
 //! com `sandbox` sem `allow-same-origin`, que é de outra origem, e o que tem
 //! script para rodar: aqui dentro ele só teria o DOM.
 
+use rush_csp::Referrer;
 use rush_dom::{Document, NodeId};
 use rush_engine::Page;
 use rush_ipc::frames::{
@@ -177,7 +178,6 @@ fn open_of(doc: &Document, n: NodeId, base: &str, gen: u32) -> Option<FrameOut> 
     let source = source_of(doc, n, base)?;
     let e = doc.element(n)?;
     let text = |k: &str| e.attr(k).unwrap_or("").to_string();
-    let policy = text("referrerpolicy").to_ascii_lowercase();
     let mut allow = text("allow");
     if e.attr("allowfullscreen").is_some() {
         allow.push_str("; fullscreen *");
@@ -190,7 +190,7 @@ fn open_of(doc: &Document, n: NodeId, base: &str, gen: u32) -> Option<FrameOut> 
         // Os dois só liberam: cortados, restringem mais.
         sandbox: e.attr("sandbox").map(|s| clipped(s.to_string(), MAX_ATTR)),
         allow: clipped(allow, MAX_ATTR),
-        no_referrer: policy == "no-referrer",
+        referrer_policy: Referrer::code(Referrer::parse(&text("referrerpolicy"))),
     })
 }
 
@@ -314,6 +314,13 @@ pub(crate) fn update(s: &mut State, n: NodeId, entered: bool) {
         queue_load(s, n);
         return;
     };
+    if let FrameOut::Open {
+        referrer_policy: r @ 0,
+        ..
+    } = &mut open
+    {
+        *r = Referrer::code(s.policy.referrer());
+    }
     if let FrameOut::Open {
         source: src @ (FrameSource::Url(_) | FrameSource::Inline { .. }),
         ..

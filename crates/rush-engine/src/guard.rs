@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rush_csp::{Asker, Inline, Kind, Policy};
+use rush_csp::{Asker, Inline, Kind, Policy, Referrer};
 use rush_dom::{Document, ElementData, NodeId};
 
 use crate::{
@@ -22,7 +22,7 @@ fn kind_of(d: Destination) -> Option<Kind> {
         Destination::Script => Some(Kind::Script),
         Destination::Font => Some(Kind::Font),
         Destination::Image => Some(Kind::Image),
-        Destination::Fetch => Some(Kind::Connect),
+        Destination::Fetch | Destination::EventSource => Some(Kind::Connect),
         Destination::Document | Destination::Iframe | Destination::Other => None,
     }
 }
@@ -49,6 +49,13 @@ impl Guarded {
         let mut req = Cow::Borrowed(req);
         if let Some(url) = self.policy.upgraded(&req.url) {
             req.to_mut().url = url;
+        }
+        if let Some(p) = self
+            .policy
+            .referrer()
+            .filter(|_| req.asker.referrer.is_none())
+        {
+            req.to_mut().asker.referrer = Some(p);
         }
         match kind_of(req.destination) {
             Some(k) if !self.policy.fetch(k, &req.url, false, &req.asker) => Err(REFUSED.into()),
@@ -171,6 +178,7 @@ pub fn asker_of(e: &ElementData, parser_inserted: bool) -> Asker {
         nonce: text("nonce"),
         integrity: text("integrity"),
         parser_inserted,
+        referrer: e.attr("referrerpolicy").and_then(Referrer::parse),
     }
 }
 
@@ -211,6 +219,16 @@ pub(crate) fn screen(
     let Some(policy) = loader.policy() else {
         return blocked;
     };
+    if own {
+        let named = |e: &&ElementData| {
+            let name = e.attr("name").filter(|_| &*e.tag == "meta");
+            name.is_some_and(|n| n.trim().eq_ignore_ascii_case("referrer"))
+        };
+        doc.descendants(NodeId::ROOT)
+            .filter_map(|n| doc.element(n).filter(named)?.attr("content"))
+            .filter_map(Referrer::meta)
+            .for_each(|p| policy.set_referrer(p));
+    }
     if !policy.any() && (!own || meta_policies(doc).is_empty()) {
         return blocked;
     }
@@ -343,6 +361,30 @@ mod tests {
         req.url = "https://a.test/b".into();
         assert_eq!(g.request(&req).unwrap_err(), TAMPERED);
         assert!(g.request_streaming(&req, &mut Keep(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn requests_carry_the_referrer_policy() {
+        struct Tell;
+        impl ResourceLoader for Tell {
+            fn fetch(&self, url: &str) -> Result<Resource, String> {
+                Err(url.into())
+            }
+            fn resolve(&self, _: &str, href: &str) -> Option<String> {
+                Some(href.into())
+            }
+            fn request(&self, req: &Request) -> Result<Response, String> {
+                Err(req.asker.referrer.map_or("nada", Referrer::name).into())
+            }
+        }
+        let g = Guarded::new(Arc::new(Tell), Policy::new("https://a.test/"));
+        let mut req = Request::subresource("https://b.test/", Destination::Image, None);
+        assert_eq!(g.request(&req).unwrap_err(), "nada");
+        let html = "<meta name=referrer content=never><meta name=Referrer content=origin>";
+        Page::from_html("https://a.test/", html, &*g);
+        assert_eq!(g.request(&req).unwrap_err(), "origin");
+        req.asker.referrer = Some(Referrer::UnsafeUrl);
+        assert_eq!(g.request(&req).unwrap_err(), "unsafe-url");
     }
 
     #[test]

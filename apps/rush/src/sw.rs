@@ -1136,7 +1136,7 @@ fn dest_name(d: Destination) -> &'static str {
         Destination::Script => "script",
         Destination::Font => "font",
         Destination::Image => "image",
-        Destination::Fetch | Destination::Other => "",
+        Destination::Fetch | Destination::EventSource | Destination::Other => "",
     }
 }
 

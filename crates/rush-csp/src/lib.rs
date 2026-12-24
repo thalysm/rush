@@ -8,6 +8,7 @@
 
 mod addr;
 mod hash;
+mod referrer;
 mod source;
 
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ use std::sync::{Mutex, RwLock};
 
 use addr::Url;
 pub use hash::{digest, integrity_ok, Alg};
+pub use referrer::Referrer;
 use source::{list_allows, Flags};
 
 /// Violações guardadas à espera da página (o resto só é barrado).
@@ -160,6 +162,8 @@ pub struct Asker {
     /// Veio no HTML (e não de `createElement`): com `'strict-dynamic'`, só
     /// passa com nonce ou hash.
     pub parser_inserted: bool,
+    /// `referrerpolicy` dele (`None`: a do documento).
+    pub referrer: Option<Referrer>,
 }
 
 /// Uma política: um cabeçalho ou `<meta>`, até a vírgula.
@@ -344,6 +348,7 @@ pub struct Policy {
     page: Url,
     list: RwLock<Vec<Csp>>,
     pending: Mutex<Vec<Violation>>,
+    referrer: RwLock<Option<Referrer>>,
 }
 
 impl Policy {
@@ -356,6 +361,18 @@ impl Policy {
             page: Url::parse(page).unwrap_or_else(nowhere),
             list: RwLock::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
+            referrer: RwLock::new(None),
+        }
+    }
+
+    /// `Referrer-Policy` do documento (cabeçalho ou `<meta>`).
+    pub fn referrer(&self) -> Option<Referrer> {
+        self.referrer.read().ok().and_then(|r| *r)
+    }
+
+    pub fn set_referrer(&self, p: Referrer) {
+        if let Ok(mut r) = self.referrer.write() {
+            *r = Some(p);
         }
     }
 
@@ -515,6 +532,7 @@ impl Policy {
             page: self.page.clone(),
             list: RwLock::new(self.list.read().map(|l| l.clone()).unwrap_or_default()),
             pending: Mutex::new(Vec::new()),
+            referrer: RwLock::new(self.referrer()),
         }
     }
 

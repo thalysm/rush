@@ -200,6 +200,8 @@ pub struct Commit {
     /// O endereço que `'self'` quer dizer, se o do documento não tem site
     /// (`srcdoc`, `blob:`, `data:`); vazio: o do documento.
     pub owner: String,
+    /// `Referrer-Policy` (0: nenhuma dita).
+    pub referrer: u8,
 }
 
 /// Pedido de rede do renderer (espelho de `rush_engine::Request`). As
@@ -217,13 +219,16 @@ pub struct FetchRequest {
     pub referrer: Option<String>,
     pub origin: Option<String>,
     pub destination: u8,
+    /// `Referrer-Policy` do pedido (0: nenhuma dita).
+    pub referrer_policy: u8,
 }
 
 pub const MODE_MAX: u8 = 3;
 pub const CREDENTIALS_MAX: u8 = 2;
 pub const REDIRECT_MAX: u8 = 2;
 pub const CACHE_MAX: u8 = 5;
-pub const DESTINATION_MAX: u8 = 6;
+pub const DESTINATION_MAX: u8 = 7;
+pub const REFERRER_MAX: u8 = 8;
 pub const KIND_MAX: u8 = 3;
 
 /// Resposta de rede (espelho de `rush_engine::Response`).
@@ -1047,6 +1052,7 @@ fn put_req(e: &mut Enc, req: &FetchRequest) {
     e.opt_str(req.referrer.as_deref());
     e.opt_str(req.origin.as_deref());
     e.u8(req.destination);
+    e.u8(req.referrer_policy);
 }
 
 fn get_req(d: &mut Dec) -> Result<FetchRequest> {
@@ -1073,6 +1079,7 @@ fn get_req(d: &mut Dec) -> Result<FetchRequest> {
         referrer: d.opt_str(MAX_URL)?,
         origin: d.opt_str(MAX_URL)?,
         destination: small(d, DESTINATION_MAX)?,
+        referrer_policy: small(d, REFERRER_MAX)?,
     })
 }
 
@@ -1126,6 +1133,7 @@ impl ToRenderer {
                     e.str(p);
                 }
                 e.str(&c.owner);
+                e.u8(c.referrer);
                 e.finish()
             }
             ToRenderer::Resize { view, surface } => {
@@ -1583,6 +1591,7 @@ impl ToRenderer {
                         .collect::<Result<_>>()?
                 },
                 owner: d.str(MAX_URL)?,
+                referrer: small(&mut d, REFERRER_MAX)?,
             }),
             3 => {
                 let view = get_view(&mut d)?;

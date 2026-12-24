@@ -19,6 +19,8 @@ pub enum Destination {
     Image,
     /// `fetch()`/XHR (destino vazio no padrão).
     Fetch,
+    /// `EventSource`: o navegador põe os cabeçalhos dele, sem pré-voo.
+    EventSource,
     Other,
     /// Documento de um `<iframe>` (navegação aninhada).
     Iframe,
@@ -33,7 +35,7 @@ impl Destination {
             Destination::Document => 5,
             Destination::Style | Destination::Script | Destination::Iframe => 4,
             Destination::Font => 3,
-            Destination::Fetch => 2,
+            Destination::Fetch | Destination::EventSource => 2,
             Destination::Other => 1,
             Destination::Image => 0,
         }
@@ -48,7 +50,7 @@ impl Destination {
             Destination::Script => "script",
             Destination::Font => "font",
             Destination::Image => "image",
-            Destination::Fetch | Destination::Other => "empty",
+            Destination::Fetch | Destination::EventSource | Destination::Other => "empty",
         }
     }
 }
@@ -132,9 +134,8 @@ pub struct Request {
     pub credentials: Credentials,
     pub redirect: RedirectMode,
     pub cache: CacheMode,
-    /// URL do documento que pediu (`Referer` segue a política
-    /// `strict-origin-when-cross-origin` do Chrome). `None`: sem
-    /// referenciador (navegação digitada).
+    /// URL do documento que pediu; quanto dela vai no `Referer` é com
+    /// `asker.referrer`. `None`: sem referenciador (navegação digitada).
     pub referrer: Option<String>,
     /// Origem de quem pediu (`https://exemplo.com`). Decide mesma origem
     /// (CORS, credenciais), o contexto `SameSite` dos cookies e a partição do

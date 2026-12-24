@@ -7,6 +7,7 @@ use rush_engine::{
     CacheMode, Credentials, Destination, RedirectMode, Request, RequestMode, Response, ResponseType,
 };
 use rush_ipc::{FetchRequest, FetchResponse};
+use rush_net::csp::{Asker, Referrer};
 
 fn mode_to(m: RequestMode) -> u8 {
     match m {
@@ -90,6 +91,7 @@ fn dest_to(d: Destination) -> u8 {
         Destination::Fetch => 5,
         // Navegações são do navegador: um quadro nunca sai daqui.
         Destination::Other | Destination::Iframe => 6,
+        Destination::EventSource => 7,
     }
 }
 
@@ -101,6 +103,7 @@ fn dest_from(v: u8) -> Destination {
         3 => Destination::Font,
         4 => Destination::Image,
         5 => Destination::Fetch,
+        7 => Destination::EventSource,
         _ => Destination::Other,
     }
 }
@@ -136,6 +139,7 @@ pub fn request_to_ipc(r: &Request) -> FetchRequest {
         referrer: r.referrer.clone(),
         origin: r.origin.clone(),
         destination: dest_to(r.destination),
+        referrer_policy: Referrer::code(r.asker.referrer),
     }
 }
 
@@ -154,6 +158,10 @@ pub fn request_from_ipc(r: FetchRequest) -> Request {
         referrer: r.referrer,
         origin: r.origin,
         destination: dest_from(r.destination),
+        asker: Asker {
+            referrer: Referrer::from_code(r.referrer_policy),
+            ..Asker::default()
+        },
         ..Request::default()
     }
 }
@@ -200,6 +208,7 @@ mod tests {
             Destination::Image,
             Destination::Fetch,
             Destination::Other,
+            Destination::EventSource,
         ] {
             assert_eq!(dest_from(dest_to(d)), d);
             assert!(dest_to(d) <= rush_ipc::DESTINATION_MAX);

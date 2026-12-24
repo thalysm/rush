@@ -38,7 +38,7 @@ use rush_ipc::{
     read_message, write_message, Button, Commit, Cursor, Disposition, FetchResponse, Frame, IRect,
     InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport, WsEventMsg,
 };
-use rush_net::csp::Policy;
+use rush_net::csp::{Policy, Referrer};
 use rush_paint::Canvas;
 use rush_text::{DocFonts, Fonts};
 use rush_webapi::{DomMutation, MediaCmd, Modifiers, PickedFileData};
@@ -1911,6 +1911,9 @@ impl Renderer {
         if !is_error && rush_engine::is_markup(&c.content_type, &c.body) {
             for (report_only, p) in &c.policy {
                 self.guard.rules().add(p, *report_only);
+            }
+            if let Some(p) = Referrer::from_code(c.referrer) {
+                self.guard.rules().set_referrer(p);
             }
         }
         let js = self.wants_js(&url, is_error, pdf::is_pdf(&c.content_type));

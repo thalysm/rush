@@ -1475,8 +1475,9 @@
     if (this.mode === 'navigate') throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.");
     this._v.cache = init.cache || (bi && bi.cache) || 'default';
     this._v.redirect = init.redirect || (bi && bi.redirect) || 'follow';
-    this._v.referrer = 'about:client';
-    this._v.referrerPolicy = init.referrerPolicy || '';
+    // Vazio é "sem Referer"; o endereço que a página escolher não muda nada.
+    this._v.referrer = (init.referrer === undefined ? bi && bi.referrer : init.referrer) === '' ? '' : 'about:client';
+    this._v.referrerPolicy = init.referrerPolicy || (bi && bi.referrerPolicy) || '';
     this._v.integrity = String(init.integrity || (bi && bi.integrity) || '');
     this._v.keepalive = !!init.keepalive;
     if (init.body != null && (this.method === 'GET' || this.method === 'HEAD')) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
@@ -1493,6 +1494,7 @@
     def(this, '_i', {
       url: this.url, method: this.method, headers: this.headers, signal: this.signal,
       credentials: this.credentials, mode: this.mode, cache: this.cache, redirect: this.redirect,
+      referrer: this.referrer, referrerPolicy: this.referrerPolicy,
       integrity: this.integrity
     });
   }
@@ -1599,7 +1601,7 @@
     o.headers.forEach(function (p) { flat.push(p[0], p[1]); });
     var body = null;
     if (o.body) body = o.body.bytes ? o.body.bytes : o.body.text;
-    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', last, o.integrity || ''].join(' ');
+    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', last, o.referrerPolicy || '-', o.integrity || ''].join(' ');
     return [flat, body, opts];
   }
 
@@ -1620,7 +1622,7 @@
       }, 0);
       return 0;
     }
-    var a = rawOpts(o, 'stream');
+    var a = rawOpts(o, o.events ? 'events' : 'stream');
     return N.fetch(o.url, o.method, a[0], a[1], a[2], cb);
   }
 
@@ -1644,6 +1646,7 @@
           url: ri.url, method: ri.method, headers: ri.headers._h,
           body: req._nobody ? null : req._bt,
           mode: ri.mode, credentials: ri.credentials, redirect: ri.redirect, cache: ri.cache,
+          referrerPolicy: ri.referrer === '' ? 'no-referrer' : ri.referrerPolicy,
           integrity: ri.integrity
         }, function (kind, a, b, c, d, e, f) {
           if (kind === 'head') {

@@ -256,6 +256,7 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         error: None,
         policy: Vec::new(),
         owner: String::new(),
+        referrer: 0,
     }));
     r1.wait_for(
         timeout,
@@ -273,6 +274,7 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         error: None,
         policy: Vec::new(),
         owner: String::new(),
+        referrer: 0,
     }));
     let committed_b = r1.wait_for(timeout, |m| {
         matches!(m, ToBrowser::Committed { nav: 2, .. })
@@ -295,6 +297,7 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         error: None,
         policy: Vec::new(),
         owner: String::new(),
+        referrer: 0,
     }));
     let committed_c = r2.wait_for(timeout, |m| {
         matches!(m, ToBrowser::Committed { nav: 3, .. })
@@ -317,6 +320,7 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         error: None,
         policy: Vec::new(),
         owner: String::new(),
+        referrer: 0,
     }));
     let committed_back = r1.wait_for(timeout, |m| {
         matches!(m, ToBrowser::Committed { nav: 4, .. })
@@ -354,6 +358,7 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
             error: None,
             policy: Vec::new(),
             owner: String::new(),
+            referrer: 0,
         }));
         let want = format!("{got} {width} loading function");
         r1.wait_for(timeout, |m| match m {

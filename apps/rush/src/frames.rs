@@ -29,7 +29,7 @@ use rush_ipc::frames::{
     FrameSlot, FrameSource, PostBody, ROOT_FRAME,
 };
 use rush_ipc::{Disposition, IRect, InputEvent, PermissionKind, ToBrowser, ToRenderer, Viewport};
-use rush_net::csp::Policy;
+use rush_net::csp::{Policy, Referrer};
 
 use crate::adblock;
 use crate::host::{self, site_of, FrameLock, Host, HostEvent, NavFetch, Sink};
@@ -108,6 +108,7 @@ struct Doc {
     origin: Option<String>,
     /// Políticas CSP dos cabeçalhos; `true`: só avisam.
     policy: Vec<(bool, String)>,
+    referrer: Option<Referrer>,
     /// O que `'self'` quer dizer nelas, se o documento herdou as de quem o
     /// fez (`srcdoc`, `blob:`, `data:`).
     owner: String,
@@ -542,6 +543,7 @@ impl Frames {
             url: url.to_string(),
             origin: origin_of(url),
             policy: Policy::from_headers(headers),
+            referrer: host::referrer_of(headers),
             owner: String::new(),
             live: false,
         };
@@ -782,7 +784,7 @@ impl Frames {
             source,
             sandbox,
             allow,
-            no_referrer,
+            referrer_policy,
         } = open
         else {
             return out;
@@ -844,7 +846,16 @@ impl Frames {
             n.granted = granted;
             n.allow = allow;
         }
-        self.load(env, root, id, parent, source, None, no_referrer, &mut out);
+        self.load(
+            env,
+            root,
+            id,
+            parent,
+            source,
+            None,
+            Referrer::from_code(referrer_policy),
+            &mut out,
+        );
         out
     }
 
@@ -858,7 +869,7 @@ impl Frames {
         from: u32,
         source: FrameSource,
         post: Option<PostBody>,
-        no_referrer: bool,
+        referrer: Option<Referrer>,
         out: &mut Vec<Effect>,
     ) {
         let nav = self.next_nav;
@@ -881,10 +892,11 @@ impl Frames {
         };
         n.nav = nav;
         n.loading = true;
-        n.referrer = match (no_referrer, url.as_str()) {
-            (true, _) => String::new(),
-            (false, "about:blank" | "about:srcdoc") => asker.url.clone(),
-            (false, u) => rush_net::referrer_for(&asker.url, u),
+        let policy = referrer.or(asker.referrer).unwrap_or_default();
+        n.referrer = match url.as_str() {
+            _ if policy == Referrer::NoReferrer => String::new(),
+            "about:blank" | "about:srcdoc" => asker.url.clone(),
+            u => rush_net::referrer_for(&asker.url, u, policy),
         };
         let js = n.granted.has(Allowed::SCRIPTS);
         let downloads = n.granted.has(Allowed::DOWNLOADS);
@@ -921,6 +933,9 @@ impl Frames {
             FrameSource::Url(_) => None,
         };
         if let Some((url, content_type, body)) = inline {
+            let told = asker
+                .referrer
+                .map(|p| ("referrer-policy".to_string(), p.name().to_string()));
             let doc = NavFetch {
                 resource: Resource {
                     url: url.clone(),
@@ -934,6 +949,7 @@ impl Frames {
                     .policy
                     .iter()
                     .map(|(report_only, p)| (csp_header(*report_only).into(), p.clone()))
+                    .chain(told)
                     .collect(),
             };
             // `blob:`, `srcdoc` e `about:blank` têm a origem de quem os fez.
@@ -955,7 +971,8 @@ impl Frames {
         req.mode = RequestMode::Navigate;
         req.credentials = Credentials::Include;
         req.origin = Some(asker.origin.clone().unwrap_or_else(|| "null".into()));
-        req.referrer = (!no_referrer && is_http(&asker.url)).then(|| asker.url.clone());
+        req.referrer = is_http(&asker.url).then(|| asker.url.clone());
+        req.asker.referrer = Some(policy);
         req.top_site = Some(context);
         if let Some(p) = post {
             req.method = "POST".into();
@@ -1199,7 +1216,8 @@ impl Frames {
             num: n.doc.num + 1,
             url: final_url,
             origin: origin.clone(),
-            policy: policy.clone(),
+            policy,
+            referrer: host::referrer_of(&headers),
             owner: owner.clone(),
             live: false,
         };
@@ -1230,7 +1248,7 @@ impl Frames {
         // A árvore vai antes do documento: os scripts dele já leem `parent`.
         self.send_tree(root);
         if let Some(h) = self.nodes.get_mut(&id).and_then(|n| n.host.as_mut()) {
-            h.protect(policy, owner);
+            h.protect(&headers, owner);
             h.commit(nav, url, res);
         }
         self.send(root, parent, FrameIn::Opaque { node, opaque });
@@ -1531,7 +1549,7 @@ impl Frames {
                 log(|| format!("quadro {to} não pode abrir {scheme}:"));
                 return;
             }
-            self.load(env, root, to, from, FrameSource::Url(url), post, false, out);
+            self.load(env, root, to, from, FrameSource::Url(url), post, None, out);
         }
     }
 
@@ -1692,7 +1710,7 @@ impl Frames {
                         id,
                         FrameSource::Url(url),
                         None,
-                        false,
+                        None,
                         &mut out,
                     );
                 }

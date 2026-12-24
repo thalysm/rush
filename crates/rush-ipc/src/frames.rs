@@ -207,7 +207,7 @@ pub enum FrameOut {
         sandbox: Option<String>,
         /// Atributo `allow` (permissões concedidas ao quadro).
         allow: String,
-        no_referrer: bool,
+        referrer_policy: u8,
     },
     Renamed {
         node: u32,
@@ -444,7 +444,7 @@ impl FrameOut {
                 source,
                 sandbox,
                 allow,
-                no_referrer,
+                referrer_policy,
             } => {
                 e.u8(1);
                 e.u32(*node);
@@ -468,7 +468,7 @@ impl FrameOut {
                 }
                 e.opt_str(sandbox.as_deref());
                 e.str(allow);
-                e.bool(*no_referrer);
+                e.u8(*referrer_policy);
             }
             FrameOut::Renamed { node, name } => {
                 e.u8(2);
@@ -581,7 +581,10 @@ impl FrameOut {
                 },
                 sandbox: d.opt_str(MAX_ATTR)?,
                 allow: d.str(MAX_ATTR)?,
-                no_referrer: d.bool()?,
+                referrer_policy: match d.u8()? {
+                    v if v <= crate::REFERRER_MAX => v,
+                    _ => return Err(DecodeError("política de Referer inválida")),
+                },
             },
             2 => FrameOut::Renamed {
                 node: d.u32()?,

@@ -1140,6 +1140,7 @@ impl Page {
             }
         };
         let shadow = self.doc.shadows().values().copied();
+        let mut quiet: HashSet<&str> = HashSet::new();
         for n in std::iter::once(NodeId::ROOT)
             .chain(shadow)
             .flat_map(|r| self.doc.descendants(r))
@@ -1150,6 +1151,10 @@ impl Page {
             let Some(s) = styles.get(n) else { continue };
             if s.display == Display::None {
                 continue;
+            }
+            let silent = |n: &str| n.trim().eq_ignore_ascii_case("no-referrer");
+            if e.attr("referrerpolicy").is_some_and(silent) {
+                quiet.extend(img_key(e));
             }
             let lazy = e
                 .attr("loading")
@@ -1179,6 +1184,9 @@ impl Page {
                     want(u, target(len_px(own.width), len_px(own.height)), false);
                 }
             });
+        }
+        for r in out.iter_mut().filter(|r| quiet.contains(r.key.as_str())) {
+            r.referrer = None;
         }
         out
     }

@@ -818,10 +818,15 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     // callback recebe partes, ver `net::run_feed`).
     let last = o.next();
     let sync = last == Some("sync");
-    let stream = last == Some("stream");
+    let events = last == Some("events");
+    let stream = events || last == Some("stream");
+    req.asker.referrer = rush_csp::Referrer::parse(o.next().unwrap_or(""));
     // `integrity` tem espaços entre os valores: é o resto do texto.
     req.asker.integrity = o.collect::<Vec<_>>().join(" ");
-    req.destination = Destination::Fetch;
+    req.destination = match events {
+        true => Destination::EventSource,
+        false => Destination::Fetch,
+    };
     let doc_href = doc.href();
     req.origin = rush_engine::origin_of(&doc_href);
     req.referrer = Some(doc_href);

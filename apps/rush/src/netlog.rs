@@ -72,7 +72,7 @@ fn kind_of(req: &Request) -> &'static str {
         D::Script => "js",
         D::Font => "font",
         D::Image => "img",
-        D::Fetch => "fetch",
+        D::Fetch | D::EventSource => "fetch",
         D::Other => "other",
     }
 }

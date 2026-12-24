@@ -1097,7 +1097,7 @@ impl App {
             .and_then(|c| c.host.as_mut())
         {
             h.send(&entry);
-            h.protect(rush_net::csp::Policy::from_headers(&headers), String::new());
+            h.protect(&headers, String::new());
             h.commit(seq, &url, result);
         }
         self.devtools_document(id, &doc_url, doc, doc_err.as_deref(), 0.0);

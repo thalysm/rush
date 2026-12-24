@@ -297,19 +297,40 @@ impl Body {
     }
 }
 
-/// Envolve o corpo cru no decodificador de `Content-Encoding` (gzip,
-/// deflate zlib ou cru, br). Devolve se decodificou.
-fn decoded(raw: Box<dyn Read + Send>, encoding: &str) -> (Box<dyn Read + Send>, bool) {
+/// Compressões uma sobre a outra que se aceita desfazer.
+const MAX_CODINGS: usize = 4;
+
+/// Desfaz o `Content-Encoding`, da última compressão para a primeira.
+/// Devolve se decodificou (uma desconhecida deixa o corpo como veio).
+fn decoded(mut raw: Box<dyn Read + Send>, encoding: &str) -> (Box<dyn Read + Send>, bool) {
+    let list = encoding.to_ascii_lowercase();
+    let list: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !matches!(*c, "" | "identity"))
+        .collect();
+    let known = |c: &&str| matches!(*c, "gzip" | "x-gzip" | "br" | "deflate");
+    if list.is_empty() || list.len() > MAX_CODINGS || !list.iter().all(known) {
+        return (raw, false);
+    }
+    for c in list.into_iter().rev() {
+        raw = decoder(raw, c);
+    }
+    (raw, true)
+}
+
+/// Envolve o corpo no decodificador de uma compressão (gzip, br, deflate
+/// zlib ou cru).
+fn decoder(raw: Box<dyn Read + Send>, coding: &str) -> Box<dyn Read + Send> {
     let raw = Shared(Arc::new(Mutex::new(raw)));
     let rest = raw.clone();
-    let dec: Box<dyn Read + Send> = match encoding.trim().to_ascii_lowercase().as_str() {
-        "gzip" | "x-gzip" => Box::new(flate2::read::GzDecoder::new(raw)),
+    let dec: Box<dyn Read + Send> = match coding {
         "br" => Box::new(brotli_decompressor::Decompressor::new(raw, 64 * 1024)),
         "deflate" => Box::new(Inflate::new(Box::new(raw))),
-        _ => return (Box::new(raw), false),
+        _ => Box::new(flate2::read::GzDecoder::new(raw)),
     };
     let rest = Some(rest);
-    (Box::new(ToEnd { dec, rest }), true)
+    Box::new(ToEnd { dec, rest })
 }
 
 /// O corpo cru, também na mão de quem o decodifica.
@@ -840,9 +861,10 @@ impl Transport {
         let mut headers = head.headers;
         let enc = headers
             .iter()
-            .find(|(k, _)| k == "content-encoding")
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
+            .filter(|(k, _)| k == "content-encoding")
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         let (inner, did) = decoded(raw, &enc);
         if did {
             headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
@@ -1040,6 +1062,25 @@ mod tests {
         let mut out = Vec::new();
         r.read_to_end(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn stacked_encodings_are_all_undone() {
+        let gz = |data: &[u8]| {
+            let mut out = Vec::new();
+            let level = flate2::Compression::fast();
+            flate2::read::GzEncoder::new(data, level)
+                .read_to_end(&mut out)
+                .unwrap();
+            out
+        };
+        let (one, two) = (gz(b"oi"), gz(&gz(b"oi")));
+        assert_eq!(body_of(one.clone(), "GZIP"), b"oi");
+        assert_eq!(body_of(two.clone(), "gzip, gzip"), b"oi");
+        assert_eq!(body_of(two.clone(), "identity, x-gzip,gzip"), b"oi");
+        assert_eq!(body_of(two, "gzip"), one);
+        assert_eq!(body_of(one.clone(), "nova, gzip"), one);
+        assert_eq!(body_of(one.clone(), "gzip,gzip,gzip,gzip,gzip"), one);
     }
 
     #[test]

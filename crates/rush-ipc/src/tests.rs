@@ -115,6 +115,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             error: None,
             policy: vec![(false, "img-src 'self'".into()), (true, "x".into())],
             owner: "https://exemplo.com/".into(),
+            referrer: 8,
         }),
         ToRenderer::Commit(Commit {
             nav: 4,
@@ -125,6 +126,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             error: Some("DNS falhou".into()),
             policy: Vec::new(),
             owner: String::new(),
+            referrer: 0,
         }),
         ToRenderer::Resize {
             view: Viewport {
@@ -564,7 +566,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             source: FrameSource::Url("https://a.com/".into()),
             sandbox: Some(String::new()),
             allow: "fullscreen".into(),
-            no_referrer: true,
+            referrer_policy: 1,
         }),
         ToBrowser::Frames(FrameOut::Open {
             node: 7,
@@ -577,7 +579,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             },
             sandbox: None,
             allow: String::new(),
-            no_referrer: false,
+            referrer_policy: 0,
         }),
         ToBrowser::Frames(FrameOut::Renamed {
             node: 7,
@@ -667,6 +669,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
                 referrer: Some("https://a.com/".into()),
                 origin: Some("https://a.com".into()),
                 destination: 5,
+                referrer_policy: 3,
             },
         },
         ToBrowser::Fetch {
