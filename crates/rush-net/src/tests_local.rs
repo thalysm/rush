@@ -1043,6 +1043,14 @@ fn privacy_prefs_set_headers_and_block_third_party_cookies() {
     assert_eq!(s.get("dnt"), Some("1"));
     assert_eq!(s.get("accept-language"), Some("en-US,en;q=0.9"));
     assert_eq!(s.get("cookie"), Some("id=1"));
+    assert_eq!(s.get("cache-control"), None);
+    // Recarregar sem o que está guardado vale também para quem fica no meio.
+    let mut again = Request::get(&srv.url("/b"));
+    again.cache = crate::CacheMode::Reload;
+    net.request(&again).unwrap();
+    let s = last(&srv);
+    assert_eq!(s.get("cache-control"), Some("no-cache"));
+    assert_eq!(s.get("pragma"), Some("no-cache"));
     // Terceiros (outro site pedindo): nem manda nem guarda.
     let third = |path: &str| {
         let mut r = Request::subresource(

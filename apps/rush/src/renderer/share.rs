@@ -118,10 +118,8 @@ mod tests {
         s.knock()
             .hear(&input(InputEvent::MouseMove { x: 1.0, y: 1.0 }));
         assert!(slice.more(ms(20)));
-        s.knock().hear(&input(InputEvent::Wheel {
-            dy: 100.0,
-            smooth: true,
-        }));
+        s.knock()
+            .hear(&input(InputEvent::Wheel(rush_ipc::Wheel::silent(100.0))));
         assert!(!slice.more(ms(20)));
         s.heard();
         assert!(slice.more(ms(20)));

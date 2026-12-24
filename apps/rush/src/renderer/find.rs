@@ -84,14 +84,20 @@ fn mark(px: &mut [u32], pw: usize, r: Rect, to: [u32; 3]) {
     }
 }
 
-fn on_screen(f: &Found, r: &Rect, s: f32, scroll: f32) -> Rect {
-    let dy = if f.fixed { 0.0 } else { scroll };
-    raster::snap(Rect::new(r.x * s, r.y * s - dy, r.w * s, r.h * s))
+fn on_screen(f: &Found, r: &Rect, s: f32, scroll: (f32, f32)) -> Rect {
+    let (dx, dy) = if f.fixed { (0.0, 0.0) } else { scroll };
+    raster::snap(Rect::new(r.x * s - dx, r.y * s - dy, r.w * s, r.h * s))
 }
 
 /// Aumenta as áreas a repintar até conterem inteiras as caixas que tocam:
 /// [`mark`] descobre o fundo pela caixa toda, um pedaço dela enganaria.
-pub(super) fn whole_boxes(p: &PageState, areas: &mut [Rect], view: Rect, s: f32, scroll: f32) {
+pub(super) fn whole_boxes(
+    p: &PageState,
+    areas: &mut [Rect],
+    view: Rect,
+    s: f32,
+    scroll: (f32, f32),
+) {
     let all = p.find.found.iter();
     let boxes: Vec<Rect> = all
         .flat_map(|f| f.rects.iter().map(move |r| on_screen(f, r, s, scroll)))
@@ -123,7 +129,7 @@ pub(super) fn paint(
     pw: usize,
     area: Rect,
     s: f32,
-    scroll: f32,
+    scroll: (f32, f32),
     fixed: bool,
 ) {
     for (i, f) in p.find.found.iter().enumerate() {
@@ -219,11 +225,16 @@ impl Renderer {
             }
         };
         let to = p.find.current.map(|i| &p.find.found[i]);
-        let to = to.filter(|f| !f.fixed).map(|f| f.rects[0]).filter(|r| {
+        let to = to.filter(|f| !f.fixed).map(|f| f.rects[0]);
+        let across = to.filter(|r| r.x < p.scroll_x || r.right() > p.scroll_x + self.view.width);
+        let to = to.filter(|r| {
             r.y < p.scroll_y + 16.0 || r.bottom() > p.scroll_y + self.view.height - 16.0
         });
         self.find_send();
         self.full = true;
+        if let Some(r) = across {
+            self.scroll_to_x(r.x - self.view.width * 0.35);
+        }
         if let Some(r) = to {
             self.scroll_to((r.y - self.view.height * 0.35).max(0.0));
         }
@@ -309,6 +320,22 @@ mod tests {
     }
 
     #[test]
+    fn a_match_off_to_the_side_comes_into_view() {
+        let html = "<div style='width:3000px;text-align:right'>palavra</div>";
+        let (mut r, _) = test_renderer(html, false);
+        r.maybe_frame();
+        ask(&mut r, "palavra", false, false);
+        let p = r.page.as_ref().unwrap();
+        let b = on_screen(
+            &p.find.found[0],
+            &p.find.found[0].rects[0],
+            1.0,
+            (p.scroll_x, 0.0),
+        );
+        assert!(b.x >= 0.0 && b.right() <= 800.0, "{b:?}");
+    }
+
+    #[test]
     fn a_partial_repaint_grows_to_the_whole_match() {
         let (mut r, _) = test_renderer("<p>palavra</p>", false);
         r.maybe_frame();
@@ -321,7 +348,7 @@ mod tests {
             Rect::new(400.0, 400.0, 9.0, 9.0),
         ];
         let far = areas[1];
-        whole_boxes(p, &mut areas, view, 1.0, 0.0);
+        whole_boxes(p, &mut areas, view, 1.0, (0.0, 0.0));
         assert_eq!(areas[0].intersect(&b), b);
         assert_eq!(areas[1], far);
     }

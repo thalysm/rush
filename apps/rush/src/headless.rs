@@ -414,7 +414,7 @@ pub fn bench_scroll(
     for _ in 0..3 {
         let t = Instant::now();
         raster.invalidate();
-        raster.update(&live.tree, generation, (cw, ch), s, 0, &[], fonts);
+        raster.update(&live.tree, generation, (cw, ch), s, (0, 0), &[], fonts);
         compose(&mut frame, &raster, whole, &live.tree, s, fonts);
         full.push(t.elapsed().as_secs_f64() * 1000.0);
     }
@@ -450,7 +450,7 @@ pub fn bench_scroll(
             generation,
             (cw, ch),
             s,
-            (y * s).round() as i32,
+            (0, (y * s).round() as i32),
             &up.page,
             fonts,
         );
@@ -485,7 +485,7 @@ pub fn bench_scroll(
         generation,
         (cw, ch),
         s,
-        (end_y * s).round() as i32,
+        (0, (end_y * s).round() as i32),
         &[],
         fonts,
     );
@@ -498,7 +498,7 @@ pub fn bench_scroll(
 
     // Animações paradas no topo: 2 s de quadros pedidos pela página.
     sc.jump(0.0);
-    raster.update(&live.tree, generation, (cw, ch), s, 0, &[], fonts);
+    raster.update(&live.tree, generation, (cw, ch), s, (0, 0), &[], fonts);
     let view = Rect::new(0.0, 0.0, w, vh);
     let mut anim = Vec::new();
     let mut anim_px = 0u64;
@@ -515,7 +515,7 @@ pub fn bench_scroll(
             generation += 1;
         }
         let (work, changed) =
-            raster.update(&live.tree, generation, (cw, ch), s, 0, &up.page, fonts);
+            raster.update(&live.tree, generation, (cw, ch), s, (0, 0), &up.page, fonts);
         let mut region = changed;
         for f in &up.fixed {
             let r = raster::snap(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0));
@@ -654,7 +654,7 @@ pub fn bench_anim(
     let mut raster = PageRaster::new();
     let mut frame = vec![0u32; (cw * ch) as usize];
     let mut generation = 1u64;
-    raster.update(&live.tree, generation, (cw, ch), 1.0, 0, &[], fonts);
+    raster.update(&live.tree, generation, (cw, ch), 1.0, (0, 0), &[], fonts);
     let mut clock = FrameClock::new(60.0);
     let (mut now, mut times, mut px, mut layouts) = (0.0, Vec::new(), 0u64, 0);
     while now < ms {
@@ -671,8 +671,15 @@ pub fn bench_anim(
             generation += 1;
             layouts += 1;
         }
-        let (work, changed) =
-            raster.update(&live.tree, generation, (cw, ch), 1.0, 0, &up.page, fonts);
+        let (work, changed) = raster.update(
+            &live.tree,
+            generation,
+            (cw, ch),
+            1.0,
+            (0, 0),
+            &up.page,
+            fonts,
+        );
         let mut region = changed;
         for f in &up.fixed {
             let r = raster::snap(f.outset(2.0));
@@ -699,7 +706,7 @@ pub fn bench_anim(
     // O raster incremental tem de bater com uma pintura do zero.
     let diff = {
         let mut r = PageRaster::new();
-        r.update(&live.tree, generation, (cw, ch), 1.0, 0, &[], fonts);
+        r.update(&live.tree, generation, (cw, ch), 1.0, (0, 0), &[], fonts);
         r.pixels()
             .iter()
             .zip(raster.pixels())

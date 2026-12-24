@@ -9,7 +9,7 @@ use rush_dom::NodeId;
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
 
-use crate::dom::{arg, js_str, num_arg, rt_bool, str_arg, to_str, R};
+use crate::dom::{arg, js_str, num_arg, opt_str, rt_bool, str_arg, to_str, R};
 use crate::state::{with, HistoryOp, NavRequest, Purpose, State, Timer, WindowOp};
 use crate::url::{self, Url};
 use crate::wrap::{node_of, wrap_opt};
@@ -437,9 +437,32 @@ fn form_parse(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
-/// `N.formSerialize([k1, v1, ...])` → `k1=v1&...`.
+/// A codificação pelo nome em `v`; sem nome, UTF-8.
+fn encoding_arg(rt: &mut Runtime, v: Value) -> Result<&'static Encoding, Value> {
+    let label = opt_str(rt, v)?;
+    Ok(label
+        .and_then(|l| Encoding::from_label(&l))
+        .unwrap_or(&encoding::UTF_8))
+}
+
+/// `N.formEncoding(form)` → em que codificação os campos vão.
+fn form_encoding(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let form = crate::wrap::this_node(rt, arg(args, 0))?;
+    let name = with(|s| crate::dom::form_encoding(s, form).name());
+    Ok(js_str(rt, name))
+}
+
+/// `N.encodeAs(texto, codificação)` → `Uint8Array`.
+fn encode_as(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let text = to_str(rt, arg(args, 0))?;
+    let enc = encoding_arg(rt, arg(args, 1))?;
+    Ok(bytes_value(rt, &enc.encode(&text)))
+}
+
+/// `N.formSerialize([k1, v1, ...], codificação?)` → `k1=v1&...`.
 fn form_serialize(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let items = E::array_values(rt, arg(args, 0));
+    let enc = encoding_arg(rt, arg(args, 1))?;
     let mut out = String::new();
     for pair in items.chunks(2) {
         let k = to_str(rt, pair[0])?;
@@ -450,9 +473,9 @@ fn form_serialize(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         if !out.is_empty() {
             out.push('&');
         }
-        out.push_str(&url::form_encode(&k));
+        out.push_str(&url::form_encode_bytes(&enc.encode(&k)));
         out.push('=');
-        out.push_str(&url::form_encode(&v));
+        out.push_str(&url::form_encode_bytes(&enc.encode(&v)));
     }
     Ok(js_str(rt, &out))
 }
@@ -1107,6 +1130,13 @@ fn viewport(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
+/// `N.imgState(img)`: ver [`crate::imgs::state_of`].
+fn img_state(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = crate::wrap::this_node(rt, arg(args, 0))?;
+    let n = with(|s| crate::imgs::state_of(s, id));
+    Ok(Value::Number(f64::from(n)))
+}
+
 fn hit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let x = num_arg(rt, args, 0)? as f32;
     let y = num_arg(rt, args, 1)? as f32;
@@ -1400,7 +1430,9 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("urlParse", url_parse, 2),
         ("urlSet", url_set, 3),
         ("formParse", form_parse, 1),
-        ("formSerialize", form_serialize, 1),
+        ("formSerialize", form_serialize, 2),
+        ("formEncoding", form_encoding, 1),
+        ("encodeAs", encode_as, 2),
         ("locHref", loc_href, 0),
         ("navigate", navigate, 2),
         ("openTab", open_tab, 3),
@@ -1436,11 +1468,20 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("subtleHkdf", subtle_hkdf, 5),
         ("rect", rect, 1),
         ("layoutState", layout_state, 0),
+        ("watchAnim", crate::anims::watch, 1),
+        ("cssAnims", crate::anims::list, 1),
+        ("animObject", crate::anims::object, 1),
+        ("animControl", crate::anims::control, 3),
+        ("imgState", img_state, 1),
+        ("pointerCapture", crate::pointer::capture, 1),
+        ("pointerRelease", crate::pointer::release, 1),
+        ("pointerHeld", crate::pointer::has, 1),
         ("hit", hit, 2),
         ("hits", hits, 2),
         ("viewport", viewport, 0),
         ("log", log, 1),
         ("error", error, 1),
+        ("wheelListens", crate::wheel::js_listens, 2),
         ("isDark", is_dark, 0),
         ("nodeId", node_id, 1),
         ("tokenList", crate::dom::native_token_list, 2),

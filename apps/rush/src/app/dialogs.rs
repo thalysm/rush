@@ -81,6 +81,10 @@ pub(super) struct Dialogs {
     leaving: Option<Leaving>,
     /// Nome e senha de um 401 ou 407 (`login.rs`).
     pub login: Option<login::Login>,
+    /// Link de outro programa (`links.rs`).
+    pub outside: Option<links::Outside>,
+    /// O gesto que já valeu um pedido desses.
+    pub outside_used: Option<Instant>,
     /// Rodada (`Shared::leave_round`) em que a pessoa já disse que sai.
     pass: Option<u64>,
 }
@@ -88,7 +92,10 @@ pub(super) struct Dialogs {
 impl Dialogs {
     /// Há uma pergunta aberta: a aba não pode ser descartada.
     pub fn busy(&self) -> bool {
-        !self.asks.is_empty() || self.leaving.is_some() || self.login.is_some()
+        !self.asks.is_empty()
+            || self.leaving.is_some()
+            || self.login.is_some()
+            || self.outside.is_some()
     }
 
     fn sheet(&self) -> Option<&Sheet> {
@@ -96,6 +103,7 @@ impl Dialogs {
         leave
             .or_else(|| self.login.as_ref().map(|l| &l.sheet))
             .or_else(|| self.asks.front().map(|a| &a.sheet))
+            .or_else(|| self.outside.as_ref().map(|o| &o.sheet))
     }
 
     fn sheet_mut(&mut self) -> Option<&mut Sheet> {
@@ -103,6 +111,7 @@ impl Dialogs {
         leave
             .or_else(|| self.login.as_mut().map(|l| &mut l.sheet))
             .or_else(|| self.asks.front_mut().map(|a| &mut a.sheet))
+            .or_else(|| self.outside.as_mut().map(|o| &mut o.sheet))
     }
 }
 
@@ -137,12 +146,12 @@ impl App {
         Some(&self.tabs.get(id)?.content.as_ref()?.dialogs)
     }
 
-    fn dialogs_mut(&mut self, id: TabId) -> Option<&mut Dialogs> {
+    pub(super) fn dialogs_mut(&mut self, id: TabId) -> Option<&mut Dialogs> {
         Some(&mut self.tabs.get_mut(id)?.content.as_mut()?.dialogs)
     }
 
     /// Processo `hid` da aba: o da página ou o de um quadro dela.
-    fn host_in_tab(&self, id: TabId, hid: u64) -> Option<&Host> {
+    pub(super) fn host_in_tab(&self, id: TabId, hid: u64) -> Option<&Host> {
         let c = self.tabs.get(id)?.content.as_ref()?;
         c.host
             .as_ref()
@@ -215,7 +224,7 @@ impl App {
     pub(super) fn sheet_opened(&mut self) {
         self.close_fill_menu();
         self.close_picker();
-        self.ctx_menu = None;
+        self.x.menu = None;
         self.hover_link = None;
         if matches!(self.fullscreen, Some(FullscreenMode::Page(_))) {
             self.set_fullscreen(None);
@@ -572,9 +581,18 @@ impl App {
             (true, Choice::Cancel) => return self.stay(id),
             _ => {}
         }
-        match self.dialogs_mut(id).and_then(|d| d.login.take()) {
-            Some(l) => self.answer_login(l, choice == Choice::Ok),
-            None => self.answer_dialog(id, choice),
+        let ok = choice == Choice::Ok;
+        let Some(d) = self.dialogs_mut(id) else {
+            return;
+        };
+        if let Some(l) = d.login.take() {
+            self.answer_login(l, ok);
+        } else if d.asks.is_empty() {
+            if let Some(o) = d.outside.take() {
+                self.answer_outside(o, ok);
+            }
+        } else {
+            self.answer_dialog(id, choice);
         }
     }
 

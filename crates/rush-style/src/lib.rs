@@ -9,6 +9,7 @@ mod ambient;
 pub mod anim;
 mod apply;
 mod computed;
+mod cursor;
 mod ext;
 pub mod fields;
 pub mod hidden;
@@ -1215,8 +1216,10 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         Pseudo::PlaceholderShown => {
             matches!(&*el.tag, "input" | "textarea")
                 && el.attr("placeholder").is_some()
-                && el.attr("value").map_or(true, str::is_empty)
-                && (&*el.tag != "textarea" || doc.text_content(id).is_empty())
+                && match el.value() {
+                    Some(v) => v.is_empty(),
+                    None => &*el.tag != "textarea" || doc.text_content(id).is_empty(),
+                }
         }
         Pseudo::Required(want) => {
             matches!(&*el.tag, "input" | "select" | "textarea")
@@ -1502,7 +1505,7 @@ fn first_strong_rtl(doc: &Document, id: NodeId, el: &ElementData) -> bool {
             .map(|c| c != L)
     };
     if matches!(&*el.tag, "input" | "textarea") {
-        return el.attr("value").and_then(strong).unwrap_or(false);
+        return el.value().and_then(strong).unwrap_or(false);
     }
     // Partes com direção própria e código não contam.
     let mut stack: Vec<NodeId> = doc.children(id).collect();
@@ -3336,6 +3339,7 @@ fn is_inherited(name: &str) -> bool {
             | "border-spacing"
             | "border-collapse"
             | "caption-side"
+            | "cursor"
             | "tab-size"
     ) || name.starts_with("font-")
 }
@@ -3681,7 +3685,7 @@ mod tests {
     use super::*;
     use rush_gfx::Color;
 
-    const CTX: StyleContext = StyleContext {
+    pub(crate) const CTX: StyleContext = StyleContext {
         viewport_w: 1000.0,
         viewport_h: 800.0,
         dark: false,
@@ -3694,7 +3698,7 @@ mod tests {
         (doc, st)
     }
 
-    fn by_id(doc: &Document, id: &str) -> NodeId {
+    pub(crate) fn by_id(doc: &Document, id: &str) -> NodeId {
         doc.descendants(NodeId::ROOT)
             .find(|&n| doc.element(n).and_then(|e| e.id()) == Some(id))
             .unwrap()

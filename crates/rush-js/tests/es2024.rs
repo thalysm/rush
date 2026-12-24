@@ -425,7 +425,7 @@ fn datas() {
         ),
         (
             "new Date(1710073800000).toLocaleTimeString('en-US')",
-            "12:30:00\u{202f}PM",
+            "12:30:00 PM",
         ),
     ]);
     // Fuso fixado pelo embutidor (Brasília).

@@ -213,7 +213,6 @@ impl App {
             auto_scroll: None,
             held: HashMap::new(),
         }));
-        self.ctx_menu = None;
         self.close_panels();
         self.blur_url();
         self.hover_link = None;
@@ -641,7 +640,7 @@ impl App {
             p.scroll = (p.scroll + dy).clamp(0.0, max);
             self.redraw();
         } else if self.shot.as_ref().is_some_and(|s| s.job.is_none()) {
-            self.send_input(InputEvent::Wheel { dy, smooth: false }, true);
+            self.send_input(InputEvent::Wheel(rush_ipc::Wheel::silent(dy)), true);
         }
         true
     }

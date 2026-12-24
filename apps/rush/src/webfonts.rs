@@ -47,13 +47,14 @@ pub enum Fetch {
     Early(Vec<WebFont>),
     /// Fonte que chegou depois do prazo.
     Late(WebFont),
-    Images(Vec<FetchedImage>),
+    /// Imagens que chegaram e as chaves das que falharam.
+    Images(Vec<FetchedImage>, Vec<String>),
 }
 
 enum Msg {
     Font(WebFont),
     FontsDone,
-    Images(Vec<FetchedImage>),
+    Images(Vec<FetchedImage>, Vec<String>),
     ImagesDone,
 }
 
@@ -104,8 +105,8 @@ pub fn fetch_all<L, D>(
                         &images,
                         &*loader,
                         Some(&decoder),
-                        &mut |got| {
-                            let _ = tx.send(Msg::Images(got));
+                        &mut |got, failed| {
+                            let _ = tx.send(Msg::Images(got, failed));
                         },
                     )
                 }));
@@ -119,7 +120,7 @@ pub fn fetch_all<L, D>(
 
     // Fase 1: só as fontes, até o prazo.
     let mut early = Vec::new();
-    let mut held_images = Vec::new();
+    let (mut held_images, mut held_failed) = (Vec::new(), Vec::new());
     while !fonts_done {
         let now = Instant::now();
         if now >= deadline {
@@ -131,14 +132,17 @@ pub fn fetch_all<L, D>(
                 fonts_done = true;
                 pending -= 1;
             }
-            Ok(Msg::Images(i)) => held_images.extend(i),
+            Ok(Msg::Images(i, failed)) => {
+                held_images.extend(i);
+                held_failed.extend(failed);
+            }
             Ok(Msg::ImagesDone) => pending -= 1,
             Err(_) => break,
         }
     }
     emit(Fetch::Early(early));
-    if !held_images.is_empty() {
-        emit(Fetch::Images(held_images));
+    if !held_images.is_empty() || !held_failed.is_empty() {
+        emit(Fetch::Images(held_images, held_failed));
     }
     // Fase 2: o resto, conforme chega.
     while pending > 0 {
@@ -149,7 +153,7 @@ pub fn fetch_all<L, D>(
                 }
             }
             Ok(Msg::FontsDone) => pending -= 1,
-            Ok(Msg::Images(i)) => emit(Fetch::Images(i)),
+            Ok(Msg::Images(i, failed)) => emit(Fetch::Images(i, failed)),
             Ok(Msg::ImagesDone) => pending -= 1,
             Err(_) => break,
         }

@@ -3,7 +3,7 @@
 // `DisposableStack`, base64 de `Uint8Array`, `Atomics`, `Intl.Locale`,
 // `Intl.DisplayNames`...). Instalado por `Runtime::install_extras`.
 //
-// G: o objeto global; N: nativas (`isError`, `brand`, `dados`).
+// G: o objeto global; N: nativas (`isError`, `brand`, `dados`, `fusos`).
 (function (G, N) {
   'use strict';
 
@@ -1100,6 +1100,7 @@
   // Idioma dos textos: português ou inglês (os que o motor fala).
   const canonical = (l) => Intl.getCanonicalLocales(l);
   function textLocale(locales) {
+    if (locales === undefined) locales = new Intl.NumberFormat().resolvedOptions().locale;
     for (const l of canonical(locales)) {
       const p = lower(l).split('-')[0];
       if (p === 'pt' || p === 'en') return [p === 'pt' ? 1 : 0, l === 'pt' ? 'pt-BR' : l === 'en' ? 'en-US' : l.replace(/-u-.*/, '')];
@@ -1197,7 +1198,12 @@
       const k = String(key), t = data();
       if (k === 'currency') return [...t.C.keys()].sort();
       if (!t.V.has(k)) throw new RangeError('Invalid key : ' + k);
-      return t.V.get(k).slice();
+      const list = t.V.get(k), known = k === 'timeZone' ? N.fusos() : undefined;
+      if (!known) return list.slice();
+      // Só os que `DateTimeFormat` aceita: a base do sistema pode ser mais
+      // antiga que a lista.
+      const has = new Set(known);
+      return list.filter((z) => z === 'UTC' || has.has(z));
     }
   });
 

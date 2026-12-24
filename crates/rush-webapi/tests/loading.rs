@@ -57,7 +57,7 @@ fn open(html: &str) -> (Page, WebRuntime) {
 
 fn settle(page: &mut Page, web: &mut WebRuntime) {
     for _ in 0..200 {
-        web.set_boxes(page, 0.0, Default::default(), &[]);
+        web.set_boxes(page, (0.0, 0.0), Default::default(), &[]);
         web.run_tasks(page, Duration::from_millis(50));
         web.run_timers(page);
         web.run_animation_frame(page);

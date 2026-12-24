@@ -2,15 +2,18 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod adblock;
+mod anim_events;
 mod app;
 mod autofill;
 mod bookmarks;
 mod convert;
 mod crashes;
+mod cursors;
 mod default_browser;
 mod downloads;
 #[cfg(test)]
 mod eme_e2e;
+mod external;
 mod favicons;
 mod frames;
 mod headless;
@@ -55,9 +58,11 @@ mod protected_media;
 mod raster;
 mod reader;
 mod renderer;
+mod savepage;
 mod session;
 mod settings;
 mod shortcuts;
+mod site_zoom;
 mod sleep;
 mod storage;
 mod strip;
@@ -134,6 +139,10 @@ fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     // Processo de página (ADR 0005): antes de tudo, sem perfil nem rede.
     if args.get(1).map(String::as_str) == Some("--renderer") {
+        // O nome do fuso, que a sandbox pode não deixar descobrir.
+        if let Some(tz) = args.get(2).and_then(|a| a.strip_prefix("--tz=")) {
+            rush_webapi::set_local_zone(tz);
+        }
         std::process::exit(renderer::run_process());
     }
     crashes::install_panic_log();

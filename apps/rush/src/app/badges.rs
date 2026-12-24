@@ -1,5 +1,6 @@
 //! Ícones do campo de endereço que dependem da página: o escudo do
-//! bloqueador (com a contagem da aba) e o modo leitura. Ficam à esquerda da
+//! bloqueador (com a contagem da aba), o modo leitura e o zoom, se não é o
+//! padrão. Ficam à esquerda da
 //! estrela, da direita para a esquerda, e só aparecem quando servem.
 
 use std::time::Instant;
@@ -17,6 +18,7 @@ use crate::ui::{Geom, Painter};
 pub(super) enum Badge {
     Shield,
     Reader,
+    Zoom,
 }
 
 impl Badge {
@@ -24,12 +26,15 @@ impl Badge {
         match self {
             Badge::Shield => Target::Shield,
             Badge::Reader => Target::Reader,
+            Badge::Zoom => Target::None,
         }
     }
 }
 
 /// Fonte da contagem ao lado do escudo.
 const COUNT: FontSpec = FontSpec::new(10.5);
+/// Do valor do zoom.
+const ZOOM: FontSpec = FontSpec::new(11.0);
 
 fn count_label(n: u32) -> String {
     match n {
@@ -79,6 +84,12 @@ impl App {
                 Rect::new(right, g.bookmark.y, 24.0, g.bookmark.h),
             ));
         }
+        if self.zoomed() {
+            let w = self.fonts.advance(&self.zoom_label(), &ZOOM) + 14.0;
+            right -= w;
+            let r = Rect::new(right, g.bookmark.y, w, g.bookmark.h);
+            out.push((Badge::Zoom, r));
+        }
         out
     }
 
@@ -93,6 +104,7 @@ impl App {
         match b {
             Badge::Shield => self.toggle_site_panel(),
             Badge::Reader => self.toggle_reader(),
+            Badge::Zoom => self.show_zoom(),
         }
     }
 
@@ -101,6 +113,11 @@ impl App {
         for (b, r) in self.badges(g) {
             let icon = Rect::new(r.x, r.y, 22.0, r.h);
             match b {
+                Badge::Zoom => {
+                    let pill = Rect::new(r.x + 2.0, r.y + (r.h - 20.0) / 2.0, r.w - 4.0, 20.0);
+                    p.rrect(pill, 6.0, th.active);
+                    p.text_in(pill, pill.x + 5.0, &self.zoom_label(), ZOOM, th.text);
+                }
                 Badge::Reader => {
                     let st = self.ui_anim.reader.state(now);
                     let on = crate::reader::is_reader(self.tabs.active().url());

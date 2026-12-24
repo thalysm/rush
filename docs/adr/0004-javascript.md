@@ -78,12 +78,15 @@ Feito em `crates/rush-js`, sem dependências externas e sem `unsafe`:
   Reflect (com as invariantes), typed arrays, ArrayBuffer (redimensionável),
   DataView, `structuredClone`, JSON, Error com `cause`, AggregateError,
   `escape`/`unescape`.
-- **Intl** só com `en-US` e `pt-BR` (os dois sites): NumberFormat (moeda,
+- **Intl**: `en-US` e `pt-BR` são do motor: NumberFormat (moeda,
   porcentagem, unidades, compacto), DateTimeFormat, RelativeTimeFormat,
-  PluralRules, Collator, ListFormat e os `toLocale*`.
-- **Fuso horário**: não há API portável sem `unsafe` para ler o do sistema.
-  Vale o deslocamento dado pelo embutidor (`set_timezone_offset`), senão a
-  variável `TZ`, senão UTC.
+  PluralRules, Collator, ListFormat e os `toLocale*`. Os outros idiomas, e as
+  opções que esses dois não cobrem, passam pela porta `IntlHost`: no Windows,
+  o ICU do sistema (ADR 0002). Sem porta, caem em `en-US`.
+- **Fuso horário**: por data, com o histórico e o horário de verão. Vale a
+  variável `TZ`, senão o fuso que a porta `IntlHost` informa (os dados IANA do
+  Windows, lidos por `rush_js::tz`), senão UTC. O embutidor pode fixar um
+  deslocamento (`set_timezone_offset`).
 - **Módulos ES**: `set_module_loader` + `eval_module`, com ciclos, ligações
   vivas, `import()` dinâmico, `import.meta` e `await` no topo.
 

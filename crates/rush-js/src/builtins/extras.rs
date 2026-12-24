@@ -29,6 +29,15 @@ fn data(rt: &mut Runtime, _: Value, _: &[Value]) -> NResult {
     Ok(rt.str_value(&DATA.replace('\r', "")))
 }
 
+/// Fusos que o sistema conhece (`undefined` sem porta de fusos).
+fn zone_names(rt: &mut Runtime, _: Value, _: &[Value]) -> NResult {
+    let Some(names) = crate::intl_host::host().and_then(|h| h.zone_names()) else {
+        return Ok(Value::Undefined);
+    };
+    let names: Vec<Value> = names.iter().map(|n| rt.str_value(n)).collect();
+    Ok(rt.new_array(&names))
+}
+
 /// A tag de um `Intl.Locale`, se `v` for um.
 pub(super) fn locale_tag(rt: &Runtime, v: Value) -> Option<String> {
     let (Value::Object(o), Some(slot)) = (v, rt.realm.intl_slot) else {
@@ -68,6 +77,7 @@ impl Runtime {
         self.define_function(n, "isError", is_error, 1);
         self.define_function(n, "brand", brand, 2);
         self.define_function(n, "dados", data, 0);
+        self.define_function(n, "fusos", zone_names, 0);
         let g = self.global();
         self.call(f, Value::Undefined, &[g, n]).map(|_| ())
     }

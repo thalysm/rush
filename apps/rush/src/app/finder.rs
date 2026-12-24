@@ -58,6 +58,8 @@ impl App {
             act(A::Downloads, "Downloads"),
             sep(),
             act(A::Find, "Localizar na página…"),
+            act(A::SavePage, "Salvar página…"),
+            act(A::OpenFile, "Abrir arquivo…"),
             act(A::Print, "Imprimir…"),
             act(A::ZoomIn, "Aumentar o zoom"),
             act(A::ZoomOut, "Diminuir o zoom"),
@@ -108,7 +110,6 @@ impl App {
         if self.url_focus {
             self.blur_url();
         }
-        self.ctx_menu = None;
         if !open {
             self.x.finder = Some(Finder {
                 field: Field::new(""),

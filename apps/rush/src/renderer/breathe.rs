@@ -9,13 +9,12 @@
 
 use std::time::{Duration, Instant};
 
-use rush_core::motion::SCROLL_MS;
 use rush_engine::Page;
 use rush_ipc::frames::FrameOut;
-use rush_ipc::{InputEvent, ToBrowser, ToRenderer};
+use rush_ipc::{InputEvent, ToBrowser, ToRenderer, Wheel};
 use rush_webapi::breathe;
 
-use super::{Event, Renderer};
+use super::{wheel, Event, PageState, Renderer};
 use crate::js::PageJs;
 
 /// Mais que isto sem um quadro e a rolagem parece travada, por mais que ele
@@ -35,7 +34,7 @@ pub(super) fn urgent(m: &ToRenderer) -> bool {
     matches!(
         m,
         ToRenderer::Input {
-            event: InputEvent::Wheel { .. },
+            event: InputEvent::Wheel(_),
             ..
         } | ToRenderer::FrameAck
             | ToRenderer::Ping(_)
@@ -48,6 +47,7 @@ impl Renderer {
         let can = self.can_breathe();
         let p = self.page.as_mut()?;
         let mut js = p.js.take()?;
+        self.wheels.note_listeners(&mut js, &p.page);
         if !can {
             // Um pedido que ninguém atende tiraria o motor do caminho rápido
             // até o fim do script.
@@ -104,15 +104,13 @@ impl Renderer {
                 }
                 Event::Msg(ToRenderer::Input {
                     seq,
-                    event: InputEvent::Wheel { dy, smooth },
-                }) if !self.breath_over && self.wheel_is_ours() => {
-                    self.last_input = seq;
-                    if self.frames.any() {
-                        let node = 0;
-                        self.out
-                            .send(&ToBrowser::Frames(FrameOut::Target { seq, node }));
+                    event: InputEvent::Wheel(w),
+                }) if !self.breath_over && !w.mods.ctrl && self.wheel_is_ours(&w) => {
+                    if self.wheel_in_breath(&w) {
+                        self.wheel_taken(seq);
+                    } else {
+                        self.debug.defer(ev);
                     }
-                    self.scroll_page(dy, if smooth { SCROLL_MS } else { 0.0 });
                 }
                 ev => {
                     // Um clique mira a página como ela está: nada rola
@@ -136,9 +134,10 @@ impl Renderer {
         if self.breath_over {
             return;
         }
+        self.overdue_wheels();
         if self.can_frame() {
             let now = self.now();
-            let moving = self.page.as_ref().is_some_and(|p| p.scroll.animating());
+            let moving = self.page.as_ref().is_some_and(PageState::moving);
             let step = step(self.clock.interval, self.breath_cost);
             if (moving || self.scrolled()) && self.last_breath.elapsed() >= step {
                 let t0 = Instant::now();
@@ -151,8 +150,19 @@ impl Renderer {
         }
     }
 
-    /// A roda é da página (nenhuma caixa com rolagem própria sob o mouse).
-    fn wheel_is_ours(&self) -> bool {
+    /// O próximo quadro já mostra a entrada `seq`, que é desta página.
+    pub(super) fn wheel_taken(&mut self, seq: u64) {
+        self.last_input = seq;
+        if self.frames.any() {
+            let node = 0;
+            self.out
+                .send(&ToBrowser::Frames(FrameOut::Target { seq, node }));
+        }
+    }
+
+    /// A roda é da página (nenhuma caixa sob o mouse rola nesse sentido).
+    pub(super) fn wheel_is_ours(&self, w: &Wheel) -> bool {
+        let (dx, dy) = wheel::rail(w);
         let (Some((x, y)), Some(p)) = (self.mouse, self.page.as_ref()) else {
             return true;
         };
@@ -160,8 +170,9 @@ impl Renderer {
             return false;
         };
         !live.tree.scrolls.iter().any(|b| {
-            let y = if b.fixed { y } else { y + p.scroll_y };
-            b.max[1] > 0.0 && b.rect.contains(x, y)
+            let (x, y) = if b.fixed { (x, y) } else { p.on_page((x, y)) };
+            let takes = (dx != 0.0 && b.max[0] > 0.0) || (dy != 0.0 && b.max[1] > 0.0);
+            takes && b.rect.contains(x, y)
         })
     }
 }

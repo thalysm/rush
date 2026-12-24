@@ -95,6 +95,20 @@ Situação em 22 de dezembro de 2026.
 - Diálogos de página (`alert`, `confirm`, `prompt`) num cartão do Rush que diz
   qual site está falando, sem prender as outras abas, e aviso antes de sair de
   uma página com algo por salvar (`beforeunload`).
+- Menu do botão direito para links, imagens, vídeos, texto selecionado e campos,
+  também dentro de `<iframe>`, e na barra de endereço ("Colar e ir"). O site pode
+  pôr o menu dele no lugar; `Shift`+botão direito mostra o do Rush.
+- Todos os ponteiros do CSS (`grab`, `not-allowed`, `zoom-in`, `none`…); os que
+  o Windows não tem são desenhados pelo Rush. Imagens em `cursor: url()` não são
+  usadas: vale a palavra que vem depois delas.
+- Dicas com o ponteiro parado: o `title` das páginas, o nome e o atalho dos
+  botões de ícone e os títulos de abas que não couberam.
+- Salvar a página como está na tela: o HTML e uma pasta com os estilos,
+  imagens e fontes, sem os scripts; imagens, PDFs e textos são baixados. Um
+  site com `Ctrl S` próprio continua com ele.
+- Links de e-mail, telefone e aplicativos (`mailto:`, `tel:`, `zoommtg:`)
+  abrem no programa do Windows depois de um cartão que diz qual site pediu; um
+  script sozinho não abre nada, e esquemas perigosos nunca saem do navegador.
 - Login HTTP `Basic` de sites e de proxy, guardado só na memória e só para o
   endereço que pediu. `Digest` e NTLM ainda não.
 - Componentes web: shadow DOM com slots, `:host`, `::slotted()` e folhas
@@ -256,8 +270,11 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `Alt F` | menu principal |
 | `Alt ←` / `Alt →` | voltar / avançar |
 | `F5` / `Ctrl R` | recarregar |
+| `Ctrl F5` / `Ctrl Shift R` | recarregar sem usar nada do que está guardado |
 | `Ctrl F` / `F3` | procurar na página / próxima ocorrência |
-| `Ctrl +` / `Ctrl -` / `Ctrl 0` | zoom |
+| `Ctrl +` / `Ctrl -` / `Ctrl 0`, ou `Ctrl`+roda | zoom do site (lembrado; a lista fica em Configurações > Conteúdo) |
+| `Shift`+roda | rolar para o lado |
+| botões laterais do mouse | voltar / avançar |
 | `Ctrl Shift S` | capturar a tela |
 | `F12` / `Ctrl Shift I` | ferramentas de desenvolvedor |
 | `Ctrl D` | favoritar a página |
@@ -268,7 +285,11 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `Ctrl B` | modo compacto (esconde a barra lateral) |
 | `F11` | tela cheia |
 | `Ctrl U` | ver o código-fonte |
+| `Ctrl S` | salvar a página (completa ou só o HTML) |
+| `Ctrl O` | abrir um arquivo do computador |
+| `Ctrl Shift V` | colar sem formatação |
 | `Ctrl P` | imprimir ou salvar como PDF (pré-visualização) |
+| tecla Menu / `Shift F10` | menu do botão direito no elemento com o foco |
 | `Esc` | parar o carregamento |
 
 Nos links: `Ctrl`+clique ou botão do meio abre em segundo plano,
@@ -335,7 +356,12 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
   ([ADR 0006](docs/adr/0006-renderizacao-por-cpu.md)).
 - WebGL roda na CPU: cenas leves vão bem, PBR e jogos em tela cheia ficam
   abaixo de 60 fps; sem MSAA nem texturas comprimidas por enquanto.
-- `Intl` cobre só alguns idiomas (en-US e pt-BR); `Intl.Segmenter` ainda não existe.
+- `Intl`: en-US e pt-BR são do próprio motor; os outros idiomas e os fusos vêm
+  do Windows (10 versão 1903 em diante). `Intl.Segmenter` ainda não existe.
+- Eventos de transição (`transitionend`...) só saem nas propriedades que o Rush
+  anima (opacidade, transformações, cores, tamanho, posição); nas outras
+  (`max-height`, `margin`, `visibility`...) a mudança é imediata e sem evento.
+  As animações de `::before` e `::after` ainda não avisam.
 - `<iframe>`: na impressão e no PDF saem vazios, e um quadro da mesma origem da
   página não dá acesso ao documento dele.
 - Sem extensões e sem sincronização de contas.

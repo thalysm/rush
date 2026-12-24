@@ -35,8 +35,8 @@ use rush_engine::{
 };
 use rush_gfx::{Color, DisplayItem, Rect};
 use rush_ipc::{
-    read_message, write_message, Button, Commit, Cursor, Disposition, FetchResponse, FormState,
-    Frame, IRect, InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
+    read_message, write_message, Button, Commit, Disposition, FetchResponse, FormState, Frame,
+    IRect, InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
     WsEventMsg,
 };
 use rush_paint::Canvas;
@@ -501,6 +501,8 @@ enum Event {
     Images {
         nav: u64,
         images: Vec<FetchedImage>,
+        /// Chaves das que falharam.
+        failed: Vec<String>,
         dynamic: bool,
     },
     Fonts {
@@ -562,6 +564,7 @@ impl Surface {
 mod anim;
 mod autofill;
 mod breathe;
+mod ctxmenu;
 mod debug;
 mod devtools;
 mod dialogs;
@@ -571,13 +574,17 @@ mod fontset;
 mod forms;
 mod frames;
 mod history;
+mod img_events;
 mod inspect;
 mod late;
+mod over;
 mod pdf;
 mod reading;
+mod savepage;
 pub(crate) mod share;
 mod shot;
 mod sprites;
+mod wheel;
 
 struct PageState {
     page: Page,
@@ -587,6 +594,9 @@ struct PageState {
     generation: u64,
     scroll: SmoothScroll,
     scroll_y: f32,
+    /// O mesmo na horizontal (páginas mais largas que a janela).
+    across: SmoothScroll,
+    scroll_x: f32,
     /// Posição pedida pela página além do fim do layout atual.
     want_scroll: Option<f32>,
     /// Onde a página deve aparecer (`renderer/history.rs`).
@@ -729,6 +739,8 @@ struct Renderer {
     guard_told: Option<u64>,
     /// Link em que o botão do mouse desceu.
     link_down: Option<rush_dom::NodeId>,
+    /// A roda do mouse e os botões laterais (`renderer/wheel.rs`).
+    wheels: wheel::Wheels,
     /// Lugar do próximo documento no histórico da aba.
     entry: Option<history::Entry>,
     view: Viewport,
@@ -738,7 +750,7 @@ struct Renderer {
     damage: Vec<Rect>,
     fixed_damage: Vec<Rect>,
     full: bool,
-    shown_scroll: Option<i32>,
+    shown_scroll: Option<(i32, i32)>,
     shown_gen: u64,
     frame_seq: u64,
     /// Vídeos que a janela compõe (id → recorte e destino do último quadro):
@@ -757,7 +769,12 @@ struct Renderer {
     /// Dedo na tela (modo responsivo com toque).
     finger: Option<Finger>,
     hover_link: Option<String>,
-    cursor: Cursor,
+    /// A dica que o navegador tem.
+    hint: Option<String>,
+    /// O ponteiro que o navegador tem.
+    cursor: &'static str,
+    /// O layout com que ele foi escolhido, e quando.
+    cursor_seen: (u64, Instant),
     rehover: bool,
     epoch: Instant,
     clock: FrameClock,
@@ -927,6 +944,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         guard_told: None,
         entry: None,
         link_down: None,
+        wheels: Default::default(),
         view: Viewport {
             width: 800.0,
             height: 600.0,
@@ -951,7 +969,9 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         finger: None,
         debug: Default::default(),
         hover_link: None,
-        cursor: Cursor::Default,
+        hint: None,
+        cursor: "default",
+        cursor_seen: (0, Instant::now()),
         rehover: false,
         shot: shot::Shot::default(),
         frames: frames::Side::default(),
@@ -1162,19 +1182,15 @@ fn coalesce_events(events: Vec<Event>) -> Vec<Event> {
             (
                 Some(Event::Msg(ToRenderer::Input {
                     seq: prev_seq,
-                    event:
-                        InputEvent::Wheel {
-                            dy: prev_dy,
-                            smooth: prev_smooth,
-                        },
+                    event: InputEvent::Wheel(prev),
                 })),
                 Event::Msg(ToRenderer::Input {
                     seq,
-                    event: InputEvent::Wheel { dy, smooth },
+                    event: InputEvent::Wheel(w),
                 }),
-            ) if *prev_smooth == *smooth => {
+            ) if prev.joins(w) => {
                 *prev_seq = *seq;
-                *prev_dy += *dy;
+                prev.join(w);
             }
             (
                 Some(Event::Msg(ToRenderer::Resize {
@@ -1344,6 +1360,7 @@ impl Renderer {
                     self.maybe_frame();
                 }
             }
+            self.renew_cursor();
             self.maybe_capture();
             self.shot_step();
             self.observe_idle();
@@ -1406,7 +1423,9 @@ impl Renderer {
             .filter(|_| !self.shot.frozen())
             .and_then(|p| p.js.as_ref());
         if let Some(js) = running {
-            if let Some(w) = js.next_wake() {
+            // Passos da roda por contar valem como um timer vencido.
+            let told = self.wheels.untold().then_some(now_i);
+            if let Some(w) = told.or_else(|| js.next_wake()) {
                 // Em segundo plano, timers no máximo uma vez por segundo.
                 let w = if self.visible {
                     w
@@ -1509,8 +1528,10 @@ impl Renderer {
             Event::Images {
                 nav,
                 images,
+                failed,
                 dynamic,
             } => {
+                self.tell_images(nav, &images, failed);
                 let scrolling = self.scrolling();
                 if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
                     if dynamic {
@@ -1735,10 +1756,8 @@ impl Renderer {
                 self.loader.set_nav(self.nav);
             }
             ToRenderer::Find(c) => self.find_command(c),
-            ToRenderer::ContextQuery { id, x, y } => {
-                let link = self.link_at(x, y);
-                self.out.send(&ToBrowser::ContextMenu { id, x, y, link });
-            }
+            ToRenderer::Menu(o) => self.menu_order(o),
+            ToRenderer::SavePage(o) => self.save_page(o.id, &o.dir),
             ToRenderer::WindowClosed(id) => {
                 if let Some(p) = self.page.as_mut() {
                     if let Some(js) = p.js.as_mut() {
@@ -2239,6 +2258,8 @@ impl Renderer {
             generation,
             scroll: SmoothScroll::new(),
             scroll_y: 0.0,
+            across: SmoothScroll::new(),
+            scroll_x: 0.0,
             want_scroll: None,
             aim,
             js,
@@ -2285,7 +2306,11 @@ impl Renderer {
             }
         }
         self.first_fonts_asked(early);
+        if let Some(p) = self.page.as_mut() {
+            p.leave_images();
+        }
         self.hover_link = None;
+        self.wheels.new_page();
         self.full = true;
         if let Some(data) = pdf {
             self.pdf_start(data);
@@ -2336,7 +2361,7 @@ impl Renderer {
     /// O usuário está rolando (animação de rolagem ou roda há pouco).
     fn scrolling(&self) -> bool {
         self.last_scroll_input.elapsed() < Duration::from_millis(200)
-            || self.page.as_ref().is_some_and(|p| p.scroll.animating())
+            || self.page.as_ref().is_some_and(PageState::moving)
     }
 
     /// O clique vale para o que a página é agora: se o que está desenhado sob
@@ -2427,9 +2452,12 @@ impl Renderer {
         // cada rodada do JS. As imagens esperam a aba voltar à frente (lá
         // elas seriam soltas de qualquer jeito); `images_dirty` fica.
         if p.live.is_none() && !capturing {
+            // Os `load` e `error` delas não esperam.
+            p.leave_images();
             return;
         }
         p.images_dirty = false;
+        p.retry_images();
         // O conteúdo criado por JS também estreia pesos e famílias.
         if !webfonts::disabled() {
             let styles = p.live.as_ref().map(Live::styles);
@@ -2444,11 +2472,12 @@ impl Renderer {
             &p.requested_images,
         );
         reqs.retain(|r| !r.lazy);
-        if reqs.is_empty() {
-            return;
-        }
         for r in &reqs {
             p.requested_images.insert(r.key.clone());
+        }
+        p.leave_images();
+        if reqs.is_empty() {
+            return;
         }
         p.pending_images += 1;
         let nav = self.nav;
@@ -2488,17 +2517,19 @@ impl Renderer {
             return;
         }
         self.last_js_pump = Instant::now();
+        self.tell_wheels();
         let view = (self.view.width, self.view.height);
         let now = self.now();
         let Some(p) = self.page.as_mut() else { return };
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let live_boxes = p.live.is_some();
-        if let Some(live) = &p.live {
+        if let Some(live) = &mut p.live {
             js.sync_animated(live, now);
         }
         js.set_frame_interval(self.clock.interval);
-        let (at, fonts) = (p.want_scroll.unwrap_or(p.scroll_y), self.fonts.clone());
+        let at = (p.scroll_x, p.want_scroll.unwrap_or(p.scroll_y));
+        let fonts = self.fonts.clone();
         let share = self.share.slice(self.scrolling());
         let out =
             self.run_js(|js, page| js.pump(page, view, at, visible, live_boxes, &share, &*fonts));
@@ -2561,7 +2592,9 @@ impl Renderer {
             };
             self.out.send(&m);
         }
-        if let Some(y) = out.scroll_y {
+        if let Some((x, y)) = out.scroll {
+            p.across.jump(x);
+            p.scroll_x = x;
             p.scroll.jump(y);
             p.scroll_y = y;
             // Conteúdo criado agora e ainda sem layout: a posição volta a
@@ -2797,7 +2830,7 @@ impl Renderer {
 
     fn input(&mut self, ev: InputEvent) {
         // Congelada para a captura de tela: só rola.
-        if self.shot.frozen() && !matches!(ev, InputEvent::Wheel { .. } | InputEvent::ScrollTo(_)) {
+        if self.shot.frozen() && !matches!(ev, InputEvent::Wheel(_) | InputEvent::ScrollTo(_)) {
             return;
         }
         if matches!(
@@ -2854,7 +2887,7 @@ impl Renderer {
                 self.mouse = None;
                 self.hover(None);
                 self.spin_hover(None);
-                self.set_link(None);
+                self.over(None);
             }
             InputEvent::Click {
                 x,
@@ -2867,17 +2900,22 @@ impl Renderer {
                 y,
                 button,
                 mods: m,
-            } => self.mouse_down(x, y, button, m),
+            } => {
+                self.mouse_down(x, y, button, m);
+                self.over(self.mouse);
+            }
             InputEvent::MouseUp {
                 x,
                 y,
                 button,
                 mods: m,
-            } => self.mouse_up(x, y, button, m),
-            InputEvent::Wheel { dy, smooth } => {
-                self.scroll_by(dy, if smooth { SCROLL_MS } else { 0.0 })
+            } => {
+                self.mouse_up(x, y, button, m);
+                self.over(self.mouse);
             }
+            InputEvent::Wheel(w) => self.wheel(w),
             InputEvent::ScrollTo(y) => self.scroll_to(y),
+            InputEvent::ScrollToX(x) => self.scroll_to_x(x),
             InputEvent::Key { key, mods: m } => self.key(&key, m),
             InputEvent::KeyDown {
                 key,
@@ -2907,7 +2945,7 @@ impl Renderer {
         let now = self.now();
         let Some(p) = self.page.as_mut() else { return };
         let Some(live) = p.live.as_mut() else { return };
-        let point = point.map(|(x, y)| ((x, y + p.scroll_y), (x, y)));
+        let point = point.map(|(x, y)| ((x + p.scroll_x, y + p.scroll_y), (x, y)));
         self.fonts.set_scope(Some(p.font_owner));
         let t0 = Instant::now();
         if let Some(up) = live.hover_at(&p.page, point, &*self.fonts, now) {
@@ -2952,9 +2990,12 @@ impl Renderer {
     /// O `<a>` (ou `<area>`) com `href` em volta do que está sob o ponto. O
     /// que cobre um link esconde o link.
     fn link_node_at(&self, x: f32, y: f32) -> Option<rush_dom::NodeId> {
-        let p = self.page.as_ref()?;
-        let doc = &p.page.doc;
-        let mut n = devtools::element_at(p, x, y)?;
+        self.link_above(devtools::element_at(self.page.as_ref()?, x, y)?)
+    }
+
+    /// O link em que `n` está.
+    fn link_above(&self, mut n: rush_dom::NodeId) -> Option<rush_dom::NodeId> {
+        let doc = &self.page.as_ref()?.page.doc;
         while !doc.element(n).is_some_and(|e| {
             matches!(&*e.tag, "a" | "area") && (e.attr("href").or(e.attr("xlink:href"))).is_some()
         }) {
@@ -2967,11 +3008,6 @@ impl Renderer {
     fn href_of(&self, n: rush_dom::NodeId) -> Option<&str> {
         let e = self.page.as_ref()?.page.doc.element(n)?;
         e.attr("href").or_else(|| e.attr("xlink:href"))
-    }
-
-    fn link_at(&self, x: f32, y: f32) -> Option<String> {
-        let href = self.href_of(self.link_node_at(x, y)?)?;
-        self.page.as_ref()?.page.resolve(href, &*self.loader)
     }
 
     /// Atende um pedido da pré-visualização de impressão.
@@ -3086,17 +3122,8 @@ impl Renderer {
 
     fn set_link(&mut self, link: Option<String>) {
         if link != self.hover_link {
-            let cursor = if link.is_some() {
-                Cursor::Pointer
-            } else {
-                Cursor::Default
-            };
             self.hover_link = link.clone();
             self.out.send(&ToBrowser::HoverLink(link));
-            if cursor != self.cursor {
-                self.cursor = cursor;
-                self.out.send(&ToBrowser::Cursor(cursor));
-            }
         }
     }
 
@@ -3160,7 +3187,7 @@ impl Renderer {
                         self.fonts.set_scope(Some(p.font_owner));
                         if let Some(focus) = rush_engine::hit_test_text(
                             &p.text_runs,
-                            x,
+                            x + p.scroll_x,
                             y + p.scroll_y,
                             &*self.fonts,
                         ) {
@@ -3177,21 +3204,18 @@ impl Renderer {
         self.hover(Some((x, y)));
         self.aim(x, y);
         // O cursor não espera os ouvintes da página.
-        self.set_link(self.link_at(x, y));
+        self.over(Some((x, y)));
         self.run_js(|js, page| js.mouse_move(page, x, y));
-        self.set_link(self.link_at(x, y));
+        self.over(Some((x, y)));
     }
 
     fn mouse_down(&mut self, x: f32, y: f32, button: Button, m: Mods) {
         let view = (self.view.width, self.view.height);
-        let b = match button {
-            Button::Left => rush_webapi::Button::Left,
-            Button::Middle => rush_webapi::Button::Middle,
-            Button::Right => rush_webapi::Button::Right,
-        };
+        let b = wheel::js_button(button);
         let mut text_focus = false;
         let mut js_cleared_sel = false;
         let mut keeps_sel = false;
+        let mut side_kept = false;
         if button == Button::Left {
             self.press(Some((x, y)));
         }
@@ -3205,7 +3229,9 @@ impl Renderer {
             keeps_sel = !ok || js.click_keeps_selection();
             text_focus = js.has_text_focus(page);
             js_cleared_sel = js.take_selection_cleared();
+            side_kept = !ok;
         });
+        self.wheels.side_kept = side_kept;
         if button != Button::Left {
             if js_cleared_sel {
                 if let Some(p) = self.page.as_mut() {
@@ -3213,6 +3239,8 @@ impl Renderer {
                         self.full = true;
                     }
                 }
+            } else if button == Button::Right && !keeps_sel {
+                self.right_press(x, y);
             }
             return;
         }
@@ -3239,7 +3267,7 @@ impl Renderer {
             p.sel_moved = true;
             return;
         }
-        let doc_x = x;
+        let doc_x = x + p.scroll_x;
         let doc_y = y + p.scroll_y;
         let now = Instant::now();
         let is_dbl = p.sel_last_click.as_ref().is_some_and(|(t, lx, ly)| {
@@ -3278,11 +3306,7 @@ impl Renderer {
     fn mouse_up(&mut self, x: f32, y: f32, button: Button, m: Mods) {
         let middle = button == Button::Middle;
         let view = (self.view.width, self.view.height);
-        let b = match button {
-            Button::Left => rush_webapi::Button::Left,
-            Button::Middle => rush_webapi::Button::Middle,
-            Button::Right => rush_webapi::Button::Right,
-        };
+        let b = wheel::js_button(button);
         self.aim(x, y);
         // Clicar logo depois de rolar: o que o clique faz não espera a
         // rolagem parar.
@@ -3315,13 +3339,25 @@ impl Renderer {
             if cleared && self.page.as_mut().is_some_and(forget_page_selection) {
                 self.full = true;
             }
+            if wheel::is_side(button) {
+                self.side_released(ok);
+            }
             if !ok {
                 return;
             }
         }
+        if button == Button::Right {
+            return self.ask_menu(x, y);
+        }
+        if wheel::is_side(button) {
+            if done.is_none() {
+                self.side_released(true);
+            }
+            return;
+        }
         // Apertar e soltar no mesmo link é clicar nele, mesmo que a mão tenha
         // tremido ou que a página impeça a seleção de texto.
-        let Some(link) = link.filter(|_| button != Button::Right) else {
+        let Some(link) = link else {
             return;
         };
         let Some(href) = self.href_of(link).map(str::to_string) else {
@@ -3390,7 +3426,7 @@ impl Renderer {
         if new.is_some_and(|d| d.touch) {
             self.mouse = None;
             self.hover(None);
-            self.set_link(None);
+            self.over(None);
         }
         let _ = self.tx.send(Event::Js);
     }
@@ -3467,12 +3503,13 @@ impl Renderer {
         if dx != 0.0 {
             if let Some(p) = self.page.as_mut() {
                 if let Some(live) = p.live.as_mut() {
-                    live.scroll_box_at(&p.page.doc, start, p.scroll_y, (-dx, 0.0));
+                    let at = (p.scroll_x, p.scroll_y);
+                    live.scroll_box_at(&p.page.doc, start, at, (-dx, 0.0));
                 }
             }
         }
         if dy != 0.0 {
-            self.scroll_by(-dy, 0.0);
+            self.scroll_by((0.0, -dy), 0.0);
         }
         self.mouse = here;
     }
@@ -3484,7 +3521,7 @@ impl Renderer {
             // Solto em movimento, o conteúdo desliza mais um pouco.
             if f.scrolling && f.speed.abs() > 0.2 && f.at.elapsed() < Duration::from_millis(80) {
                 let here = self.mouse.replace(f.start);
-                self.scroll_by(-f.speed * 260.0, 600.0);
+                self.scroll_by((0.0, -f.speed * 260.0), 600.0);
                 self.mouse = here;
             }
             return;
@@ -3530,37 +3567,35 @@ impl Renderer {
                 text_focus = js.has_text_focus(&p.page);
             }
         }
+        if m.ctrl {
+            self.out.send(&ToBrowser::KeyFree(self.last_input));
+        }
+        if key == "ContextMenu" || (key == "F10" && m.shift) {
+            return self.menu_key(m);
+        }
         if text_focus {
             return;
         }
         if (m.ctrl || m.meta) && !m.alt {
             if key.eq_ignore_ascii_case("c") || code == "KeyC" {
-                if let Some(p) = self.page.as_ref() {
-                    if !p.sel_text.is_empty() {
-                        self.out.send(&ToBrowser::Copy(p.sel_text.clone()));
-                        return;
-                    }
-                }
-            } else if key.eq_ignore_ascii_case("a") || code == "KeyA" {
-                if let Some(p) = self.page.as_mut() {
-                    ensure_text_runs(p, &self.fonts);
-                    if let Some((a, b)) = rush_engine::select_all_range(&p.text_runs) {
-                        apply_page_selection(p, a, b, &self.fonts);
-                        self.full = true;
-                    }
+                if self.copy_selection() {
                     return;
                 }
+            } else if key.eq_ignore_ascii_case("a") || code == "KeyA" {
+                return self.select_page();
             }
         }
         let page = self.view.height * 0.9;
         match key {
-            "ArrowDown" => self.scroll_by(48.0, SCROLL_MS),
-            "ArrowUp" => self.scroll_by(-48.0, SCROLL_MS),
-            "PageDown" => self.scroll_by(page, SCROLL_PAGE_MS),
-            "PageUp" => self.scroll_by(-page, SCROLL_PAGE_MS),
-            " " => self.scroll_by(if m.shift { -page } else { page }, SCROLL_PAGE_MS),
-            "Home" => self.scroll_by(-1e9, SCROLL_PAGE_MS),
-            "End" => self.scroll_by(1e9, SCROLL_PAGE_MS),
+            "ArrowDown" => self.scroll_by((0.0, 48.0), SCROLL_MS),
+            "ArrowUp" => self.scroll_by((0.0, -48.0), SCROLL_MS),
+            "ArrowRight" if !m.alt => self.scroll_by((48.0, 0.0), SCROLL_MS),
+            "ArrowLeft" if !m.alt => self.scroll_by((-48.0, 0.0), SCROLL_MS),
+            "PageDown" => self.scroll_by((0.0, page), SCROLL_PAGE_MS),
+            "PageUp" => self.scroll_by((0.0, -page), SCROLL_PAGE_MS),
+            " " => self.scroll_by((0.0, if m.shift { -page } else { page }), SCROLL_PAGE_MS),
+            "Home" => self.scroll_by((0.0, -1e9), SCROLL_PAGE_MS),
+            "End" => self.scroll_by((0.0, 1e9), SCROLL_PAGE_MS),
             _ => {}
         }
     }
@@ -3602,9 +3637,16 @@ impl Renderer {
         p.scroll_y = target;
     }
 
-    /// Rola `dy` px CSS. `dur` > 0 anima (desligada com
+    fn scroll_to_x(&mut self, x: f32) {
+        let vw = self.view.width;
+        let Some(p) = self.page.as_mut() else { return };
+        p.scroll_x = x.clamp(0.0, p.max_x(vw));
+        p.across.jump(p.scroll_x);
+    }
+
+    /// Rola `(dx, dy)` px CSS. `dur` > 0 anima (desligada com
     /// `prefers-reduced-motion`); 0 vai direto (trackpad).
-    fn scroll_by(&mut self, dy: f32, dur: f64) {
+    fn scroll_by(&mut self, (mut dx, mut dy): (f32, f32), dur: f64) {
         let mouse = self.mouse;
         let dur = if rush_engine::prefers_reduced_motion() || self.shot.frozen() {
             0.0
@@ -3614,43 +3656,67 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         p.want_scroll = None;
         p.aim = None;
-        if let (Some((mx, my)), Some(live)) = (mouse, p.live.as_mut()) {
-            if live.scroll_box_at(&p.page.doc, (mx, my), p.scroll_y, (0.0, dy)) {
+        if let (Some(at), Some(live)) = (mouse, p.live.as_mut()) {
+            // Cada eixo com quem tiver para onde ir nele: um carrossel leva
+            // o lado, e a página segue descendo.
+            let page = (p.scroll_x, p.scroll_y);
+            let mut take =
+                |d: (f32, f32)| d != (0.0, 0.0) && live.scroll_box_at(&p.page.doc, at, page, d);
+            let (across, down) = (take((dx, 0.0)), take((0.0, dy)));
+            if across || down {
                 // A página acompanha a rolagem de uma caixa dela a cada
                 // quadro (listas virtuais): não entra em `scrolling`.
                 self.rehover = true;
-                return;
+            }
+            if across {
+                dx = 0.0;
+            }
+            if down {
+                dy = 0.0;
             }
         }
-        self.scroll_page(dy, dur);
+        if (dx, dy) != (0.0, 0.0) {
+            self.scroll_page((dx, dy), dur);
+        }
     }
 
     /// Rola a página, sem olhar para o documento.
-    fn scroll_page(&mut self, dy: f32, dur: f64) {
-        let (now, vh) = (self.now(), self.view.height);
+    fn scroll_page(&mut self, (dx, dy): (f32, f32), dur: f64) {
+        let (now, vw, vh) = (self.now(), self.view.width, self.view.height);
         let Some(p) = self.page.as_mut() else { return };
         p.want_scroll = None;
         p.aim = None;
         self.last_scroll_input = Instant::now();
-        let from = p.scroll.target();
         let max = p
             .live
             .as_ref()
             .map_or(0.0, |l| (l.tree.height - vh).max(0.0));
-        if dur > 0.0 {
-            p.scroll.scroll_by(dy, max, now, dur);
-        } else {
-            let target = (p.scroll.target() + dy).clamp(0.0, max);
-            p.scroll.jump(target);
-        }
-        let before = p.scroll_y;
-        p.scroll_y = p.scroll.tick(now);
-        let unused = p.scroll.target() == from;
-        if !p.scroll.animating() && p.scroll_y != before {
+        let max_x = p.max_x(vw);
+        let step = |s: &mut SmoothScroll, d: f32, max: f32| {
+            if d == 0.0 {
+                return 0.0;
+            }
+            let from = s.target();
+            if dur > 0.0 {
+                s.scroll_by(d, max, now, dur);
+            } else {
+                s.jump((from + d).clamp(0.0, max));
+            }
+            // O que não teve para onde ir.
+            if s.target() == from {
+                d
+            } else {
+                0.0
+            }
+        };
+        let left = (step(&mut p.across, dx, max_x), step(&mut p.scroll, dy, max));
+        let before = (p.scroll_x, p.scroll_y);
+        (p.scroll_x, p.scroll_y) = (p.across.tick(now), p.scroll.tick(now));
+        if !p.moving() && (p.scroll_x, p.scroll_y) != before {
             self.rehover = true;
         }
-        if unused {
-            self.wheel_unused(dy, dur > 0.0);
+        if left != (0.0, 0.0) {
+            self.wheel_unused(left, dur > 0.0);
         }
     }
 
@@ -3694,9 +3760,9 @@ impl Renderer {
 
     /// A rolagem andou desde o último quadro.
     fn scrolled(&self) -> bool {
-        self.page.as_ref().is_some_and(|p| {
-            self.shown_scroll != Some((p.scroll_y * self.view.scale).round() as i32)
-        })
+        self.page
+            .as_ref()
+            .is_some_and(|p| self.shown_scroll != Some(p.scroll_px(self.view.scale)))
     }
 
     /// Há mudança à espera de um quadro.
@@ -3720,8 +3786,8 @@ impl Renderer {
             return None;
         }
         let p = self.page.as_ref()?;
-        let scroll = p.scroll.animating().then_some(now);
-        let view = Rect::new(0.0, p.scroll_y, self.view.width, self.view.height);
+        let scroll = p.moving().then_some(now);
+        let view = Rect::new(p.scroll_x, p.scroll_y, self.view.width, self.view.height);
         let anim = p.live.as_ref().and_then(|l| l.next_frame(now, view));
         match (scroll, anim) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -3812,6 +3878,8 @@ impl Renderer {
                 }
                 p.scroll.clamp((l.tree.height - vh).max(0.0));
                 p.scroll_y = p.scroll.pos();
+                p.across.clamp((l.tree.scroll_width - vw).max(0.0));
+                p.scroll_x = p.across.pos();
                 let st = &p.page.stats;
                 self.out.send(&ToBrowser::Stats(PageStats {
                     nodes: st.nodes as u32,
@@ -3827,15 +3895,17 @@ impl Renderer {
         let (vw, vh) = (self.view.width, self.view.height);
         let Some(p) = self.page.as_mut() else { return };
         let Some(live) = p.live.as_mut() else { return };
-        let was_scrolling = p.scroll.animating();
+        let was_scrolling = p.scroll.animating() || p.across.animating();
         p.scroll.clamp((live.tree.height - vh).max(0.0));
         p.scroll_y = p.scroll.tick(now);
+        p.across.clamp((live.tree.scroll_width - vw).max(0.0));
+        p.scroll_x = p.across.tick(now);
         if self.in_js {
             // O documento está com o script: só a rolagem anda.
             return;
         }
         self.fonts.set_scope(Some(p.font_owner));
-        let view = Rect::new(0.0, p.scroll_y, vw, vh);
+        let view = Rect::new(p.scroll_x, p.scroll_y, vw, vh);
         let t0 = Instant::now();
         let up = live.frame(&p.page, now, view, &*self.fonts);
         if crate::vstats::on() {
@@ -3861,6 +3931,8 @@ impl Renderer {
             }
             p.scroll.clamp((live.tree.height - vh).max(0.0));
             p.scroll_y = p.scroll.pos();
+            p.across.clamp((live.tree.scroll_width - vw).max(0.0));
+            p.scroll_x = p.across.pos();
             if let Some(js) = p.js.as_mut() {
                 js.sync_boxes(&p.page, live);
             }
@@ -3871,7 +3943,7 @@ impl Renderer {
                 js.boxes_unchanged(&p.page);
             }
         }
-        if was_scrolling && !p.scroll.animating() {
+        if was_scrolling && !p.moving() {
             self.rehover = true;
         }
         self.absorb(up);
@@ -3895,7 +3967,7 @@ impl Renderer {
     fn sync_images_in(&mut self, y_min: f32, y_max: f32) {
         let Some(p) = self.page.as_mut() else { return };
         let Some(live) = p.live.as_mut() else { return };
-        let view = Rect::new(0.0, p.scroll_y, self.view.width, self.view.height);
+        let view = Rect::new(p.scroll_x, p.scroll_y, self.view.width, self.view.height);
         let keys = p.page.viewport_image_keys(
             live.styles(),
             live.anchors(),
@@ -3939,6 +4011,7 @@ impl Renderer {
                         let _ = tx.send(Event::Images {
                             nav,
                             images: got,
+                            failed: Vec::new(),
                             dynamic: false,
                         });
                     }
@@ -4034,7 +4107,7 @@ impl Renderer {
         let Some(p) = self.page.as_ref() else { return };
         let Some(live) = p.live.as_ref() else { return };
         let whole = Rect::new(0.0, 0.0, pw as f32, ph as f32);
-        let scroll = (p.scroll_y * s).round() as i32;
+        let scroll = p.scroll_px(s);
         let damage = std::mem::take(&mut self.damage);
         let fixed = std::mem::take(&mut self.fixed_damage);
         self.fonts.set_scope(Some(p.font_owner));
@@ -4076,7 +4149,8 @@ impl Renderer {
         let scroll_delta = (!self.full && !has_overlays && self.shown_gen == p.generation)
             .then_some(self.shown_scroll)
             .flatten()
-            .map(|old| scroll - old)
+            .filter(|old| old.0 == scroll.0)
+            .map(|old| scroll.1 - old.1)
             .filter(|&d| d != 0 && d.unsigned_abs() < ph);
         let mut rects_to_paint: Vec<Rect> = if let Some(d) = scroll_delta {
             let n = d.unsigned_abs();
@@ -4089,7 +4163,13 @@ impl Renderer {
             dirty_rects.push(strip);
             for r in &damage {
                 let m = raster::snap(
-                    Rect::new(r.x * s, r.y * s - scroll as f32, r.w * s, r.h * s).outset(2.0),
+                    Rect::new(
+                        r.x * s - scroll.0 as f32,
+                        r.y * s - scroll.1 as f32,
+                        r.w * s,
+                        r.h * s,
+                    )
+                    .outset(2.0),
                 )
                 .intersect(&whole);
                 if m.w > 0.0 && m.h > 0.0 {
@@ -4149,7 +4229,8 @@ impl Renderer {
             };
             vec![r]
         };
-        find::whole_boxes(p, &mut rects_to_paint, whole, s, scroll as f32);
+        let (left, top) = (scroll.0 as f32, scroll.1 as f32);
+        find::whole_boxes(p, &mut rects_to_paint, whole, s, (left, top));
         // Compõe na superfície: desloca em-lugar na rolagem e repinta só as faixas/fixed/danos.
         let px = surface.pixels();
         if let Some(d) = scroll_delta {
@@ -4167,13 +4248,13 @@ impl Renderer {
             let mut c = raster::canvas(px, pw, ph, clear);
             c.set_clip(r);
             for m in &p.sel_rects {
-                let sr = Rect::new(m.x * s, m.y * s - scroll as f32, m.w * s, m.h * s);
+                let sr = Rect::new(m.x * s - left, m.y * s - top, m.w * s, m.h * s);
                 let hit = sr.intersect(&r);
                 if hit.w > 0.0 && hit.h > 0.0 {
                     c.fill_rect(sr, Color::rgba(76, 132, 255, 95));
                 }
             }
-            find::paint(p, px, pw as usize, r, s, scroll as f32, false);
+            find::paint(p, px, pw as usize, r, s, (left, top), false);
             let mut c = raster::canvas(px, pw, ph, clear);
             c.set_clip(r);
             if r.w * r.h > 256.0 * 256.0 {
@@ -4181,7 +4262,7 @@ impl Renderer {
             } else {
                 c.draw_list(&live.tree.fixed, 0.0, 0.0, s, &*self.fonts);
             }
-            find::paint(p, px, pw as usize, r, s, scroll as f32, true);
+            find::paint(p, px, pw as usize, r, s, (left, top), true);
             let mut c = raster::canvas(px, pw, ph, clear);
             c.set_clip(r);
             devtools::paint(
@@ -4190,7 +4271,7 @@ impl Renderer {
                 &self.fonts,
                 (s, self.view.width, self.view.height),
                 &mut c,
-                scroll as f32,
+                (left, top),
             );
         }
         frames::planes(
@@ -4247,6 +4328,8 @@ impl Renderer {
             pixels,
             page_height: live.tree.height.clamp(0.0, MAX_PAGE),
             scroll_y: p.scroll_y.clamp(0.0, MAX_PAGE),
+            page_width: live.tree.scroll_width.clamp(0.0, MAX_PAGE),
+            scroll_x: p.scroll_x.clamp(0.0, MAX_PAGE),
             paint_us,
             videos: video_layers(
                 &live.tree,
@@ -4319,7 +4402,7 @@ impl Renderer {
             c.draw_list(&tree.items, 0.0, 0.0, 1.0, &*self.fonts);
             c.draw_list(&tree.fixed, 0.0, 0.0, 1.0, &*self.fonts);
         }
-        let slots = frames::slots(&p.page, None, &tree, 1.0, 0, (pw, h));
+        let slots = frames::slots(&p.page, None, &tree, 1.0, (0, 0), (pw, h));
         if !slots.is_empty() || self.frames.inner() {
             let whole = Rect::new(0.0, 0.0, pw as f32, h as f32);
             frames::planes(
@@ -4329,7 +4412,7 @@ impl Renderer {
                 &slots,
                 &tree,
                 1.0,
-                0,
+                (0, 0),
                 &self.fonts,
                 clear,
             );
@@ -4545,9 +4628,10 @@ fn load(
                     fonts: vec![f],
                     asked: None,
                 },
-                Fetch::Images(images) => Event::Images {
+                Fetch::Images(images, failed) => Event::Images {
                     nav,
                     images,
+                    failed,
                     dynamic: false,
                 },
             };
@@ -4566,17 +4650,20 @@ fn fetch_images_to(
     loader: &dyn ResourceLoader,
     decoder: &rush_image::Decoder,
 ) {
-    let send = |images, dynamic| {
+    let send = |images, failed, dynamic| {
         let _ = tx.send(Event::Images {
             nav,
             images,
+            failed,
             dynamic,
         });
     };
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        rush_engine::fetch_images_in_parts(reqs, loader, Some(decoder), &mut |got| send(got, false))
+        rush_engine::fetch_images_in_parts(reqs, loader, Some(decoder), &mut |got, failed| {
+            send(got, failed, false)
+        })
     }));
-    send(Vec::new(), true);
+    send(Vec::new(), Vec::new(), true);
 }
 
 /// Testa o que a sandbox bloqueia (`RUSH_SANDBOX_PROBE=1`, só na captura).
@@ -4692,7 +4779,7 @@ fn video_layers(
     tree: &rush_engine::LayoutTree,
     images: &rush_engine::Images,
     s: f32,
-    scroll: i32,
+    scroll: (i32, i32),
     (pw, ph): (u32, u32),
     damage: &[Rect],
     fonts: &Fonts,
@@ -4725,10 +4812,15 @@ fn video_layers(
             if out.len() >= rush_ipc::MAX_VIDEO_LAYERS || out.iter().any(|l| l.id == id) {
                 continue;
             }
-            let dy = if fixed { 0.0 } else { -(scroll as f32) };
-            let dest = Rect::new(rect.x * s, rect.y * s + dy, rect.w * s, rect.h * s);
+            let (dx, dy) = if fixed {
+                (0.0, 0.0)
+            } else {
+                (-(scroll.0 as f32), -(scroll.1 as f32))
+            };
+            let dest = Rect::new(rect.x * s + dx, rect.y * s + dy, rect.w * s, rect.h * s);
             let vis = raster::snap(
-                Rect::new(clip.x * s, clip.y * s + dy, clip.w * s, clip.h * s).intersect(&dest),
+                Rect::new(clip.x * s + dx, clip.y * s + dy, clip.w * s, clip.h * s)
+                    .intersect(&dest),
             )
             .intersect(&whole);
             if vis.w < 1.0 || vis.h < 1.0 {
@@ -4792,6 +4884,11 @@ mod tests {
 
     #[test]
     fn coalesce_events_merges_mousemove_and_wheel() {
+        let wheel = |dy| rush_ipc::Wheel {
+            dy,
+            smooth: true,
+            ..Default::default()
+        };
         let events = vec![
             Event::Msg(ToRenderer::Input {
                 seq: 1,
@@ -4803,17 +4900,11 @@ mod tests {
             }),
             Event::Msg(ToRenderer::Input {
                 seq: 3,
-                event: InputEvent::Wheel {
-                    dy: 30.0,
-                    smooth: true,
-                },
+                event: InputEvent::Wheel(wheel(30.0)),
             }),
             Event::Msg(ToRenderer::Input {
                 seq: 4,
-                event: InputEvent::Wheel {
-                    dy: 45.0,
-                    smooth: true,
-                },
+                event: InputEvent::Wheel(wheel(45.0)),
             }),
             Event::Msg(ToRenderer::Input {
                 seq: 5,
@@ -4842,10 +4933,7 @@ mod tests {
             out[1],
             Event::Msg(ToRenderer::Input {
                 seq: 4,
-                event: InputEvent::Wheel {
-                    dy: 75.0,
-                    smooth: true
-                }
+                event: InputEvent::Wheel(rush_ipc::Wheel { dy: 75.0, .. })
             })
         ));
         assert!(matches!(
@@ -4907,6 +4995,7 @@ mod tests {
             guard_told: None,
             entry: None,
             link_down: None,
+            wheels: Default::default(),
             view: Viewport {
                 width: 800.0,
                 height: 600.0,
@@ -4935,7 +5024,9 @@ mod tests {
             finger: None,
             debug: Default::default(),
             hover_link: None,
-            cursor: Cursor::Default,
+            hint: None,
+            cursor: "default",
+            cursor_seen: (0, Instant::now()),
             rehover: false,
             icon_urls: Vec::new(),
             shot: shot::Shot::default(),
@@ -4987,7 +5078,7 @@ mod tests {
             let _ = pj.pump(
                 &mut page,
                 (800.0, 600.0),
-                0.0,
+                (0.0, 0.0),
                 false,
                 false,
                 &Default::default(),
@@ -5007,6 +5098,8 @@ mod tests {
             generation,
             scroll: SmoothScroll::new(),
             scroll_y: 0.0,
+            across: SmoothScroll::new(),
+            scroll_x: 0.0,
             want_scroll: None,
             aim: None,
             js,
@@ -5343,12 +5436,10 @@ mod tests {
         let (title, msgs) = load_and_probe("https://exemplo.test/", html, true);
         assert!(title == "x" || title == "undefined,undefined", "{title}");
         assert!(!msgs.iter().any(|m| matches!(m, ToBrowser::Privileged(_))));
-        assert!(!crate::app::navigable_for_test("about:settings"));
-        assert!(!crate::app::navigable_for_test("about:welcome"));
-        assert!(!crate::app::navigable_for_test(
-            "about:https-only?u=http%3A%2F%2Fa"
-        ));
-        assert!(crate::app::navigable_for_test("https://exemplo.test/"));
+        assert!(!crate::app::navigable("about:settings"));
+        assert!(!crate::app::navigable("about:welcome"));
+        assert!(!crate::app::navigable("about:https-only?u=http%3A%2F%2Fa"));
+        assert!(crate::app::navigable("https://exemplo.test/"));
     }
 
     #[test]

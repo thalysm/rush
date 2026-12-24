@@ -2746,6 +2746,40 @@ fn aspect_ratio_grows_with_content_and_fills_items() {
     );
 }
 
+/// A página rola para o lado quando algo passa da janela, a não ser que ela
+/// esconda o que passa.
+#[test]
+fn page_width_follows_what_overflows() {
+    let w = |css: &str, html: &str| lay(html, css, 300.0).scroll_width;
+    let wide = "<div class=w></div>";
+    let css = "body{margin:0} .w{width:800px;height:10px;background:red}";
+    let with = |more: &str| format!("{css}{more}");
+    assert_eq!(w(css, wide), 800.0);
+    assert_eq!(w(css, "<p>oi</p>"), 300.0);
+    // Um `<body>` mais largo que a janela conta mesmo sem nada pintado.
+    assert_eq!(w("body{margin:0;width:700px}", "<p>oi</p>"), 700.0);
+    assert_eq!(w(&with("html{overflow-x:hidden}"), wide), 300.0);
+    assert_eq!(w(&with("body{overflow-x:hidden}"), wide), 300.0);
+    // Comum: a janela segue o `<html>`, e o `<body>` recorta.
+    let both = with("html{overflow-y:scroll} body{overflow-x:hidden}");
+    assert_eq!(w(&both, wide), 300.0);
+    // O que um recorte ou uma caixa com rolagem segura não conta.
+    let boxed = format!("<section>{wide}</section>");
+    assert_eq!(w(&with("section{overflow:hidden}"), &boxed), 300.0);
+    assert_eq!(w(&with("section{overflow:auto}"), &boxed), 300.0);
+    // Nem os presos à janela, nem as sombras.
+    assert_eq!(w(&with(".w{position:fixed;left:200px}"), wide), 300.0);
+    let shadow = "body{margin:0} p{margin:0;box-shadow:0 0 50px red}";
+    assert_eq!(w(shadow, "<p>oi</p>"), 300.0);
+    // Texto que não quebra: a largura dele, não a folga da pintura.
+    let line = lay(
+        "<pre>aaaaaaaaaa</pre>",
+        "pre{margin:0} body{margin:0}",
+        50.0,
+    );
+    assert_eq!(line.scroll_width, 80.0);
+}
+
 /// Quantas ocorrências de `q`, e em quantos trechos está a primeira.
 fn found(html: &str, css: &str, w: f32, q: &str) -> (usize, usize) {
     let f = crate::find::find(&lay(html, css, w), &Fixed, q, Default::default());

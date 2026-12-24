@@ -703,6 +703,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         crate::edit::keep_tree(s, epoch, &tree);
     }
     s.doc_height = tree.height;
+    s.doc_width = tree.scroll_width;
     s.stats.sync_layouts += 1;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     s.stats.sync_layout_ms += ms;
@@ -715,9 +716,9 @@ pub(crate) fn flush_text(s: &mut State) {
     flush_sync_layout_for(s, None);
 }
 
-/// Elementos sob o ponto (`elementsFromPoint`), com os estilos do documento
-/// como ele está agora: os do último `getComputedStyle` podem ser de antes
-/// de o elemento entrar no documento.
+/// Elementos sob o ponto (`elementsFromPoint`), com os estilos e as caixas do
+/// documento como ele está agora: as do último quadro podem ser de antes de o
+/// elemento entrar no documento.
 pub(crate) fn hits_now(s: &mut State, x: f32, y: f32) -> Vec<NodeId> {
     crate::sheets::ensure(s);
     let ctx = rush_style::StyleContext {
@@ -725,7 +726,8 @@ pub(crate) fn hits_now(s: &mut State, x: f32, y: f32) -> Vec<NodeId> {
         viewport_h: s.viewport.1,
         dark: s.dark,
     };
-    if s.boxes.is_none() {
+    let epoch = s.doc.epoch();
+    if s.boxes.as_ref().map_or(true, |(e, _)| *e != epoch) {
         flush_sync_layout_for(s, None);
     }
     sync_styles(s, &ctx);
@@ -1015,7 +1017,7 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
 }
 
 dim!(scroll_width, |s, id, b| if is_root_scroller(s, id) {
-    s.viewport.0
+    s.doc_width.max(s.viewport.0)
 } else {
     content_extent(s, id, b)[0]
 });
@@ -1155,11 +1157,17 @@ fn set_scroll_left(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 pub(crate) fn request_scroll(s: &mut State, x: f32, y: f32) {
     // Além do fim conhecido e com o documento mudado desde o layout: pode
     // haver mais página agora (conteúdo criado logo antes de rolar).
-    if y > s.doc_height - s.viewport.1 && s.boxes.is_some() && !boxes_fresh(s) {
+    let past = y > s.doc_height - s.viewport.1 || x > (s.doc_width - s.viewport.0).max(0.0);
+    if past && s.boxes.is_some() && !boxes_fresh(s) {
         flush_sync_layout_for(s, None);
     }
     let max_y = (s.doc_height - s.viewport.1).max(0.0);
-    let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let max_x = (s.doc_width - s.viewport.0).max(0.0);
+    let x = if x.is_finite() {
+        x.clamp(0.0, max_x)
+    } else {
+        0.0
+    };
     let y = if y.is_finite() {
         y.clamp(0.0, max_y.max(y.min(0.0)))
     } else {

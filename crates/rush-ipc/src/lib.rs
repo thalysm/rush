@@ -12,6 +12,7 @@
 //! operacional (criar processos, memória compartilhada, sandbox) fica no
 //! adaptador `rush-sys`.
 
+pub mod ctxmenu;
 pub mod dialog;
 pub mod eme;
 pub mod fill;
@@ -21,13 +22,16 @@ pub mod frames;
 pub mod msg;
 pub mod picker;
 pub mod platform;
+pub mod savepage;
 pub mod shot;
+pub mod wheel;
 pub mod wire;
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub use ctxmenu::*;
 pub use dialog::*;
 pub use fill::*;
 pub use find::*;
@@ -35,7 +39,9 @@ pub use forms::*;
 pub use msg::*;
 pub use picker::*;
 pub use platform::{PVal, PermissionKind, PermissionState};
+pub use savepage::*;
 pub use shot::*;
+pub use wheel::{Unhandled, Wheel};
 pub use wire::DecodeError;
 
 /// Escreve uma mensagem já codificada (`encode()`, com o prefixo) e esvazia

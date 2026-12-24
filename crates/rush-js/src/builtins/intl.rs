@@ -1,7 +1,8 @@
 //! `Intl` mínimo: `NumberFormat`, `DateTimeFormat`, `Collator`,
-//! `PluralRules`, `RelativeTimeFormat` e `ListFormat` para en-US e pt-BR
-//! (outros idiomas caem em en-US). Sem dados do CLDR: as regras dos dois
-//! idiomas estão escritas à mão, seguindo a saída do Chrome.
+//! `PluralRules`, `RelativeTimeFormat` e `ListFormat`. As regras de en-US e
+//! pt-BR estão escritas à mão, seguindo a saída do Chrome, para o caso comum
+//! não carregar nada; os outros idiomas vêm dos dados do sistema (`intl_ext`)
+//! e, sem eles, caem em en-US.
 //!
 //! Cada objeto `Intl.*` guarda suas opções resolvidas num objeto comum,
 //! sob um símbolo privado (`realm.intl_slot`); `resolvedOptions()` devolve
@@ -10,10 +11,12 @@
 use std::cmp::Ordering;
 
 use crate::heap::{ObjKind, Object, CONFIGURABLE, DEFAULT_ATTRS};
+use crate::tz::Zone;
 use crate::value::{Key, ObjRef, Value};
 use crate::vm::Runtime;
 
-use super::date::{fields, local_time, tz_offset_min, Fields};
+use super::date::{fields, local_time, Fields};
+use super::intl_ext::{self as ext, Loc};
 use super::{arg, getter, method, new_plain, NResult};
 
 const NF: usize = 0;
@@ -30,7 +33,6 @@ pub(crate) const REQ_DATE: u8 = 1;
 pub(crate) const REQ_TIME: u8 = 2;
 
 const NBSP: char = '\u{A0}';
-const NNBSP: char = '\u{202F}';
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Lang {
@@ -151,33 +153,19 @@ fn canonicalize_tag(rt: &mut Runtime, t: &str) -> Result<String, Value> {
     Ok(out)
 }
 
-/// Idioma e tag resolvidos.
-fn resolve_locale(rt: &mut Runtime, v: Value) -> Result<(Lang, String), Value> {
+/// O primeiro idioma pedido que se sabe formatar, ou o do navegador.
+fn resolve_locale(rt: &mut Runtime, v: Value) -> Result<Loc, Value> {
     let req = requested_locales(rt, v)?;
     for t in &req {
         let c = canonicalize_tag(rt, t)?;
-        let lang = c.split('-').next().unwrap_or("");
-        match lang {
-            "pt" => {
-                let tag = if c == "pt" {
-                    "pt-BR".to_string()
-                } else {
-                    c.clone()
-                };
-                return Ok((Lang::Pt, tag));
-            }
-            "en" => {
-                let tag = if c == "en" {
-                    "en-US".to_string()
-                } else {
-                    c.clone()
-                };
-                return Ok((Lang::En, tag));
-            }
-            _ => {}
+        if let Some(l) = Loc::new(&c) {
+            return Ok(l);
         }
     }
-    Ok((Lang::En, "en-US".into()))
+    let own = rt.default_locale.clone();
+    Ok(Loc::new(&own)
+        .or_else(|| Loc::new("en-US"))
+        .expect("en-US é do próprio motor"))
 }
 
 fn get_canonical_locales(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -199,7 +187,7 @@ fn supported_locales_of(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let mut out = Vec::new();
     for t in req {
         let c = canonicalize_tag(rt, &t)?;
-        if c.starts_with("en") || c.starts_with("pt") {
+        if Loc::new(&c).is_some() {
             out.push(rt.str_value(&c));
         }
     }
@@ -272,12 +260,12 @@ fn store(rt: &mut Runtime, o: ObjRef, cfg: ObjRef) {
     rt.define_data(o, Key::Sym(slot), Value::Object(cfg), 0);
 }
 
-fn put(rt: &mut Runtime, cfg: ObjRef, name: &str, v: Value) {
+pub(super) fn put(rt: &mut Runtime, cfg: ObjRef, name: &str, v: Value) {
     let k = super::key(rt, name);
     rt.define_data(cfg, k, v, DEFAULT_ATTRS);
 }
 
-fn put_str(rt: &mut Runtime, cfg: ObjRef, name: &str, v: &str) {
+pub(super) fn put_str(rt: &mut Runtime, cfg: ObjRef, name: &str, v: &str) {
     let sv = rt.str_value(v);
     put(rt, cfg, name, sv);
 }
@@ -298,12 +286,12 @@ fn cfg_of(rt: &mut Runtime, this: Value, kind: usize, what: &str) -> Result<ObjR
     Err(rt.type_error(&format!("Method {what} called on incompatible receiver")))
 }
 
-fn cfg_get(rt: &mut Runtime, cfg: ObjRef, name: &str) -> Value {
+pub(super) fn cfg_get(rt: &mut Runtime, cfg: ObjRef, name: &str) -> Value {
     let k = super::key(rt, name);
     crate::vm::props::get_data_quiet(rt, cfg, k).unwrap_or(Value::Undefined)
 }
 
-fn cfg_string(rt: &mut Runtime, cfg: ObjRef, name: &str) -> Option<String> {
+pub(super) fn cfg_string(rt: &mut Runtime, cfg: ObjRef, name: &str) -> Option<String> {
     match cfg_get(rt, cfg, name) {
         Value::String(s) => Some(rt.heap.str(s).to_rust()),
         _ => None,
@@ -393,14 +381,19 @@ fn currency_digits(c: &str) -> u32 {
 
 /// Lê as opções do usuário e grava a configuração resolvida em `cfg`.
 fn nf_setup(rt: &mut Runtime, cfg: ObjRef, locales: Value, options: Value) -> Result<(), Value> {
-    let (_, tag) = resolve_locale(rt, locales)?;
+    let mut loc = resolve_locale(rt, locales)?;
     let opts = if options.is_undefined() {
         Value::Undefined
     } else {
         Value::Object(rt.to_object(options)?)
     };
-    put_str(rt, cfg, "locale", &tag);
-    put_str(rt, cfg, "numberingSystem", "latn");
+    let nu = opt_str(rt, opts, "numberingSystem", &[])?;
+    if let Some(n) = nu.filter(|n| n != "latn" || !loc.native) {
+        loc.full = ext::with_keyword(&loc.full, "nu", &n);
+        loc.native = false;
+    }
+    loc.store(rt, cfg);
+    ext::put_defaults(rt, cfg, false);
     let style = opt_str(
         rt,
         opts,
@@ -526,6 +519,45 @@ fn nf_setup(rt: &mut Runtime, cfg: ObjRef, locales: Value, options: Value) -> Re
     )?
     .unwrap_or_else(|| "auto".into());
     put_str(rt, cfg, "signDisplay", &sign);
+    let accounting = opt_str(rt, opts, "currencySign", &["standard", "accounting"])?.as_deref()
+        == Some("accounting")
+        && style == "currency";
+    let rounding = opt_str(
+        rt,
+        opts,
+        "roundingMode",
+        &[
+            "ceil",
+            "floor",
+            "expand",
+            "trunc",
+            "halfCeil",
+            "halfFloor",
+            "halfExpand",
+            "halfTrunc",
+            "halfEven",
+        ],
+    )?;
+    let strip = opt_str(rt, opts, "trailingZeroDisplay", &["auto", "stripIfInteger"])?.as_deref()
+        == Some("stripIfInteger");
+    // O que as regras próprias não cobrem.
+    let own_currency = matches!(
+        currency.as_deref(),
+        Some("BRL" | "USD" | "EUR" | "GBP" | "JPY" | "INR")
+    ) && cdisp != "name";
+    if accounting
+        || strip
+        || (style == "currency" && !own_currency)
+        || rounding.as_deref().is_some_and(|r| r != "halfExpand")
+        || matches!(notation.as_str(), "scientific" | "engineering")
+    {
+        loc.force_host(rt, cfg);
+    }
+    if ext::of(rt, cfg).is_some() {
+        let auto = mnfd.is_none() && mxfd.is_none() && mnsd.is_none() && mxsd.is_none();
+        let sk = ext::number_skeleton(rt, cfg, auto, accounting, rounding.as_deref(), strip);
+        put_str(rt, cfg, "__skeleton", &sk);
+    }
     Ok(())
 }
 
@@ -787,6 +819,15 @@ fn unit_label(lang: Lang, unit: &str, plural: bool) -> String {
     short.to_string()
 }
 
+/// Partes de `x` com a configuração de um `NumberFormat`.
+fn nf_format(rt: &mut Runtime, cfg: ObjRef, x: f64) -> Vec<(&'static str, String)> {
+    if let Some(p) = ext::number_parts(rt, cfg, x) {
+        return p;
+    }
+    let o = nf_load(rt, cfg);
+    nf_parts(&o, x)
+}
+
 /// Formata um número em partes (`type`, valor).
 fn nf_parts(o: &NumOpts, x: f64) -> Vec<(&'static str, String)> {
     let (gsep, dsep) = match o.lang {
@@ -957,8 +998,7 @@ fn nf_bound_format(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         return Ok(Value::Undefined);
     };
     let x = numeric_arg(rt, arg(args, 0))?;
-    let o = nf_load(rt, cfg);
-    let s = join_parts(&nf_parts(&o, x));
+    let s = join_parts(&nf_format(rt, cfg, x));
     Ok(rt.str_value(&s))
 }
 
@@ -1006,8 +1046,7 @@ fn parts_array(rt: &mut Runtime, parts: Vec<(&'static str, String)>) -> Value {
 fn nf_format_to_parts(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let cfg = cfg_of(rt, this, NF, "Intl.NumberFormat.prototype.formatToParts")?;
     let x = numeric_arg(rt, arg(args, 0))?;
-    let o = nf_load(rt, cfg);
-    let parts = nf_parts(&o, x);
+    let parts = nf_format(rt, cfg, x);
     Ok(parts_array(rt, parts))
 }
 
@@ -1020,8 +1059,7 @@ pub(crate) fn format_number_with(
 ) -> Result<String, Value> {
     let cfg = new_plain(rt, None);
     nf_setup(rt, cfg, locales, options)?;
-    let o = nf_load(rt, cfg);
-    Ok(join_parts(&nf_parts(&o, x)))
+    Ok(join_parts(&nf_format(rt, cfg, x)))
 }
 
 // ------------------------------------------------------ DateTimeFormat
@@ -1052,7 +1090,10 @@ const DAYS_PT: [&str; 7] = [
 
 struct DateOpts {
     lang: Lang,
+    /// Deslocamento do fuso nesta data, em minutos.
     tz: i32,
+    /// Nome do fuso para `timeZoneName`, já no estilo pedido.
+    tz_text: String,
     weekday: Option<String>,
     year: Option<String>,
     month: Option<String>,
@@ -1067,8 +1108,16 @@ struct DateOpts {
     time_style: Option<String>,
 }
 
-const COMPONENTS: [&str; 7] = [
-    "weekday", "year", "month", "day", "hour", "minute", "second",
+const COMPONENTS: [&str; 9] = [
+    "weekday",
+    "era",
+    "year",
+    "month",
+    "day",
+    "dayPeriod",
+    "hour",
+    "minute",
+    "second",
 ];
 
 fn dtf_setup(
@@ -1079,52 +1128,40 @@ fn dtf_setup(
     required: u8,
     defaults: u8,
 ) -> Result<(), Value> {
-    let (lang, tag) = resolve_locale(rt, locales)?;
+    let mut loc = resolve_locale(rt, locales)?;
     let opts = if options.is_undefined() {
         Value::Undefined
     } else {
         Value::Object(rt.to_object(options)?)
     };
-    put_str(rt, cfg, "locale", &tag);
-    put_str(rt, cfg, "calendar", "gregory");
-    put_str(rt, cfg, "numberingSystem", "latn");
+    for (key, name, own) in [
+        ("ca", "calendar", "gregory"),
+        ("nu", "numberingSystem", "latn"),
+    ] {
+        let v = opt_str(rt, opts, name, &[])?;
+        if let Some(v) = v.filter(|v| v != own || !loc.native) {
+            loc.full = ext::with_keyword(&loc.full, key, &v);
+            loc.native = false;
+        }
+    }
+    loc.store(rt, cfg);
+    ext::put_defaults(rt, cfg, true);
+    let lang = loc.lang;
     let h12 = opt_bool(rt, opts, "hour12")?;
     let hc = opt_str(rt, opts, "hourCycle", &["h11", "h12", "h23", "h24"])?;
-    let tz = opt_str(rt, opts, "timeZone", &[])?;
-    let (off, tzname) = match tz {
-        Some(t) => match super::date::parse_tz_name(&t) {
-            Some(o) => {
-                let name = if o == 0
-                    && (t.eq_ignore_ascii_case("utc")
-                        || t.eq_ignore_ascii_case("etc/utc")
-                        || t.eq_ignore_ascii_case("gmt"))
-                {
-                    "UTC".to_string()
-                } else {
-                    t.clone()
-                };
-                (o, name)
-            }
-            None => {
-                if t.contains('/') {
-                    (tz_offset_min(rt), t.clone())
-                } else {
-                    return Err(rt.range_error(&format!("Invalid time zone specified: {t}")));
-                }
-            }
+    let zone = match opt_str(rt, opts, "timeZone", &[])? {
+        Some(t) => match super::date::zone_named(&t) {
+            Some(z) => z,
+            None => return Err(rt.range_error(&format!("Invalid time zone specified: {t}"))),
         },
-        None => {
-            let o = tz_offset_min(rt);
-            (o, super::date::tz_display_name(o))
-        }
+        None => super::date::local_zone(rt),
     };
-    put_str(rt, cfg, "timeZone", &tzname);
-    put(rt, cfg, "__tz", Value::Number(off as f64));
+    put_str(rt, cfg, "timeZone", &zone.name);
     let mut any = false;
     let mut vals: Vec<(&str, Option<String>)> = Vec::new();
     for c in COMPONENTS {
         let allowed: &[&str] = match c {
-            "weekday" => &["narrow", "short", "long"],
+            "weekday" | "era" | "dayPeriod" => &["narrow", "short", "long"],
             "month" => &["numeric", "2-digit", "narrow", "short", "long"],
             _ => &["numeric", "2-digit"],
         };
@@ -1159,8 +1196,8 @@ fn dtf_setup(
         let has = |names: &[&str]| vals.iter().any(|(n, v)| names.contains(n) && v.is_some());
         let need_defaults = match required {
             REQ_DATE => !has(&["weekday", "year", "month", "day"]),
-            REQ_TIME => !has(&["hour", "minute", "second"]) && frac.is_none(),
-            _ => !any && frac.is_none(),
+            REQ_TIME => !has(&["dayPeriod", "hour", "minute", "second"]) && frac.is_none(),
+            _ => frac.is_none() && !vals.iter().any(|(n, v)| *n != "era" && v.is_some()),
         };
         if need_defaults {
             let set: &[&str] = match defaults {
@@ -1175,7 +1212,25 @@ fn dtf_setup(
             }
         }
     }
-    let has_hour = vals.iter().any(|(n, v)| *n == "hour" && v.is_some()) || ts.is_some();
+    // Era, período do dia e as contagens 0–11 e 1–24 são com o sistema.
+    if vals
+        .iter()
+        .any(|(n, v)| matches!(*n, "era" | "dayPeriod") && v.is_some())
+        || (h12.is_none() && matches!(hc.as_deref(), Some("h11" | "h24")))
+    {
+        loc.force_host(rt, cfg);
+    }
+    let want = ext::DateWant {
+        vals: &vals,
+        frac,
+        tz_name: tzn.as_deref(),
+        date_style: ds.as_deref(),
+        time_style: ts.as_deref(),
+        hour12: h12,
+        hour_cycle: hc.as_deref(),
+    };
+    let done = ext::date_setup(rt, cfg, &want);
+    let has_hour = !done && (vals.iter().any(|(n, v)| *n == "hour" && v.is_some()) || ts.is_some());
     if has_hour {
         let hour12 = match (h12, hc.as_deref()) {
             (Some(b), _) => b,
@@ -1186,7 +1241,7 @@ fn dtf_setup(
         put(rt, cfg, "hour12", Value::Bool(hour12));
     }
     for (n, v) in vals {
-        if let Some(v) = v {
+        if let Some(v) = v.filter(|_| !done) {
             put_str(rt, cfg, n, &v);
         }
     }
@@ -1205,14 +1260,25 @@ fn dtf_setup(
     Ok(())
 }
 
-fn dtf_load(rt: &mut Runtime, cfg: ObjRef) -> DateOpts {
-    let tz = match cfg_get(rt, cfg, "__tz") {
-        Value::Number(n) => n as i32,
-        _ => 0,
-    };
+fn dtf_load(rt: &mut Runtime, cfg: ObjRef, t: f64) -> DateOpts {
+    let lang = cfg_lang(rt, cfg);
+    let zone = match cfg_string(rt, cfg, "timeZone") {
+        Some(n) => super::date::zone_named(&n),
+        None => None,
+    }
+    .unwrap_or_else(|| super::date::local_zone(rt));
+    let tz_name = cfg_string(rt, cfg, "timeZoneName");
+    let time_style = cfg_string(rt, cfg, "timeStyle");
+    let shown = tz_name.as_deref().or(match time_style.as_deref() {
+        Some("full") => Some("long"),
+        Some("long") => Some("short"),
+        _ => None,
+    });
+    let tag = cfg_string(rt, cfg, "locale").unwrap_or_default();
     DateOpts {
-        lang: cfg_lang(rt, cfg),
-        tz,
+        lang,
+        tz: (zone.at(t).offset_ms / 60_000.0) as i32,
+        tz_text: shown.map_or_else(String::new, |s| tz_label(&zone, t, s, &tag)),
         weekday: cfg_string(rt, cfg, "weekday"),
         year: cfg_string(rt, cfg, "year"),
         month: cfg_string(rt, cfg, "month"),
@@ -1221,35 +1287,42 @@ fn dtf_load(rt: &mut Runtime, cfg: ObjRef) -> DateOpts {
         minute: cfg_string(rt, cfg, "minute"),
         second: cfg_string(rt, cfg, "second"),
         frac: cfg_u32(rt, cfg, "fractionalSecondDigits"),
-        tz_name: cfg_string(rt, cfg, "timeZoneName"),
+        tz_name,
         hour12: matches!(cfg_get(rt, cfg, "hour12"), Value::Bool(true)),
         date_style: cfg_string(rt, cfg, "dateStyle"),
-        time_style: cfg_string(rt, cfg, "timeStyle"),
+        time_style,
     }
 }
 
-fn tz_label(off: i32, long: bool, lang: Lang) -> String {
-    if off == 0 {
-        return if long {
-            match lang {
-                Lang::En => "Coordinated Universal Time".into(),
-                Lang::Pt => "Tempo Universal Coordenado".into(),
-            }
-        } else {
-            "UTC".into()
-        };
-    }
-    if long && off == -180 {
-        return match lang {
-            Lang::En => "Brasilia Standard Time".into(),
-            Lang::Pt => "Horário Padrão de Brasília".into(),
-        };
-    }
-    let sign = if off > 0 { '+' } else { '-' };
-    if off % 60 == 0 {
-        format!("GMT{sign}{}", off.abs() / 60)
-    } else {
-        format!("GMT{sign}{}:{:02}", off.abs() / 60, off.abs() % 60)
+/// `timeZoneName` de um instante no estilo pedido.
+fn tz_label(zone: &Zone, t: f64, style: &str, locale: &str) -> String {
+    let off = (zone.at(t).offset_ms / 60_000.0) as i32;
+    let sign = if off < 0 { '-' } else { '+' };
+    let (h, m) = (off.abs() / 60, off.abs() % 60);
+    // Só alguns fusos têm sigla ("EDT"), e ela depende do idioma. Os do
+    // Brasil não têm: não é preciso perguntar ao sistema.
+    let brazil = zone.name == "America/Sao_Paulo";
+    let named = match style {
+        "long" => super::date::zone_long_name(zone, t, locale),
+        "short" if zone.name == "UTC" => Some("UTC".into()),
+        "short" | "shortGeneric" | "longGeneric" if !(brazil && style == "short") => {
+            let p = match style {
+                "short" => "z",
+                "shortGeneric" => "v",
+                _ => "vvvv",
+            };
+            crate::intl_host::host()
+                .and_then(|h| h.date_parts(locale, &zone.name, p, t))
+                .map(|p| join_parts(&p))
+        }
+        _ => None,
+    };
+    match named {
+        Some(n) => n,
+        None if off == 0 => "GMT".into(),
+        None if style == "longOffset" => format!("GMT{sign}{h:02}:{m:02}"),
+        None if m == 0 => format!("GMT{sign}{h}"),
+        None => format!("GMT{sign}{h}:{m:02}"),
     }
 }
 
@@ -1311,6 +1384,7 @@ fn dtf_parts(o: &DateOpts, t: f64) -> Vec<(&'static str, String)> {
     let mut d = DateOpts {
         lang: o.lang,
         tz: o.tz,
+        tz_text: String::new(),
         weekday: o.weekday.clone(),
         year: o.year.clone(),
         month: o.month.clone(),
@@ -1522,12 +1596,14 @@ fn dtf_parts(o: &DateOpts, t: f64) -> Vec<(&'static str, String)> {
             }
         }
         if d.hour.is_some() && d.hour12 {
-            time.push(("literal", NNBSP.to_string()));
+            // O CLDR usa U+202F aqui; Chrome e Firefox trocaram por um
+            // espaço comum porque muitos sites leem este texto.
+            time.push(("literal", " ".into()));
             time.push(("dayPeriod", if f.hour < 12 { "AM" } else { "PM" }.into()));
         }
-        if let Some(tzn) = &d.tz_name {
+        if d.tz_name.is_some() {
             time.push(("literal", " ".into()));
-            time.push(("timeZoneName", tz_label(o.tz, tzn == "long", lang)));
+            time.push(("timeZoneName", o.tz_text.clone()));
         }
     }
     let mut out = date;
@@ -1545,6 +1621,15 @@ fn dtf_parts(o: &DateOpts, t: f64) -> Vec<(&'static str, String)> {
     }
     out.extend(time);
     out
+}
+
+/// Partes de uma data com a configuração de um `DateTimeFormat`.
+fn dtf_format(rt: &mut Runtime, cfg: ObjRef, t: f64) -> Vec<(&'static str, String)> {
+    if let Some(p) = ext::date_parts(rt, cfg, t) {
+        return p;
+    }
+    let o = dtf_load(rt, cfg, t);
+    dtf_parts(&o, t)
 }
 
 fn dtf_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -1576,8 +1661,7 @@ fn dtf_bound_format(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         return Ok(Value::Undefined);
     };
     let t = date_arg(rt, arg(args, 0))?;
-    let o = dtf_load(rt, cfg);
-    let s = join_parts(&dtf_parts(&o, t));
+    let s = join_parts(&dtf_format(rt, cfg, t));
     Ok(rt.str_value(&s))
 }
 
@@ -1595,8 +1679,7 @@ fn dtf_format_getter(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
 fn dtf_format_to_parts(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let cfg = cfg_of(rt, this, DTF, "Intl.DateTimeFormat.prototype.formatToParts")?;
     let t = date_arg(rt, arg(args, 0))?;
-    let o = dtf_load(rt, cfg);
-    let parts = dtf_parts(&o, t);
+    let parts = dtf_format(rt, cfg, t);
     Ok(parts_array(rt, parts))
 }
 
@@ -1604,9 +1687,11 @@ fn dtf_format_range(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let cfg = cfg_of(rt, this, DTF, "Intl.DateTimeFormat.prototype.formatRange")?;
     let a = date_arg(rt, arg(args, 0))?;
     let b = date_arg(rt, arg(args, 1))?;
-    let o = dtf_load(rt, cfg);
-    let sa = join_parts(&dtf_parts(&o, a));
-    let sb = join_parts(&dtf_parts(&o, b));
+    if let Some(s) = ext::date_range(rt, cfg, a, b) {
+        return Ok(rt.str_value(&s));
+    }
+    let sa = join_parts(&dtf_format(rt, cfg, a));
+    let sb = join_parts(&dtf_format(rt, cfg, b));
     let s = if sa == sb {
         sa
     } else {
@@ -1625,8 +1710,7 @@ pub(crate) fn format_date_with(
 ) -> Result<String, Value> {
     let cfg = new_plain(rt, None);
     dtf_setup(rt, cfg, locales, options, required, required)?;
-    let o = dtf_load(rt, cfg);
-    Ok(join_parts(&dtf_parts(&o, t)))
+    Ok(join_parts(&dtf_format(rt, cfg, t)))
 }
 
 /// Hora local atual, em ms contados como se fosse UTC.
@@ -1732,13 +1816,13 @@ pub(crate) fn collate(
 }
 
 fn coll_setup(rt: &mut Runtime, cfg: ObjRef, locales: Value, options: Value) -> Result<(), Value> {
-    let (_, tag) = resolve_locale(rt, locales)?;
+    let loc = resolve_locale(rt, locales)?;
     let opts = if options.is_undefined() {
         Value::Undefined
     } else {
         Value::Object(rt.to_object(options)?)
     };
-    put_str(rt, cfg, "locale", &tag);
+    loc.store(rt, cfg);
     let usage = opt_str(rt, opts, "usage", &["sort", "search"])?.unwrap_or_else(|| "sort".into());
     put_str(rt, cfg, "usage", &usage);
     let sens = opt_str(
@@ -1768,6 +1852,26 @@ fn coll_compare_cfg(rt: &mut Runtime, cfg: ObjRef, a: Value, b: Value) -> NResul
     let sens = cfg_string(rt, cfg, "sensitivity").unwrap_or_default();
     let numeric = matches!(cfg_get(rt, cfg, "numeric"), Value::Bool(true));
     let ip = matches!(cfg_get(rt, cfg, "ignorePunctuation"), Value::Bool(true));
+    if let Some((h, loc)) = ext::of(rt, cfg) {
+        let how = crate::intl_host::Collation {
+            level: match sens.as_str() {
+                "base" | "case" => 1,
+                "accent" => 2,
+                _ => 3,
+            },
+            case_level: sens == "case",
+            numeric,
+            ignore_punctuation: ip,
+            upper_first: match cfg_string(rt, cfg, "caseFirst").as_deref() {
+                Some("upper") => Some(true),
+                Some("lower") => Some(false),
+                _ => None,
+            },
+        };
+        if let Some(o) = h.compare(&loc, &how, &ua, &ub) {
+            return Ok(Value::Number(o as i8 as f64));
+        }
+    }
     let strip = |u: Vec<u16>| -> Vec<u16> {
         if !ip {
             return u;
@@ -1875,8 +1979,8 @@ fn pr_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         return Err(rt.type_error("Constructor Intl.PluralRules requires 'new'"));
     }
     let (o, cfg) = new_intl_object(rt, PR)?;
-    let (_, tag) = resolve_locale(rt, arg(args, 0))?;
-    put_str(rt, cfg, "locale", &tag);
+    let loc = resolve_locale(rt, arg(args, 0))?;
+    loc.store(rt, cfg);
     let opts = arg(args, 1);
     let opts = if opts.is_undefined() {
         Value::Undefined
@@ -1901,6 +2005,10 @@ fn pr_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     };
     let a = rt.alloc_array(cats);
     put(rt, cfg, "pluralCategories", Value::Object(a));
+    let host = ext::of(rt, cfg).and_then(|(h, l)| h.plural_categories(&l, ty == "ordinal"));
+    if let Some(list) = host {
+        ext::put_list(rt, cfg, "pluralCategories", &list);
+    }
     Ok(Value::Object(o))
 }
 
@@ -1909,6 +2017,9 @@ fn pr_select(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let n = rt.to_number(arg(args, 0))?;
     let lang = cfg_lang(rt, cfg);
     let ordinal = cfg_string(rt, cfg, "type").as_deref() == Some("ordinal");
+    if let Some(c) = ext::of(rt, cfg).and_then(|(h, l)| h.plural(&l, ordinal, n)) {
+        return Ok(rt.str_value(&c));
+    }
     let c = plural_category(lang, ordinal, n);
     Ok(rt.str_value(c))
 }
@@ -1920,8 +2031,8 @@ fn rtf_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         return Err(rt.type_error("Constructor Intl.RelativeTimeFormat requires 'new'"));
     }
     let (o, cfg) = new_intl_object(rt, RTF)?;
-    let (_, tag) = resolve_locale(rt, arg(args, 0))?;
-    put_str(rt, cfg, "locale", &tag);
+    let loc = resolve_locale(rt, arg(args, 0))?;
+    loc.store(rt, cfg);
     let opts = arg(args, 1);
     let opts = if opts.is_undefined() {
         Value::Undefined
@@ -1936,6 +2047,15 @@ fn rtf_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     put_str(rt, cfg, "numeric", &numeric);
     put_str(rt, cfg, "numberingSystem", "latn");
     Ok(Value::Object(o))
+}
+
+/// `style` como número: 0 long, 1 short, 2 narrow.
+fn style_index(rt: &mut Runtime, cfg: ObjRef) -> u8 {
+    match cfg_string(rt, cfg, "style").as_deref() {
+        Some("short") => 1,
+        Some("narrow") => 2,
+        _ => 0,
+    }
 }
 
 fn rtf_text(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<String, Value> {
@@ -1954,6 +2074,12 @@ fn rtf_text(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<String, Val
     }
     let lang = cfg_lang(rt, cfg);
     let auto = cfg_string(rt, cfg, "numeric").as_deref() == Some("auto");
+    if let Some((h, loc)) = ext::of(rt, cfg) {
+        let style = style_index(rt, cfg);
+        if let Some(s) = h.relative(&loc, style, auto, &unit, v) {
+            return Ok(s);
+        }
+    }
     if auto && v.fract() == 0.0 && v.abs() <= 1.0 {
         let special = match (lang, unit.as_str(), v as i64) {
             (Lang::En, "day", 0) => Some("today"),
@@ -2078,8 +2204,8 @@ fn lf_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         return Err(rt.type_error("Constructor Intl.ListFormat requires 'new'"));
     }
     let (o, cfg) = new_intl_object(rt, LF)?;
-    let (_, tag) = resolve_locale(rt, arg(args, 0))?;
-    put_str(rt, cfg, "locale", &tag);
+    let loc = resolve_locale(rt, arg(args, 0))?;
+    loc.store(rt, cfg);
     let opts = arg(args, 1);
     let opts = if opts.is_undefined() {
         Value::Undefined
@@ -2107,6 +2233,17 @@ fn lf_format(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     }
     let lang = cfg_lang(rt, cfg);
     let ty = cfg_string(rt, cfg, "type").unwrap_or_default();
+    if let Some((h, loc)) = ext::of(rt, cfg) {
+        let kind = match ty.as_str() {
+            "disjunction" => 1,
+            "unit" => 2,
+            _ => 0,
+        };
+        let style = style_index(rt, cfg);
+        if let Some(s) = h.list(&loc, kind, style, &list) {
+            return Ok(rt.str_value(&s));
+        }
+    }
     let word = match (lang, ty.as_str()) {
         (Lang::En, "disjunction") => Some(" or "),
         (Lang::En, "unit") => None,
@@ -2137,8 +2274,8 @@ fn seg_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         return Err(rt.type_error("Constructor Intl.Segmenter requires 'new'"));
     }
     let (o, cfg) = new_intl_object(rt, SEG)?;
-    let (_, tag) = resolve_locale(rt, arg(args, 0))?;
-    put_str(rt, cfg, "locale", &tag);
+    let loc = resolve_locale(rt, arg(args, 0))?;
+    loc.store(rt, cfg);
     let opts = arg(args, 1);
     let opts = if opts.is_undefined() {
         Value::Undefined

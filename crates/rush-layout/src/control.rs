@@ -272,7 +272,7 @@ pub(crate) fn control_info(
                 } else {
                     "Escolher Arquivo"
                 };
-                let name = e.attr("value").filter(|v| !v.is_empty());
+                let name = e.value().filter(|v| !v.is_empty());
                 c.label = match (fields::files_of(node), name) {
                     (Some(n), Some(_)) => format!("{n} arquivos"),
                     (_, Some(v)) => v.rsplit('\\').next().unwrap_or(v).to_string(),
@@ -325,7 +325,8 @@ pub(crate) fn control_info(
                         .unwrap_or(d)
                 };
                 let (lo, hi) = (num("min", 0.0), num("max", 100.0));
-                let v = num("value", (lo + hi) / 2.0);
+                let v = e.value().and_then(|v| v.trim().parse::<f32>().ok());
+                let v = v.unwrap_or((lo + hi) / 2.0);
                 let frac = if hi > lo {
                     ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
                 } else {
@@ -335,8 +336,7 @@ pub(crate) fn control_info(
                 (c.content_w, c.content_h) = (129.0, if native { 16.0 } else { 0.0 });
             }
             "color" => {
-                let [r, g, b] =
-                    color::parse(e.attr("value").unwrap_or("").trim()).unwrap_or([0; 3]);
+                let [r, g, b] = color::parse(e.value().unwrap_or("").trim()).unwrap_or([0; 3]);
                 c.kind = CtlKind::Swatch(Color::rgb(r, g, b));
                 c.content_w = 44.0;
             }
@@ -346,12 +346,12 @@ pub(crate) fn control_info(
                     "reset" => "Redefinir",
                     _ => "",
                 };
-                c.label = e.attr("value").unwrap_or(default).to_string();
+                c.label = e.value().unwrap_or(default).to_string();
                 c.content_w = m.advance(&c.label, &font);
                 c.kind = CtlKind::Button;
             }
             _ => {
-                match e.attr("value").filter(|v| !v.is_empty()) {
+                match e.value().filter(|v| !v.is_empty()) {
                     Some(v) if ty == "password" => c.label = "•".repeat(v.chars().count()),
                     // O valor usa ponto; a pessoa lê e digita vírgula.
                     Some(v) if ty == "number" => c.label = v.replace('.', ","),
@@ -385,7 +385,7 @@ pub(crate) fn control_info(
         },
         "textarea" => {
             c.label = e
-                .attr("value")
+                .value()
                 .map_or_else(|| doc.text_content(node), str::to_string);
             if c.label.is_empty() {
                 c.placeholder = true;
