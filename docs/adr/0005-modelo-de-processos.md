@@ -104,7 +104,7 @@ própria mensagem.
 **Entrada.** O navegador manda a entrada já em px CSS do cartão. A roda vai
 como deslocamento (animado para "dentes", direto para trackpad); a rolagem
 roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
-(`input`), e a janela mede entrada → quadro na tela (rodapé).
+(`input`), e a janela mede entrada → quadro na tela (medições do rodapé, em Desempenho).
 
 ### Protocolo (`rush-ipc`)
 
@@ -254,6 +254,32 @@ renderer**, com a mesma sandbox e travado na origem dele. `srcdoc` e
   o processo por segundos) e `about:hang` (laço infinito).
 - `rush --selftest-crash <url>` derruba um renderer, trava outro e confere
   que um terceiro carrega `url`.
+
+### Abas que dormem
+
+Uma aba em segundo plano pode soltar o processo e recarregar, com a rolagem,
+quando volta à tela. A regra fica em `sleep.rs` e quem aplica é
+`app/naps.rs`. Os tetos seguem a memória do computador (1/8 dela, de 1 a
+4 GB, e de 4 a 16 abas), ou o que estiver em Configurações → Desempenho, ou
+`RUSH_MAX_BG_TABS` e `RUSH_MAX_MB`.
+
+- **Nunca dorme** a aba com som ou vídeo tocando, algo digitado ou marcado e
+  ainda não enviado (o renderer avisa com `Typed`), envio em curso, diálogo,
+  cartão de login ou pergunta de permissão abertos, página em que a pessoa
+  mexeu e que pede aviso antes de sair (`beforeunload`), ferramentas de
+  desenvolvedor, impressão, ou de um site da lista
+  "nunca adormecer". Uma janela aberta por outra e a que a abriu também
+  esperam 10 minutos.
+- **Só dorme se faltar memória** a que falou por WebSocket há menos de um
+  minuto, a que ainda carrega e o par página/janela aberta mais antigo.
+- Entre as outras, dorme primeiro a que está parada há mais tempo e gasta
+  mais. Sem uso por uma hora, dorme mesmo com espaço de sobra.
+
+Downloads são do processo do navegador e não dependem da aba. A lista de
+campos preenchidos do histórico (`app/forms.rs`) sobrevive ao sono: quem manda
+dormir pelo menu uma aba com um formulário pela metade o recebe de volta, menos
+senhas, cartões e trechos editáveis fora de formulário. O que se digita com o
+JavaScript desligado não conta nem volta.
 
 ### Processos do navegador
 

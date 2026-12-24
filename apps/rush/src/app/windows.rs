@@ -26,10 +26,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use super::{
-    max_bg_tabs, max_total_mb, pick_discard_victim, window_hwnd, window_icon, App, TabContent,
-    UserEvent, Win, MAX_CLOSED_TABS,
-};
+use super::{window_hwnd, window_icon, App, TabContent, UserEvent, Win, MAX_CLOSED_TABS};
 use crate::crashes::Running;
 use crate::host::{self, Isolation};
 use crate::internal::AppLoader;
@@ -181,6 +178,8 @@ pub(super) enum Request {
     },
     /// Reabre o que estava aberto antes da queda.
     Recover,
+    /// A sessão anterior, pedida na nova aba.
+    Resume,
     /// Traz uma aba (de qualquer janela) para a frente.
     ShowTab(TabId),
     Close(WindowId),
@@ -208,8 +207,8 @@ struct Open {
 
 /// O navegador: todas as janelas deste processo.
 pub struct Browser {
-    ctx: Ctx,
-    wins: Vec<App>,
+    pub(super) ctx: Ctx,
+    pub(super) wins: Vec<App>,
     /// A última que teve o foco.
     front: Option<WindowId>,
     start: Launch,
@@ -219,6 +218,8 @@ pub struct Browser {
     /// é o que "continuar de onde parei" deve reabrir.
     last_normal: Option<Session>,
     exited: bool,
+    /// Quando conferir de novo as abas que podem dormir (`naps.rs`).
+    pub(super) nap_check: Option<Instant>,
 }
 
 impl Browser {
@@ -268,6 +269,7 @@ impl Browser {
             running: Running::start(),
             last_normal: None,
             exited: false,
+            nap_check: None,
         }
     }
 
@@ -404,6 +406,7 @@ impl Browser {
             self.wins[i].open_startup_tabs(&urls, saved.as_ref());
             if let Some(mut p) = previous {
                 self.drop_open_pinned(&mut p);
+                crate::newtab::offer_previous(&p);
                 // A que estava na frente é a primeira a voltar.
                 if p.focused < p.windows.len() {
                     p.windows[p.focused..].rotate_left(1);
@@ -418,10 +421,30 @@ impl Browser {
     /// "Restaurar", depois de uma queda: as janelas de antes voltam e a que
     /// perguntou sai, se só tinha uma aba em branco.
     fn recover(&mut self, el: &ActiveEventLoop) {
-        let Some(mut saved) = self.ctx.shared.recover.borrow_mut().take() else {
+        let Some(saved) = self.ctx.shared.recover.borrow_mut().take() else {
             return;
         };
         session::forget_recover();
+        self.bring_back(el, saved);
+    }
+
+    /// "Continuar de onde parei", na nova aba: a sessão que não voltou
+    /// sozinha. Sai também da fila do `Ctrl+Shift+T`.
+    fn resume(&mut self, el: &ActiveEventLoop) {
+        let Some(saved) = crate::newtab::take_previous() else {
+            return;
+        };
+        self.ctx
+            .shared
+            .closed
+            .borrow_mut()
+            .retain(|c| !matches!(c, Closed::Window(w) if saved.windows.contains(w)));
+        self.bring_back(el, saved);
+    }
+
+    /// Reabre as janelas de uma sessão no lugar da que pediu, se ela só tem
+    /// uma aba em branco.
+    fn bring_back(&mut self, el: &ActiveEventLoop, mut saved: session::State) {
         self.drop_open_pinned(&mut saved);
         let asked = self
             .front_index()
@@ -688,54 +711,6 @@ impl Browser {
         }
     }
 
-    /// Descarta abas em segundo plano menos recentemente usadas quando o
-    /// número delas (em todas as janelas) passa de `RUSH_MAX_BG_TABS`
-    /// (padrão 3) ou a memória total passa de `RUSH_MAX_MB` (512 MiB).
-    fn enforce_budget(&mut self) {
-        if !self.ctx.shared.budget_dirty.take() {
-            return;
-        }
-        let perf = settings::store().get().performance.clone();
-        let max_bg = max_bg_tabs(perf.max_bg_tabs as usize);
-        let max_mb = max_total_mb(perf.max_memory_mb as usize);
-        let browser = rush_sys::self_memory().map_or(0, |m| m.working_set);
-        loop {
-            let mut at = Vec::new();
-            let mut bg = Vec::new();
-            let mut total = browser;
-            for (wi, w) in self.wins.iter().enumerate() {
-                let active = w.tabs.active_index();
-                for (ti, t) in w.tabs.iter().enumerate() {
-                    let Some(c) = t.content.as_ref() else {
-                        continue;
-                    };
-                    let Some(h) = c.host.as_ref() else { continue };
-                    let mem = h.memory().map_or(0, |m| m.working_set) + c.frames.memory().0;
-                    total += mem;
-                    // Descartar uma aba que espera a pessoa, ou com algo por
-                    // salvar, perderia o que ela fez.
-                    if ti != active && !c.keeps() {
-                        bg.push((at.len(), c.last_active, mem));
-                        at.push((wi, ti));
-                    }
-                }
-            }
-            let Some(v) = pick_discard_victim(&bg, total, max_bg, max_mb) else {
-                break;
-            };
-            let (wi, ti) = at[v];
-            if let Some(t) = self.wins[wi].tabs.iter_mut().nth(ti) {
-                t.loading = false;
-                if let Some(c) = t.content.as_mut() {
-                    c.host = None;
-                    c.frames.reset("", &[]);
-                    c.shown = false;
-                    c.discarded = true;
-                }
-            }
-        }
-    }
-
     /// Uma linha de `RUSH_UI_SCRIPT`.
     fn script(&mut self, el: &ActiveEventLoop, line: &str) {
         if line == "quit" {
@@ -854,9 +829,11 @@ impl Browser {
             }
             Request::Normal(l) => launch::open_normal(l),
             Request::Reopen(s) => {
+                crate::newtab::reopened(&s);
                 self.reopen(el, &s);
             }
             Request::Recover => self.recover(el),
+            Request::Resume => self.resume(el),
             Request::Detach { tab, at } => self.detach(el, tab, at),
             Request::MoveTab { tab, to } => {
                 if let Some(i) = self.index_of(to) {
@@ -1034,6 +1011,9 @@ impl ApplicationHandler<UserEvent> for Browser {
         }
         self.running.check_stable();
         self.enforce_budget();
+        if let Some(at) = self.nap_check {
+            next = Some(next.map_or(at, |n| n.min(at)));
+        }
         *self.ctx.shared.list.borrow_mut() = self
             .wins
             .iter()

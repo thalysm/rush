@@ -2219,7 +2219,10 @@
     if (el && N.isDisabled(el)) return true;
     var post = el && preActivate(el);
     var ok = dispatch(target, make());
-    if (post) post(ok);
+    if (post) {
+      if (ok && make !== makeClick) N.typed(el);
+      post(ok);
+    }
     if (ok && el) activate(el, target, byUser);
     return ok;
   }

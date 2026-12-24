@@ -59,7 +59,9 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetUserObjectInformationW, SetProcessWindowStation, HDESK, HWINSTA,
     UOI_NAME,
 };
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::SystemServices::{
     MAXIMUM_ALLOWED, SECURITY_DESCRIPTOR_REVISION, SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID,
     SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
@@ -934,6 +936,14 @@ impl Child {
     pub fn memory(&self) -> Option<Memory> {
         memory_of(raw(&self.process))
     }
+}
+
+pub fn total_memory() -> Option<u64> {
+    // SAFETY: estrutura de números, zerada; o tamanho diz a versão dela.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: ponteiro válido durante a chamada.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
 }
 
 pub fn self_memory() -> Option<Memory> {

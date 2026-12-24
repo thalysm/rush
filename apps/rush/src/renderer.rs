@@ -528,6 +528,7 @@ mod forms;
 mod frames;
 mod history;
 mod inspect;
+mod late;
 mod pdf;
 mod reading;
 mod save;
@@ -728,6 +729,10 @@ struct Renderer {
     /// `RUSH_PROFILE_RENDERER=1`: tempo do laço por segundo no stderr.
     profile: Option<Profile>,
     has_opener: bool,
+    /// O último [`ToBrowser::Typed`] enviado.
+    typed: bool,
+    /// A página já aparece e o JS dela ainda vai entrar (`renderer/late.rs`).
+    late_js: bool,
     preloaded_storage: Option<Vec<(String, String)>>,
     /// Ambiente JS da página que está sendo lida (`warm_js`).
     warm: Option<Warm>,
@@ -917,6 +922,8 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         quit: false,
         profile: std::env::var_os("RUSH_PROFILE_RENDERER").map(|_| Profile::new(0)),
         has_opener: false,
+        typed: false,
+        late_js: false,
         preloaded_storage: None,
         warm: None,
         last_gesture: None,
@@ -1288,8 +1295,23 @@ impl Renderer {
             self.maybe_capture();
             self.shot_step();
             self.observe_idle();
+            self.report_typed();
+            self.attach_late_js();
             self.devtools_tick();
             self.reader_tick();
+        }
+    }
+
+    /// Avisa o navegador quando passa a haver (ou não) texto digitado que
+    /// se perderia com a página: a aba não dorme.
+    fn report_typed(&mut self) {
+        let on = self
+            .page
+            .as_ref()
+            .and_then(|p| p.js.as_ref())
+            .is_some_and(PageJs::has_typed);
+        if on != std::mem::replace(&mut self.typed, on) {
+            self.out.send(&ToBrowser::Typed(on));
         }
     }
 
@@ -1931,6 +1953,7 @@ impl Renderer {
             }
         }
         let js = self.wants_js(&url, is_error, pdf::is_pdf(&c.content_type));
+        self.late_js = false;
         let plan = LoadPlan {
             js,
             viewport: (self.view.width, self.view.height),
@@ -1967,7 +1990,7 @@ impl Renderer {
         // Enquanto a outra thread lê o HTML e o CSS, esta não tem o que
         // fazer: o ambiente JS leva mais de 100 ms para nascer.
         // Se o pedido foi anunciado ([`Self::expect`]), já nasceu.
-        if js {
+        if js && !late::can_wait(&url, is_error) {
             let warm = ready.unwrap_or_else(|| Warm {
                 nav,
                 js: self.warm_js(&url, nav, privileged),
@@ -2118,8 +2141,9 @@ impl Renderer {
             .warm
             .take()
             .filter(|w| w.nav == nav && w.url == page.url && w.privileged == privileged);
-        let js = self
-            .wants_js(&page.url, error, pdf.is_some())
+        let late = late::can_wait(&page.url, error);
+        self.late_js = late && page.doc.find_element("script").is_some();
+        let js = (!late && self.wants_js(&page.url, error, pdf.is_some()))
             .then(|| match warm {
                 Some(w) => w.js,
                 None => {
@@ -4951,6 +4975,8 @@ mod tests {
             quit: false,
             profile: None,
             has_opener: false,
+            typed: false,
+            late_js: false,
             preloaded_storage: None,
             warm: None,
             last_gesture: None,
@@ -5153,8 +5179,42 @@ mod tests {
             );
         }
         // Outra página interna (sem canal) nem roda JS.
-        let (title, _) = load_and_probe("about:home", PROBE, true);
+        let (title, _) = load_and_probe("about:blank", PROBE, true);
         assert_eq!(title, "x");
+    }
+
+    #[test]
+    fn the_new_tab_paints_before_its_script_runs() {
+        let load = |html: &str| {
+            let (mut r, sent) = test_renderer("", false);
+            sent.lock().unwrap().clear();
+            let page = Page::from_html("about:home", html, r.loader.as_ref());
+            r.on_loaded(
+                1,
+                "about:home".into(),
+                false,
+                Ok(Box::new(page)),
+                Vec::new(),
+                HashSet::new(),
+                None,
+                None,
+            );
+            r.attach_late_js();
+            assert!(r.page.as_ref().unwrap().js.is_none(), "antes do quadro");
+            r.maybe_frame();
+            assert!(r.perf.first_frame.is_some());
+            r.attach_late_js();
+            for _ in 0..4 {
+                r.last_js_pump = Instant::now() - Duration::from_secs(5);
+                r.pump_js();
+            }
+            r
+        };
+        let title = |r: &Renderer| r.page.as_ref().unwrap().page.doc.title();
+        assert!(title(&load(PROBE)).unwrap().starts_with("object"));
+        // Sem script (janela privada) o ambiente nem nasce.
+        let r = load("<title>x</title><p>oi");
+        assert!(r.page.as_ref().unwrap().js.is_none());
     }
 
     /// Respostas do agente das ferramentas (`ToBrowser::Devtools`) desde a

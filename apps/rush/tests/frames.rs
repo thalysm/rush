@@ -430,7 +430,8 @@ fn dialogs_answer_the_script_and_a_sandboxed_frame_has_none() {
             "/f",
             "",
             "<body style='margin:0;height:100px' onclick=\"\
-             parent.postMessage('quadro '+confirm('f'),'*')\">",
+             parent.postMessage('quadro '+confirm('f'),'*')\">\
+             <script>parent.postMessage('pronto','*')</script>",
         ),
     ]);
     let out = drive(

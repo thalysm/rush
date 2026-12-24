@@ -713,6 +713,11 @@ impl PageJs {
     }
 
     /// Sem tarefas nem rede pendentes (para a captura sem janela).
+    /// Há texto digitado que se perderia com a página.
+    pub fn has_typed(&self) -> bool {
+        self.web.has_typed()
+    }
+
     pub fn quiet(&self) -> bool {
         self.web.is_quiet() && self.web.network_pending() == 0
     }
