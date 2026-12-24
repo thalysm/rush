@@ -27,6 +27,7 @@ mod cng;
 mod compose;
 mod computed;
 mod crypto;
+mod ctxmenu;
 pub mod debugger;
 mod devtools;
 mod dialogs;
@@ -74,6 +75,7 @@ use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
 pub use autofill::{Polled, Visible};
+pub use ctxmenu::EditCmd;
 pub use dialogs::DialogPort;
 pub use fields::PickerAsk;
 pub use platform::{Inbox, PlatformPort, PlatformReply};
@@ -1307,6 +1309,9 @@ impl WebRuntime {
                     }
                 }
             }
+            if button == Button::Right && ok {
+                ctxmenu::press(rt, target, (x, y));
+            }
             checkpoint(rt);
             scripts::pump(rt);
             with(dom::sync_caret);
@@ -1392,7 +1397,9 @@ impl WebRuntime {
             } else {
                 "auxclick"
             };
-            let ok = mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
+            // Com Shift o menu do navegador abre mesmo onde a página põe o dela.
+            let ok = b == 2 && mods.shift
+                || mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
             if b == 0
                 && ok
                 && was_range.is_none()

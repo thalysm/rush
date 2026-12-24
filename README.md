@@ -87,6 +87,9 @@ Situação em 22 de dezembro de 2026.
 - Diálogos de página (`alert`, `confirm`, `prompt`) num cartão do Rush que diz
   qual site está falando, sem prender as outras abas, e aviso antes de sair de
   uma página com algo por salvar (`beforeunload`).
+- Menu do botão direito para links, imagens, vídeos, texto selecionado e campos,
+  também dentro de `<iframe>`, e na barra de endereço ("Colar e ir"). O site pode
+  pôr o menu dele no lugar; `Shift`+botão direito mostra o do Rush.
 - Login HTTP `Basic` de sites e de proxy, guardado só na memória e só para o
   endereço que pediu. `Digest` e NTLM ainda não.
 - Componentes web: shadow DOM com slots, `:host`, `::slotted()` e folhas
@@ -261,6 +264,7 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `F11` | tela cheia |
 | `Ctrl U` | ver o código-fonte |
 | `Ctrl P` | imprimir ou salvar como PDF (pré-visualização) |
+| tecla Menu / `Shift F10` | menu do botão direito no elemento com o foco |
 | `Esc` | parar o carregamento |
 
 Nos links: `Ctrl`+clique ou botão do meio abre em segundo plano,

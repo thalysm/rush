@@ -88,6 +88,7 @@ impl Session {
         for e in f(&mut self.tree, &env, &self.host) {
             match e {
                 Effect::Ask(hid, m) => {
+                    note_ask(&m);
                     if let Some(h) = self.tree.host(hid) {
                         answer(h, &m);
                     }
@@ -257,6 +258,27 @@ struct Dialogs {
     /// Texto com que se aceita; `None`: cancelar.
     accept: Option<String>,
     seen: Vec<String>,
+}
+
+/// Num roteiro, o que a janela mostraria: o menu do botão direito.
+fn note_ask(m: &ToBrowser) {
+    let line = match m {
+        ToBrowser::Menu(a) => format!(
+            "menu em {} {}: link {:?}, imagem {}, seleção {:?}, campo {}\n",
+            a.x,
+            a.y,
+            a.link,
+            a.image.is_some(),
+            a.selection,
+            a.edit.is_some_and(|e| e.write)
+        ),
+        _ => return,
+    };
+    DIALOGS.with(|d| {
+        if let Some(d) = d.borrow_mut().as_mut() {
+            d.seen.push(line);
+        }
+    });
 }
 
 /// Sem ninguém para ler, um diálogo não segura a página: responde na hora.

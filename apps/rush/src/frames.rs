@@ -1669,19 +1669,18 @@ impl Frames {
                     }));
                 }
             }
-            ToBrowser::ContextMenu {
-                id: req,
-                x,
-                y,
-                link,
-            } => {
-                if let Some((x, y)) = self.css_to_root(id, x, y) {
-                    out.push(Effect::Tab(ToBrowser::ContextMenu {
-                        id: req,
-                        x,
-                        y,
-                        link,
-                    }));
+            ToBrowser::Menu(mut ask) => {
+                let host = self.nodes.get(&id).and_then(|n| n.host.as_ref());
+                if let (true, Some(host), Some((x, y))) =
+                    (self.focus == id, host, self.css_to_root(id, ask.x, ask.y))
+                {
+                    (ask.x, ask.y) = (x, y);
+                    out.push(Effect::Ask(host.id, ToBrowser::Menu(ask)));
+                }
+            }
+            ToBrowser::MenuFile(_) => {
+                if let Some(h) = self.nodes.get(&id).and_then(|n| n.host.as_ref()) {
+                    out.push(Effect::Ask(h.id, m));
                 }
             }
             ToBrowser::Copy(_) => {
@@ -2036,14 +2035,6 @@ impl Frames {
     /// O teclado é de um quadro?
     pub fn focused(&self) -> bool {
         self.nodes.contains_key(&self.focus)
-    }
-
-    /// Menu de contexto no ponto (px CSS da página de cima): o processo do
-    /// quadro sob o mouse e o ponto nele.
-    pub fn context_target(&self, x: f32, y: f32) -> Option<(&Host, f32, f32)> {
-        let h = self.nodes.get(&self.hover)?.host.as_ref()?;
-        let (x, y) = self.css_from_root(self.hover, x, y)?;
-        Some((h, x, y))
     }
 
     // --------------------------------------------------------- composição

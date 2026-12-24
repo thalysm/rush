@@ -545,7 +545,7 @@ impl App {
 
     pub(super) fn open_find(&mut self) {
         self.find_open = true;
-        self.ctx_menu = None;
+        self.x.menu = None;
         self.blur_url();
         self.find_cursor = self.find_query.len();
         if !self.find_query.is_empty() {

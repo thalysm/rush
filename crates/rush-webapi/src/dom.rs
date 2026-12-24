@@ -4651,7 +4651,7 @@ fn queue_media_event(s: &mut State, id: NodeId, kind: &'static str) {
     });
 }
 
-fn resolve_media_src(s: &State, id: NodeId) -> String {
+pub(crate) fn resolve_media_src(s: &State, id: NodeId) -> String {
     let raw = s
         .doc
         .element(id)

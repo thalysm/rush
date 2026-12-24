@@ -12,6 +12,7 @@
 //! operacional (criar processos, memória compartilhada, sandbox) fica no
 //! adaptador `rush-sys`.
 
+pub mod ctxmenu;
 pub mod dialog;
 pub mod eme;
 pub mod fill;
@@ -26,6 +27,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub use ctxmenu::*;
 pub use dialog::*;
 pub use fill::*;
 pub use msg::*;

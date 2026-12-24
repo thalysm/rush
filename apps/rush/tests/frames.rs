@@ -455,6 +455,39 @@ fn dialogs_answer_the_script_and_a_sandboxed_frame_has_none() {
 }
 
 #[test]
+fn the_menu_of_a_frame_comes_in_the_page_coordinates() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<body style='margin:0'><a href='/fora' style='display:block;height:100px'>x</a>\
+             <iframe src='@B/f' style='position:absolute;top:200px;left:100px;border:0'></iframe>\
+             <script>onmessage=function(e){document.title=e.data}</script>",
+        ),
+        (
+            "/f",
+            "",
+            "<body style='margin:0'><a href='/dentro' style='display:block;height:50px'>x</a>\
+             <input style='display:block;height:40px;width:100px'>\
+             <p id=p style='height:40px;margin:0'>meu</p><script>\
+             p.oncontextmenu=function(e){e.preventDefault();parent.postMessage('cancelou','*')}\
+             </script>",
+        ),
+    ]);
+    let out = drive(
+        "menu",
+        &format!("http://{host}/"),
+        "wait 800\nmenu 20 20\nwait 300\nmenu 120 220\nwait 300\nmenu 120 270\nwait 300\n\
+         menu 120 310\nuntil cancelou\n",
+    );
+    let menus: Vec<&str> = out.lines().filter(|l| l.starts_with("menu em")).collect();
+    assert_eq!(menus.len(), 3, "{out}");
+    assert!(menus[0].starts_with("menu em 20 20:") && menus[0].contains("/fora"));
+    assert!(menus[1].starts_with("menu em 120 220:") && menus[1].contains("/dentro"));
+    assert!(menus[2].starts_with("menu em 120 270:") && menus[2].ends_with("campo true"));
+}
+
+#[test]
 fn cookies_and_storage_are_separate_by_origin_and_top_site() {
     let (host, log) = serve(&[
         (

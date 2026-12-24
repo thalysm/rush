@@ -299,11 +299,6 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             forward: true,
             step: false,
         },
-        ToRenderer::ContextQuery {
-            id: 42,
-            x: 120.5,
-            y: 340.25,
-        },
         ToRenderer::StorageData {
             id: 7,
             entries: vec![
@@ -849,18 +844,6 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         ToBrowser::FindResult {
             current: 2,
             total: 5,
-        },
-        ToBrowser::ContextMenu {
-            id: 42,
-            x: 120.5,
-            y: 340.25,
-            link: Some("https://a.com/next".into()),
-        },
-        ToBrowser::ContextMenu {
-            id: 43,
-            x: 10.0,
-            y: 20.0,
-            link: None,
         },
         ToBrowser::Favicon {
             width: 2,

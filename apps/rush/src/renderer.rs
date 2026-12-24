@@ -516,6 +516,7 @@ impl Surface {
 mod anim;
 mod autofill;
 mod breathe;
+mod ctxmenu;
 mod debug;
 mod devtools;
 mod dialogs;
@@ -1657,10 +1658,7 @@ impl Renderer {
                 forward,
                 step,
             } => self.find_in_page(&query, forward, step),
-            ToRenderer::ContextQuery { id, x, y } => {
-                let link = self.link_at(x, y);
-                self.out.send(&ToBrowser::ContextMenu { id, x, y, link });
-            }
+            ToRenderer::Menu(o) => self.menu_order(o),
             ToRenderer::WindowClosed(id) => {
                 if let Some(p) = self.page.as_mut() {
                     if let Some(js) = p.js.as_mut() {
@@ -2881,9 +2879,12 @@ impl Renderer {
     /// O `<a>` (ou `<area>`) com `href` em volta do que está sob o ponto. O
     /// que cobre um link esconde o link.
     fn link_node_at(&self, x: f32, y: f32) -> Option<rush_dom::NodeId> {
-        let p = self.page.as_ref()?;
-        let doc = &p.page.doc;
-        let mut n = devtools::element_at(p, x, y)?;
+        self.link_above(devtools::element_at(self.page.as_ref()?, x, y)?)
+    }
+
+    /// O link em que `n` está.
+    fn link_above(&self, mut n: rush_dom::NodeId) -> Option<rush_dom::NodeId> {
+        let doc = &self.page.as_ref()?.page.doc;
         while !doc.element(n).is_some_and(|e| {
             matches!(&*e.tag, "a" | "area") && (e.attr("href").or(e.attr("xlink:href"))).is_some()
         }) {
@@ -3261,6 +3262,8 @@ impl Renderer {
                         self.full = true;
                     }
                 }
+            } else if button == Button::Right && !keeps_sel {
+                self.right_press(x, y);
             }
             return;
         }
@@ -3367,9 +3370,12 @@ impl Renderer {
                 return;
             }
         }
+        if button == Button::Right {
+            return self.ask_menu(x, y);
+        }
         // Apertar e soltar no mesmo link é clicar nele, mesmo que a mão tenha
         // tremido ou que a página impeça a seleção de texto.
-        let Some(link) = link.filter(|_| button != Button::Right) else {
+        let Some(link) = link else {
             return;
         };
         let Some(href) = self.href_of(link).map(str::to_string) else {
@@ -3578,26 +3584,19 @@ impl Renderer {
                 text_focus = js.has_text_focus(&p.page);
             }
         }
+        if key == "ContextMenu" || (key == "F10" && m.shift) {
+            return self.menu_key(m);
+        }
         if text_focus {
             return;
         }
         if (m.ctrl || m.meta) && !m.alt {
             if key.eq_ignore_ascii_case("c") || code == "KeyC" {
-                if let Some(p) = self.page.as_ref() {
-                    if !p.sel_text.is_empty() {
-                        self.out.send(&ToBrowser::Copy(p.sel_text.clone()));
-                        return;
-                    }
-                }
-            } else if key.eq_ignore_ascii_case("a") || code == "KeyA" {
-                if let Some(p) = self.page.as_mut() {
-                    ensure_text_runs(p, &self.fonts);
-                    if let Some((a, b)) = rush_engine::select_all_range(&p.text_runs) {
-                        apply_page_selection(p, a, b, &self.fonts);
-                        self.full = true;
-                    }
+                if self.copy_selection() {
                     return;
                 }
+            } else if key.eq_ignore_ascii_case("a") || code == "KeyA" {
+                return self.select_page();
             }
         }
         let page = self.view.height * 0.9;

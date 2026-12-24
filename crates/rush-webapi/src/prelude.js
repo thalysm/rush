@@ -3302,7 +3302,7 @@
     },
     // Edição (edit.js) e seleção.
     edit: Editing.edit, copy: Editing.copy, paste: Editing.paste, composeRich: Editing.compose,
-    selectAll: Editing.selectAll, fieldInput: Editing.field,
+    selectAll: Editing.selectAll, fieldInput: Editing.field, editSteps: Editing.steps, selectedText: Editing.selected,
     select: function (a, ao, b, bo) { if (a) selNew(a, ao, b, bo); else selSet(null); },
     pageSelected: function () { selText(); selChanged(); },
     ce: ceReact,

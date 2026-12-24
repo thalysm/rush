@@ -10,6 +10,7 @@
 //! until TEXTO          espera o título da página conter TEXTO (até 15 s)
 //! move X Y             ponteiro (px CSS da página)
 //! click X Y            clique com o botão esquerdo
+//! menu X Y             clique com o botão direito; diz o menu pedido
 //! drag X Y X2 Y2       arrasta com o botão esquerdo
 //! wheel DY             roda
 //! type TEXTO           digita tecla por tecla
@@ -76,7 +77,10 @@ impl Drive {
                 } => Some(Heard::Go(Some(url.clone()))),
                 ToBrowser::Reload => Some(Heard::Go(None)),
                 ToBrowser::Copy(t) => Some(Heard::Copy(t.clone())),
-                _ => None,
+                m => {
+                    note_ask(m);
+                    None
+                }
             });
             for t in std::mem::take(&mut self.s.top) {
                 self.out.push_str(&format!("topo: {t}\n"));
@@ -179,8 +183,10 @@ impl Drive {
                 }
             }
             "move" => self.input(InputEvent::MouseMove { x: n(0), y: n(1) }),
-            "click" => {
-                let (x, y, button) = (n(0), n(1), Button::Left);
+            "click" | "menu" => {
+                let right = op == "menu";
+                let button = if right { Button::Right } else { Button::Left };
+                let (x, y) = (n(0), n(1));
                 let mods = Mods::default();
                 self.input(InputEvent::MouseMove { x, y });
                 self.input(InputEvent::MouseDown { x, y, button, mods });

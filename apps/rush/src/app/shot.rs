@@ -213,7 +213,6 @@ impl App {
             auto_scroll: None,
             held: HashMap::new(),
         }));
-        self.ctx_menu = None;
         self.close_panels();
         self.blur_url();
         self.hover_link = None;

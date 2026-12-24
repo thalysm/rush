@@ -215,13 +215,16 @@ pub(super) enum MenuAction {
     ToWindow(TabId, winit::window::WindowId),
     /// Item do menu principal: a mesma ação do atalho.
     Act(Action),
+    /// Item do menu do botão direito.
+    Ctx(super::ctxmenu::CtxAction),
     Quit,
 }
 
 impl MenuAction {
     /// Ícone do item no menu.
-    fn icon(&self) -> Icon {
-        match self {
+    fn icon(&self) -> Option<Icon> {
+        Some(match self {
+            MenuAction::Ctx(a) => return a.icon(),
             MenuAction::Reload(_) => Icon::Reload,
             MenuAction::Duplicate(_) => Icon::Copy,
             MenuAction::Pin(..) => Icon::Pin,
@@ -260,8 +263,20 @@ impl MenuAction {
                 Action::Devtools => Icon::Extensions,
                 Action::ClearData => Icon::Shield,
                 Action::Passwords => Icon::Key,
+                Action::Back => Icon::Back,
+                Action::Forward => Icon::Forward,
+                Action::Reload => Icon::Reload,
                 _ => Icon::Settings,
             },
+        })
+    }
+
+    /// O atalho que faz o mesmo, à direita do item.
+    pub(super) fn hint(&self, keys: &crate::shortcuts::Keymap) -> Option<String> {
+        match self {
+            MenuAction::Act(a) => keys.hint(*a),
+            MenuAction::Ctx(a) => a.hint().map(str::to_string),
+            _ => None,
         }
     }
 }
@@ -378,7 +393,7 @@ struct Button {
 
 /// Uma página da web quer abrir um arquivo do computador? As páginas do
 /// navegador (histórico, favoritos) podem.
-fn web_to_disk(src: &str, url: &str) -> bool {
+pub(super) fn web_to_disk(src: &str, url: &str) -> bool {
     src.starts_with("http") && crate::frames::reaches_disk(src, url)
 }
 
@@ -990,7 +1005,6 @@ impl App {
             || self.autoscrolling()
             || self.drop_at.is_some()
             || self.x.drag.as_ref().is_some_and(|d| d.active)
-            || self.ctx_menu.is_some()
             || self.shot.is_some()
             || self.top.open
             || self.ui_anim.top_amount() > 0.0
@@ -1414,21 +1428,15 @@ impl App {
                     } else {
                         th.dim.fade(0.6)
                     };
-                    if let Some(icon) = it.action.as_ref().map(MenuAction::icon) {
-                        let st = IconState {
-                            hover: if m.hover == Some(i) { 1.0 } else { 0.0 },
-                            ..IconState::IDLE
-                        };
-                        let ir = Rect::new(row.x + 9.0, row.y + row.h / 2.0 - 8.0, 16.0, 16.0);
-                        icons::draw(p, icon, ir, th.dim, &st, now);
+                    if let Some(icon) = it.action.as_ref().and_then(MenuAction::icon) {
+                        self.paint_menu_icon(p, row, i, icon, th.dim, now);
                     }
                     let mut room = row.w - 44.0;
-                    if let Some(MenuAction::Act(a)) = &it.action {
-                        if let Some(h) = self.cfg.keymap.hint(*a) {
-                            let hw = p.measure(&h, small);
-                            p.text_in(row, row.right() - 10.0 - hw, &h, small, th.dim);
-                            room -= hw + 12.0;
-                        }
+                    let hint = it.action.as_ref().and_then(|a| a.hint(&self.cfg.keymap));
+                    if let Some(h) = hint {
+                        let hw = p.measure(&h, small);
+                        p.text_in(row, row.right() - 10.0 - hw, &h, small, th.dim);
+                        room -= hw + 12.0;
                     }
                     let label = p.ellipsize(&it.label, f, room);
                     p.text_in(row, row.x + 34.0, &label, f, col);
@@ -1519,6 +1527,8 @@ impl App {
                 changed = true;
             }
         }
+        // Com um menu aberto, só ele vê o ponteiro.
+        let over = over || self.x.menu.is_some();
         if changed {
             self.redraw();
         }
@@ -1772,8 +1782,17 @@ impl App {
         if self.x.finder.is_some() {
             return self.finder_key(ev);
         }
-        if self.x.menu.is_some() && self.menu_key(ev) {
-            return true;
+        if self.x.menu.is_some() {
+            if self.menu_key(ev) {
+                return true;
+            }
+            // O teclado é do menu; um atalho o fecha e segue.
+            if ctrl || self.mods.alt_key() {
+                self.x.menu = None;
+                self.redraw();
+            } else if ev.logical_key != Key::Named(NamedKey::Escape) {
+                return true;
+            }
         }
         if self.x.menu.is_none() && self.picker_key(&ev.logical_key) {
             return true;
@@ -1889,14 +1908,28 @@ impl App {
         true
     }
 
+    /// Onde o menu aberto está.
+    pub(super) fn menu_area(&self) -> Option<Rect> {
+        self.x.menu.as_ref().map(|m| menu_rect(m, &self.geom()))
+    }
+
+    /// Menu aberto pelo teclado: começa com o primeiro item escolhido.
+    pub(super) fn menu_first(&mut self) {
+        if let Some(m) = self.x.menu.as_mut() {
+            m.hover = m.items.iter().position(|i| i.action.is_some());
+        }
+    }
+
     pub(super) fn open_menu(&mut self, x: f32, y: f32, items: Vec<MenuItem>) {
         self.close_panels();
         let (lw, lh) = self.logical_size();
         let h = items.len() as f32 * 30.0 + 12.0;
         // Com atalhos à direita o menu é mais largo.
-        let wide = items
-            .iter()
-            .any(|i| matches!(i.action, Some(MenuAction::Act(_))));
+        let wide = items.iter().any(|i| {
+            i.action
+                .as_ref()
+                .is_some_and(|a| a.hint(&self.cfg.keymap).is_some())
+        });
         let w = if wide { 306.0 } else { 236.0 };
         self.x.menu = Some(Menu {
             w,

@@ -575,6 +575,7 @@ impl App {
             MenuAction::Detach(tab) => self.shared.ask(windows::Request::Detach { tab, at: None }),
             MenuAction::ToWindow(tab, to) => self.shared.ask(windows::Request::MoveTab { tab, to }),
             MenuAction::Act(a) => self.run_action(a),
+            MenuAction::Ctx(a) => self.run_ctx_action(a),
             MenuAction::Quit => self.shared.ask(windows::Request::Quit),
             MenuAction::RemoveBookmark(id) => {
                 bookmarks::lock().remove(id);

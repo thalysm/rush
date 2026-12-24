@@ -6,6 +6,7 @@
 //! números e enumerações; o navegador trata o renderer como hostil e encerra
 //! o processo na primeira mensagem inválida.
 
+use crate::ctxmenu::{MenuAsk, MenuFile, MenuOrder};
 use crate::dialog::{DialogAnswer, DialogAsk};
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::fill::{FillCmd, FillEvent};
@@ -15,7 +16,7 @@ use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -432,12 +433,6 @@ pub enum ToRenderer {
         forward: bool,
         step: bool,
     },
-    /// Consulta de menu de contexto (botão direito em `x, y` CSS).
-    ContextQuery {
-        id: u32,
-        x: f32,
-        y: f32,
-    },
     /// Dados do `localStorage` da origem carregados pelo navegador.
     StorageData {
         id: u32,
@@ -521,6 +516,8 @@ pub enum ToRenderer {
     /// A pessoa quer sair desta página: dispare `beforeunload` e responda
     /// com `BeforeUnloadDone` e o mesmo número.
     BeforeUnload(u64),
+    /// O que a pessoa escolheu no menu de contexto.
+    Menu(MenuOrder),
     /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
     /// vem no `Viewport`; aqui, px físicos por px CSS e toque.
     Device(Option<(f32, bool)>),
@@ -836,12 +833,6 @@ pub enum ToBrowser {
         current: u32,
         total: u32,
     },
-    ContextMenu {
-        id: u32,
-        x: f32,
-        y: f32,
-        link: Option<String>,
-    },
     Favicon {
         width: u32,
         height: u32,
@@ -932,6 +923,11 @@ pub enum ToBrowser {
         id: u64,
         block: bool,
     },
+    /// Botão direito (ou tecla Menu) na página: o que há ali (ver
+    /// [`crate::ctxmenu`]).
+    Menu(Box<MenuAsk>),
+    /// A imagem pedida com `MenuCmd::Image`.
+    MenuFile(MenuFile),
     /// Formulário enviado por `POST` no documento principal. O navegador
     /// confere o endereço e navega levando o corpo.
     NavigatePost {
@@ -1318,13 +1314,6 @@ impl ToRenderer {
                 e.bool(*step);
                 e.finish()
             }
-            ToRenderer::ContextQuery { id, x, y } => {
-                let mut e = Enc::new(18);
-                e.u32(*id);
-                e.f32(*x);
-                e.f32(*y);
-                e.finish()
-            }
             ToRenderer::StorageData { id, entries } => {
                 let mut e = Enc::new(19);
                 e.u32(*id);
@@ -1445,6 +1434,11 @@ impl ToRenderer {
             ToRenderer::BeforeUnload(id) => {
                 let mut e = Enc::new(131);
                 e.u64(*id);
+                e.finish()
+            }
+            ToRenderer::Menu(o) => {
+                let mut e = Enc::new(140);
+                crate::ctxmenu::put_order(&mut e, o);
                 e.finish()
             }
             ToRenderer::Fill(c) => {
@@ -1713,11 +1707,6 @@ impl ToRenderer {
                 forward: d.bool()?,
                 step: d.bool()?,
             },
-            18 => ToRenderer::ContextQuery {
-                id: d.u32()?,
-                x: get_coord(&mut d)?,
-                y: get_coord(&mut d)?,
-            },
             19 => {
                 let id = d.u32()?;
                 let n = d.count(MAX_STORAGE_ENTRIES, 8)?;
@@ -1816,6 +1805,7 @@ impl ToRenderer {
             122 => ToRenderer::Picked(crate::picker::get_answer(&mut d)?),
             130 => ToRenderer::DialogDone(crate::dialog::get_answer(&mut d)?),
             131 => ToRenderer::BeforeUnload(d.u64()?),
+            140 => ToRenderer::Menu(crate::ctxmenu::get_order(&mut d)?),
             120 => ToRenderer::Fill(crate::fill::get_cmd(&mut d)?),
             82 => {
                 let (dpr, touch) = (d.f32()?, d.bool()?);
@@ -2131,14 +2121,6 @@ impl ToBrowser {
                 e.u32(*total);
                 e.finish()
             }
-            ToBrowser::ContextMenu { id, x, y, link } => {
-                let mut e = Enc::new(25);
-                e.u32(*id);
-                e.f32(*x);
-                e.f32(*y);
-                e.opt_str(link.as_deref());
-                e.finish()
-            }
             ToBrowser::Favicon {
                 width,
                 height,
@@ -2380,6 +2362,16 @@ impl ToBrowser {
             ToBrowser::Dialog(a) => {
                 let mut e = Enc::new(130);
                 crate::dialog::put_ask(&mut e, a);
+                e.finish()
+            }
+            ToBrowser::Menu(a) => {
+                let mut e = Enc::new(140);
+                crate::ctxmenu::put_ask(&mut e, a);
+                e.finish()
+            }
+            ToBrowser::MenuFile(f) => {
+                let mut e = Enc::new(141);
+                crate::ctxmenu::put_file(&mut e, f);
                 e.finish()
             }
             ToBrowser::UnloadGuard { nav, on } => {
@@ -2660,12 +2652,6 @@ impl ToBrowser {
                 current: d.u32()?,
                 total: d.u32()?,
             },
-            25 => ToBrowser::ContextMenu {
-                id: d.u32()?,
-                x: get_coord(&mut d)?,
-                y: get_coord(&mut d)?,
-                link: d.opt_str(MAX_URL)?,
-            },
             26 => {
                 let width = d.u32()?;
                 let height = d.u32()?;
@@ -2888,6 +2874,8 @@ impl ToBrowser {
             110 => ToBrowser::Frames(crate::frames::FrameOut::get(&mut d)?),
             122 => ToBrowser::Picker(crate::picker::get_ask(&mut d)?),
             130 => ToBrowser::Dialog(crate::dialog::get_ask(&mut d)?),
+            140 => ToBrowser::Menu(Box::new(crate::ctxmenu::get_ask(&mut d)?)),
+            141 => ToBrowser::MenuFile(crate::ctxmenu::get_file(&mut d)?),
             131 => ToBrowser::UnloadGuard {
                 nav: d.u64()?,
                 on: d.bool()?,

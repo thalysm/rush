@@ -26,7 +26,7 @@ impl App {
     /// O alvo da HUD sob o ponteiro.
     pub(super) fn hud_target(&self) -> Target {
         let (x, y) = self.mouse;
-        if let Some(m) = &self.ctx_menu {
+        if let Some(m) = &self.x.menu {
             return m.hover.map_or(Target::None, Target::Menu);
         }
         if let Some(fb) = self.find_bar_rect() {
@@ -279,7 +279,7 @@ impl App {
         );
     }
 
-    /// Ícone de um item do menu de contexto (a linha já foi desenhada).
+    /// Ícone de um item de menu (a linha já foi desenhada).
     pub(super) fn paint_menu_icon(
         &self,
         p: &mut Painter,

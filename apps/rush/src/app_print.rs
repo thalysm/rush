@@ -183,7 +183,7 @@ impl App {
                 body: html.into_bytes(),
             }),
         );
-        self.ctx_menu = None;
+        self.x.menu = None;
         if self.url_focus {
             self.blur_url();
         }

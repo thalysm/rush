@@ -35,6 +35,7 @@ use winit::window::{CursorIcon, Window};
 
 mod autoscroll;
 mod badges;
+mod ctxmenu;
 mod device;
 mod devtools;
 mod dialogs;
@@ -185,16 +186,6 @@ fn window_icon() -> Option<winit::window::Icon> {
 struct ClosedTab {
     url: String,
     title: String,
-}
-
-#[derive(Clone, Debug)]
-struct ContextMenuState {
-    x: f32,
-    y: f32,
-    /// Ponto do clique na página (px CSS), para "Inspecionar".
-    page: (f32, f32),
-    link: Option<String>,
-    hover: Option<usize>,
 }
 
 /// Aba do lado do navegador: o processo da página e o que a janela mostra
@@ -416,8 +407,8 @@ pub struct App {
     find_current: u32,
     find_total: u32,
     /// Menu de contexto flutuante (botão direito na página).
-    ctx_menu: Option<ContextMenuState>,
-    ctx_seq: u32,
+    /// Menu do botão direito.
+    ctx: ctxmenu::Ctx,
     /// Favoritos, downloads, permissões, espaços e painéis.
     x: panels::Extras,
     /// Captura de tela aberta sobre a página.
@@ -514,8 +505,7 @@ impl App {
             find_cursor: 0,
             find_current: 0,
             find_total: 0,
-            ctx_menu: None,
-            ctx_seq: 0,
+            ctx: ctxmenu::Ctx::default(),
             x: panels::Extras::new(),
             shot: None,
             compact: false,
@@ -600,7 +590,7 @@ impl App {
         }
         self.fullscreen = mode;
         self.peek = false;
-        self.ctx_menu = None;
+        self.x.menu = None;
         // O cartão não desliza para a tela cheia (nem volta deslizando): a
         // janela muda de tamanho de uma vez.
         let g = self.geom();
@@ -1669,7 +1659,12 @@ impl App {
                 }
             }
             ToBrowser::Copy(text) => {
-                rush_sys::clipboard_set(&text);
+                // Só depois de um gesto: quem manda copiar é a pessoa.
+                let gesture = Some(crate::policy::TRANSIENT);
+                let root = self.host_of_tab(id).map(|h| h.id);
+                if active && root.is_some_and(|h| crate::policy::activated(h, gesture)) {
+                    rush_sys::clipboard_set(&text);
+                }
             }
             ToBrowser::Devtools(text) => self.devtools_from_agent(id, &text),
             ToBrowser::Reader(text) => self.on_reader(id, &text),
@@ -1680,30 +1675,14 @@ impl App {
                     self.redraw();
                 }
             }
-            ToBrowser::ContextMenu {
-                id: req_id,
-                x,
-                y,
-                link,
-            } => {
-                if active && req_id == self.ctx_seq {
-                    let g = self.geom();
-                    let zoom = self.active_zoom();
-                    let (lw, lh) = self.logical_size();
-                    let sx = (g.card.x + x * zoom).clamp(8.0, (lw - 230.0).max(8.0));
-                    self.ctx_menu = Some(ContextMenuState {
-                        x: sx,
-                        y: g.card.y + y * zoom,
-                        page: (x, y),
-                        link,
-                        hover: None,
-                    });
-                    // Perto do fim da janela, sobe até caber.
-                    let h = self.context_menu_rect().map_or(0.0, |r| r.h);
-                    if let Some(m) = self.ctx_menu.as_mut() {
-                        m.y = m.y.clamp(8.0, (lh - h - 8.0).max(8.0));
-                    }
-                    self.redraw();
+            ToBrowser::Menu(a) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_menu_ask(id, hid, &a);
+                }
+            }
+            ToBrowser::MenuFile(f) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_menu_file(hid, f);
                 }
             }
             ToBrowser::Favicon {
@@ -1860,7 +1839,7 @@ impl App {
 
     fn focus_url(&mut self) {
         self.url_focus = true;
-        self.ctx_menu = None;
+        self.x.menu = None;
         self.url_text = if self.tabs.is_empty() || self.tabs.active().url() == HOME {
             String::new()
         } else {
@@ -2030,28 +2009,11 @@ impl App {
                 self.url_cursor = self.url_text.len();
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => {
-                if let Some(sel) = self.url_selected_text() {
-                    rush_sys::clipboard_set(sel);
-                }
+                self.url_copy(false);
                 return false;
             }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => {
-                if let Some(sel) = self.url_selected_text().map(str::to_string) {
-                    rush_sys::clipboard_set(&sel);
-                    self.url_delete_selection();
-                    changed = Some(false);
-                }
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
-                if let Some(clip) = rush_sys::clipboard_get() {
-                    let clean: String = clip.chars().filter(|ch| !ch.is_control()).collect();
-                    self.url_delete_selection();
-                    self.url_text.insert_str(self.url_cursor, &clean);
-                    self.url_cursor += clean.len();
-                    self.url_anchor = self.url_cursor;
-                    changed = Some(true);
-                }
-            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => self.url_copy(true),
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => self.url_paste(),
             _ => {
                 let Some(text) = ev.text.as_ref().filter(|_| !ctrl) else {
                     return false;
@@ -2162,32 +2124,12 @@ impl App {
         if self.shot_mouse_move(x, y) {
             return;
         }
-        if self.ctx_menu.is_none() && self.devtools_mouse_move(x, y) {
+        if self.devtools_mouse_move(x, y) {
             return;
         }
         if self.url_drag && self.url_focus {
             self.url_cursor = self.url_index_at_x(x);
             self.redraw();
-            return;
-        }
-        if let Some(menu_r) = self.context_menu_rect() {
-            let mut new_hover = None;
-            if menu_r.contains(x, y) {
-                let items = self.context_menu_items();
-                let rel_y = y - (menu_r.y + 6.0);
-                if rel_y >= 0.0 {
-                    let idx = (rel_y / 30.0) as usize;
-                    if idx < items.len() && items[idx].enabled {
-                        new_hover = Some(idx);
-                    }
-                }
-            }
-            if let Some(m) = self.ctx_menu.as_mut() {
-                if m.hover != new_hover {
-                    m.hover = new_hover;
-                    self.redraw();
-                }
-            }
             return;
         }
         if let Some(ac_r) = self.autocomplete_rect() {
@@ -2278,33 +2220,11 @@ impl App {
         if self.top_click(button) {
             return;
         }
-        if self.ctx_menu.is_none() && (self.x_click(button) || self.shot_click(button)) {
+        if self.x_click(button) || self.shot_click(button) {
             return;
         }
-        if self.ctx_menu.is_none() && self.devtools_click(button) {
+        if self.devtools_click(button) {
             return;
-        }
-        if let Some(menu_r) = self.context_menu_rect() {
-            if button == MouseButton::Left && menu_r.contains(x, y) {
-                let items = self.context_menu_items();
-                let rel_y = y - (menu_r.y + 6.0);
-                let idx = (rel_y / 30.0).max(0.0) as usize;
-                let action = items
-                    .get(idx)
-                    .filter(|it| it.enabled)
-                    .map(|it| it.action.clone());
-                self.ctx_menu = None;
-                if let Some(act) = action {
-                    self.run_context_action(act);
-                }
-                self.redraw();
-                return;
-            }
-            self.ctx_menu = None;
-            self.redraw();
-            if button != MouseButton::Right {
-                return;
-            }
         }
         if button == MouseButton::Left {
             if let Some(ac_r) = self.autocomplete_rect() {
@@ -2376,20 +2296,11 @@ impl App {
                 page_click(self, Button::Right);
                 return;
             }
+            if hit == Hit::Url {
+                return self.open_url_menu();
+            }
             if hit == Hit::Page && !self.tabs.is_empty() {
                 page_click(self, Button::Right);
-                self.ctx_seq = self.ctx_seq.wrapping_add(1);
-                let id = self.ctx_seq;
-                let px = (x - card.x) / zoom;
-                let py = (y - card.y) / zoom;
-                if let Some(c) = self.tabs.active_mut().content.as_mut() {
-                    // Sobre um quadro, quem sabe do link e da seleção é ele.
-                    if let Some((h, x, y)) = c.frames.context_target(px, py) {
-                        h.send(&ToRenderer::ContextQuery { id, x, y });
-                    } else if let Some(h) = &c.host {
-                        h.send(&ToRenderer::ContextQuery { id, x: px, y: py });
-                    }
-                }
             }
             return;
         }
@@ -2516,6 +2427,10 @@ impl App {
             let card = self.geom().card;
             let zoom = self.active_zoom();
             let mods = self.page_mods();
+            // Quem abre o menu é a página, se não o cancelar.
+            if b == Button::Right {
+                self.expect_menu(false);
+            }
             self.send_input(
                 InputEvent::MouseUp {
                     x: (x - card.x) / zoom,
@@ -2574,10 +2489,6 @@ impl App {
                 return self.close_print();
             }
             Key::Named(NamedKey::Escape) => {
-                if self.ctx_menu.take().is_some() {
-                    self.redraw();
-                    return;
-                }
                 if self.find_open && !self.url_focus {
                     self.close_find();
                     return;
@@ -2642,6 +2553,9 @@ impl App {
             let mods = self.page_mods();
             let code = format!("{:?}", ev.physical_key);
             let text = ev.text.as_deref().unwrap_or("").to_string();
+            if key == "ContextMenu" || (key == "F10" && shift) {
+                self.expect_menu(true);
+            }
             self.send_input(
                 InputEvent::KeyDown {
                     key,
@@ -3570,20 +3484,6 @@ impl App {
     }
 }
 
-/// Ícone de um item do menu de contexto.
-#[allow(unreachable_patterns)]
-fn context_icon(a: &ContextAction) -> Option<Icon> {
-    match a {
-        ContextAction::OpenLinkNewTab(_) => Some(Icon::NewWindow),
-        ContextAction::CopyLink(_) => Some(Icon::Link),
-        ContextAction::Back => Some(Icon::Back),
-        ContextAction::Forward => Some(Icon::Forward),
-        ContextAction::Reload => Some(Icon::Reload),
-        ContextAction::Screenshot => Some(Icon::Screenshot),
-        _ => None,
-    }
-}
-
 #[cfg(windows)]
 impl App {
     /// Põe os vídeos protegidos da aba ativa sobre a janela, no lugar do
@@ -3635,7 +3535,7 @@ impl App {
         let occluders: Vec<[f32; 4]> = [
             self.find_bar_rect(),
             self.autocomplete_rect(),
-            self.context_menu_rect(),
+            self.menu_area(),
             // Na captura o vídeo protegido aparece como vai sair: preto.
             self.shot.as_ref().map(|_| g.card),
             self.autoscroll_rect(),
@@ -3662,26 +3562,6 @@ impl App {
     }
 }
 
-#[derive(Clone)]
-enum ContextAction {
-    OpenLinkNewTab(String),
-    OpenLinkNewWindow(String),
-    OpenLinkPrivate(String),
-    CopyLink(String),
-    Back,
-    Forward,
-    Reload,
-    Screenshot,
-    ViewSource,
-    Inspect(f32, f32),
-}
-
-struct ContextItem {
-    label: &'static str,
-    enabled: bool,
-    action: ContextAction,
-}
-
 impl App {
     fn find_bar_rect(&self) -> Option<Rect> {
         if !self.find_open {
@@ -3690,110 +3570,6 @@ impl App {
         let card = self.geom().card;
         let w = 310.0f32.min((card.w - 24.0).max(180.0));
         Some(Rect::new(card.right() - w - 12.0, card.y + 12.0, w, 38.0))
-    }
-
-    fn context_menu_items(&self) -> Vec<ContextItem> {
-        let Some(menu) = &self.ctx_menu else {
-            return Vec::new();
-        };
-        let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
-        let can_back = tab.is_some_and(|t| t.history.can_back());
-        let can_fwd = tab.is_some_and(|t| t.history.can_forward());
-        let mut items = Vec::new();
-        if let Some(link) = &menu.link {
-            items.push(ContextItem {
-                label: "Abrir link em nova aba",
-                enabled: true,
-                action: ContextAction::OpenLinkNewTab(link.clone()),
-            });
-            items.push(ContextItem {
-                label: "Abrir link em nova janela",
-                enabled: true,
-                action: ContextAction::OpenLinkNewWindow(link.clone()),
-            });
-            items.push(ContextItem {
-                label: "Abrir link em janela privada",
-                enabled: true,
-                action: ContextAction::OpenLinkPrivate(link.clone()),
-            });
-            items.push(ContextItem {
-                label: "Copiar endereço do link",
-                enabled: true,
-                action: ContextAction::CopyLink(link.clone()),
-            });
-            if let Some(clean) = rush_net::tracking::strip(link) {
-                items.push(ContextItem {
-                    label: "Copiar link sem rastreamento",
-                    enabled: true,
-                    action: ContextAction::CopyLink(clean),
-                });
-            }
-        }
-        items.push(ContextItem {
-            label: "Voltar",
-            enabled: can_back,
-            action: ContextAction::Back,
-        });
-        items.push(ContextItem {
-            label: "Avançar",
-            enabled: can_fwd,
-            action: ContextAction::Forward,
-        });
-        items.push(ContextItem {
-            label: "Recarregar",
-            enabled: true,
-            action: ContextAction::Reload,
-        });
-        items.push(ContextItem {
-            label: "Capturar tela",
-            enabled: self.page_valid && self.crashed().is_none(),
-            action: ContextAction::Screenshot,
-        });
-        items.push(ContextItem {
-            label: "Ver código-fonte",
-            enabled: tab.is_some_and(|t| crate::view_source::available(t.url())),
-            action: ContextAction::ViewSource,
-        });
-        items.push(ContextItem {
-            label: "Inspecionar",
-            enabled: true,
-            action: ContextAction::Inspect(menu.page.0, menu.page.1),
-        });
-        items
-    }
-
-    fn context_menu_rect(&self) -> Option<Rect> {
-        let menu = self.ctx_menu.as_ref()?;
-        let items = self.context_menu_items();
-        let h = items.len() as f32 * 30.0 + 12.0;
-        Some(Rect::new(menu.x, menu.y, 220.0, h))
-    }
-
-    fn run_context_action(&mut self, action: ContextAction) {
-        match action {
-            ContextAction::OpenLinkNewTab(url) => {
-                if navigable(&url) {
-                    self.new_tab(&url, true);
-                }
-            }
-            ContextAction::OpenLinkNewWindow(url) => {
-                if navigable(&url) {
-                    self.shared.ask(windows::Request::NewWindow(vec![url]));
-                }
-            }
-            ContextAction::OpenLinkPrivate(url) => {
-                if navigable(&url) {
-                    self.shared.ask(windows::Request::Private(vec![url]));
-                }
-            }
-            ContextAction::CopyLink(url) => rush_sys::clipboard_set(&url),
-            ContextAction::Back => self.back(),
-            ContextAction::Forward => self.forward(),
-            ContextAction::Reload => self.reload(),
-            ContextAction::Screenshot => self.toggle_shot(),
-            ContextAction::ViewSource => self.open_view_source(),
-            ContextAction::Inspect(x, y) => self.devtools_inspect_at(x, y),
-        }
     }
 
     fn send_find(&mut self, forward: bool, step: bool) {
@@ -3956,48 +3732,7 @@ impl App {
             self.paint_find_icons(p, fb, now);
         }
 
-        // 4. Menu de contexto (botão direito).
-        if let Some(menu_r) = self.context_menu_rect() {
-            let items = self.context_menu_items();
-            let hover = self.ctx_menu.as_ref().and_then(|m| m.hover);
-            p.rrect(
-                Rect::new(
-                    menu_r.x - 1.0,
-                    menu_r.y - 1.0,
-                    menu_r.w + 2.0,
-                    menu_r.h + 2.0,
-                ),
-                10.0,
-                th.outline,
-            );
-            p.rrect(menu_r, 9.0, th.popup);
-            let f = FontSpec::new(12.5);
-            for (i, item) in items.iter().enumerate() {
-                let row = Rect::new(
-                    menu_r.x + 5.0,
-                    menu_r.y + 6.0 + i as f32 * 30.0,
-                    menu_r.w - 10.0,
-                    28.0,
-                );
-                if hover == Some(i) && item.enabled {
-                    p.rrect(row, 6.0, th.active);
-                }
-                let col = if item.enabled {
-                    th.text
-                } else {
-                    Color::rgba(th.dim.r, th.dim.g, th.dim.b, 95)
-                };
-                let icon = context_icon(&item.action);
-                if let Some(icon) = icon {
-                    let ic = if item.enabled { th.dim } else { col };
-                    let ic = if hover == Some(i) { th.text } else { ic };
-                    self.paint_menu_icon(p, row, i, icon, ic, now);
-                }
-                p.text_in(row, row.x + 34.0, item.label, f, col);
-            }
-        }
-
-        // 5. Cartão de permissão, pop-ups, editor de favorito, painéis.
+        // 4. Cartão de permissão, pop-ups, editor de favorito, painéis.
         self.paint_extras(p);
     }
 }

@@ -644,6 +644,46 @@ pub(crate) fn press(rt: &mut Runtime, id: NodeId, at: (f32, f32), mods: Modifier
     }
 }
 
+/// Botão direito: o cursor vai para o ponto, a não ser que ele esteja
+/// dentro da seleção.
+pub(crate) fn context_press(s: &mut State, id: NodeId, at: (f32, f32)) {
+    let Some((t, fixed)) = text_geom(s, id) else {
+        return;
+    };
+    let (x, y) = local(s, at, fixed);
+    let m = crate::geom::measurer(s);
+    let pos = t.pos_at(&*m, x, y);
+    let (a, c) = caret_of(s, id, editable_text(s, id).chars().count());
+    if a == c || !(a.min(c)..=a.max(c)).contains(&pos) {
+        set_caret(s, id, pos, pos);
+    }
+}
+
+/// O que o menu de contexto oferece no campo (`None`: não se digita nele).
+pub(crate) fn menu_state(s: &State, id: NodeId) -> Option<rush_ipc::MenuEdit> {
+    let e = s.doc.element(id)?;
+    let text = match &*e.tag {
+        "textarea" => true,
+        "input" => dom::is_text_input_type(&input_type(s, id)) && shown::date_kind(e).is_none(),
+        _ => false,
+    };
+    if !text || shown::disabled(&s.doc, id) {
+        return None;
+    }
+    let val = editable_text(s, id);
+    let write = !locked(s, id);
+    let now = mark(&val);
+    let log = s.field_logs.get(&id).filter(|l| write && l.value == now);
+    Some(rush_ipc::MenuEdit {
+        undo: log.is_some_and(|l| !l.undo.is_empty()),
+        redo: log.is_some_and(|l| !l.redo.is_empty()),
+        copy: selected(s).is_some_and(|t| !t.is_empty()),
+        write,
+        select_all: !val.is_empty(),
+        rich: false,
+    })
+}
+
 /// Ponteiro andando com o botão apertado: a seleção vai até ele.
 pub(crate) fn drag(s: &mut State, at: (f32, f32)) {
     let Some(id) = s.drag_field.filter(|id| s.focused == Some(*id)) else {

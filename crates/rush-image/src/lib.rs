@@ -84,6 +84,20 @@ pub fn encode_png(px: &[u32], w: u32, h: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Codifica em PNG comprimido pixels RGBA de 8 bits, com a transparência.
+pub fn encode_png_rgba(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+    use image::ImageEncoder;
+    if rgba.len() != w as usize * h as usize * 4 {
+        return Err("tamanho da imagem não confere".into());
+    }
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilter::Adaptive)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 impl rush_engine::ImageDecoder for Decoder {
     fn decode(&self, bytes: &[u8]) -> Option<Image> {
         let rgba = decode_rgba(bytes)?;

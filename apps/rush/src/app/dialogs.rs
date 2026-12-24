@@ -215,7 +215,7 @@ impl App {
     pub(super) fn sheet_opened(&mut self) {
         self.close_fill_menu();
         self.close_picker();
-        self.ctx_menu = None;
+        self.x.menu = None;
         self.hover_link = None;
         if matches!(self.fullscreen, Some(FullscreenMode::Page(_))) {
             self.set_fullscreen(None);

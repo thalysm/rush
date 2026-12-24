@@ -108,7 +108,6 @@ impl App {
         if self.url_focus {
             self.blur_url();
         }
-        self.ctx_menu = None;
         if !open {
             self.x.finder = Some(Finder {
                 field: Field::new(""),

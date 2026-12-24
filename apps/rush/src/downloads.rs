@@ -733,8 +733,9 @@ fn spawn(id: u64) {
 /// "Perguntar onde salvar" (configurações): abre o diálogo na pasta de
 /// downloads. `Some(None)` = salvar na pasta padrão; `None` = o usuário
 /// desistiu.
-fn ask_where(name: &str) -> Option<Option<PathBuf>> {
-    if !crate::settings::get().downloads.ask {
+/// `always`: a pessoa escolheu "Salvar como", então pergunta de qualquer jeito.
+fn ask_where(name: &str, always: bool) -> Option<Option<PathBuf>> {
+    if !always && !crate::settings::get().downloads.ask {
         return Some(None);
     }
     let dir = lock().dir();
@@ -747,8 +748,17 @@ pub fn start(url: &str, suggested: Option<&str>, referrer: Option<String>) -> Op
     let name = suggested
         .map(sanitize_filename)
         .unwrap_or_else(|| filename_from_url(url));
-    let chosen = ask_where(&name)?;
-    let id = lock().create(url, &name, referrer, "", chosen);
+    start_at(url, &name, referrer, false)
+}
+
+/// "Salvar link como", "Salvar imagem como": pergunta sempre onde.
+pub fn start_as(url: &str, referrer: Option<String>) -> Option<u64> {
+    start_at(url, &filename_from_url(url), referrer, true)
+}
+
+fn start_at(url: &str, name: &str, referrer: Option<String>, always: bool) -> Option<u64> {
+    let chosen = ask_where(name, always)?;
+    let id = lock().create(url, name, referrer, "", chosen);
     spawn(id);
     Some(id)
 }
@@ -760,6 +770,15 @@ pub fn begin_from_response(
     resp: &Response,
     suggested: Option<&str>,
     referrer: Option<String>,
+) -> Option<DownloadSink> {
+    begin(resp, suggested, referrer, false)
+}
+
+fn begin(
+    resp: &Response,
+    suggested: Option<&str>,
+    referrer: Option<String>,
+    always: bool,
 ) -> Option<DownloadSink> {
     let mime = resp
         .header("content-type")
@@ -777,7 +796,7 @@ pub fn begin_from_response(
             name = format!("{name}.{ext}");
         }
     }
-    let chosen = ask_where(&name)?;
+    let chosen = ask_where(&name, always)?;
     let (id, control) = {
         let mut m = lock();
         let id = m.create(&resp.url, &name, referrer, &mime, chosen);
@@ -810,6 +829,22 @@ pub fn save_bytes(
     page: Option<&str>,
     bytes: &[u8],
 ) -> Result<bool, String> {
+    save(url, name, mime, page, bytes, false)
+}
+
+/// Uma imagem que só existia na página, no lugar que a pessoa escolher.
+pub fn save_as(name: &str, mime: &str, bytes: &[u8]) -> Result<bool, String> {
+    save(GENERATED, name, mime, None, bytes, true)
+}
+
+fn save(
+    url: &str,
+    name: &str,
+    mime: &str,
+    page: Option<&str>,
+    bytes: &[u8],
+    always: bool,
+) -> Result<bool, String> {
     let resp = Response {
         url: url.into(),
         status: 200,
@@ -819,7 +854,7 @@ pub fn save_bytes(
         ],
         ..Response::default()
     };
-    let Some(mut sink) = begin_from_response(&resp, Some(name), page.map(str::to_string)) else {
+    let Some(mut sink) = begin(&resp, Some(name), page.map(str::to_string), always) else {
         return Ok(false);
     };
     let ok = sink.data(bytes);
