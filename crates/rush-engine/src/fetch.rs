@@ -173,6 +173,16 @@ impl Request {
         r
     }
 
+    /// Fonte de um `@font-face`. O CSS Fonts manda buscar com CORS: a de outra
+    /// origem só vale se o servidor dela deixar, e então o tipo que ele
+    /// declara não importa.
+    pub fn font(url: &str, document: Option<&str>) -> Request {
+        let mut r = Request::subresource(url, Destination::Font, document);
+        r.mode = RequestMode::Cors;
+        r.credentials = Credentials::SameOrigin;
+        r
+    }
+
     pub fn with_destination(mut self, d: Destination) -> Request {
         self.destination = d;
         self
@@ -486,6 +496,15 @@ mod tests {
         assert_eq!(origin_of("data:text/plain,x"), None);
         assert!(same_origin("https://a.com/x", "https://a.com"));
         assert!(!same_origin("https://a.com/x", "http://a.com/x"));
+    }
+
+    #[test]
+    fn fonts_ask_for_cors() {
+        let r = Request::font("https://cdn.b/f.woff2", Some("https://a.com/x"));
+        assert_eq!(r.mode, RequestMode::Cors);
+        assert_eq!(r.credentials, Credentials::SameOrigin);
+        assert_eq!(r.origin.as_deref(), Some("https://a.com"));
+        assert_eq!(r.destination, Destination::Font);
     }
 
     #[test]

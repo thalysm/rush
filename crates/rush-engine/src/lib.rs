@@ -514,7 +514,7 @@ pub fn fetch_fonts_each(
         let bytes = if url.starts_with("data:") {
             decode_data_uri(url)?.0
         } else {
-            let req = Request::subresource(url, Destination::Font, r.referrer.as_deref());
+            let req = Request::font(url, r.referrer.as_deref());
             let res = loader.request(&req).ok()?;
             if !res.ok() {
                 return None;
