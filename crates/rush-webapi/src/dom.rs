@@ -457,7 +457,7 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
                 debug_sheets("<style> conectado");
                 s.record_mutation(DomMutation::StyleSheets);
             }),
-            "img" => with(|s| queue_img_load(s, id)),
+            "img" => with(|s| crate::imgs::connected(s, id)),
             "iframe" => with(|s| crate::frames::update(s, id, true)),
             _ => {}
         }
@@ -494,73 +494,16 @@ fn debug_sheets(why: &str) {
     }
 }
 
-/// O navegador não decodifica imagens aqui (o motor busca depois do
-/// layout): um `<img>` com `src` conectado recebe `load` logo, para que
-/// componentes que esperam o carregamento (fade-in) apareçam.
-fn queue_img_load(s: &mut State, id: NodeId) {
-    if nodes::document_of(s, id) != NodeId::ROOT {
-        return;
-    }
-    let has_src = s.doc.element(id).is_some_and(|e| {
-        e.attr("src").is_some_and(|v| !v.is_empty()) || e.attr("srcset").is_some()
-    });
-    let kind = if hold_img_blob(s, id) {
-        "load"
-    } else {
-        "error"
-    };
-    // Já há um `load` pendente (ex.: `src` posto antes de inserir): um só.
-    if has_src && !img_load_pending(s, id) {
-        s.tasks.push_back(Task::Event {
-            target: Target::Node(id),
-            kind,
-            bubbles: false,
-        });
-    }
-}
-
-/// O `<img>` aponta para uma `blob:`: segura os bytes enquanto ela for o
-/// `src` dele. `false`: a URL já foi revogada ou o blob está vazio.
-fn hold_img_blob(s: &mut State, id: NodeId) -> bool {
-    let url = s
-        .doc
-        .element(id)
-        .and_then(|e| e.attr("src"))
-        .map(str::trim)
-        .filter(|u| u.starts_with("blob:"))
-        .map(|u| u.split('#').next().unwrap_or(u).to_string());
-    let Some(url) = url else {
-        s.img_blobs.remove(&id);
-        return true;
-    };
-    if s.img_blobs.get(&id).is_some_and(|h| h.url() == url) {
-        return true;
-    }
-    let full = rush_engine::blob::get(&url).is_some_and(|b| !b.bytes.is_empty());
-    match rush_engine::blob::hold(&url).filter(|_| full) {
-        Some(h) => {
-            s.img_blobs.insert(id, h);
-            true
-        }
-        None => {
-            s.img_blobs.remove(&id);
-            false
-        }
-    }
-}
-
-fn img_load_pending(s: &State, id: NodeId) -> bool {
-    s.tasks.iter().any(|t| {
-        matches!(t, Task::Event { target: Target::Node(n), kind: "load" | "error", .. } if *n == id)
-    })
-}
-
 /// Define um atributo registrando a mutação e os efeitos colaterais.
 pub(crate) fn set_attr(rt: &mut Runtime, id: NodeId, name: &str, value: &str) {
     let effect = with(|s| {
         let e = s.doc.element(id)?;
         let old = e.attr(name).map(str::to_string);
         if old.as_deref() == Some(value) {
+            // O mesmo `src` de novo recarrega a imagem.
+            if name == "src" && &*e.tag == "img" {
+                crate::imgs::repeated(s, id);
+            }
             return None;
         }
         let tag = e.tag.to_string();
@@ -658,7 +601,7 @@ fn attr_changed(s: &mut State, id: NodeId, name: &str, old: Option<&str>, new: O
 fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: bool) {
     if !connected {
         // Imagens carregam mesmo fora do documento (`new Image()`).
-        if tag == "img" && matches!(name, "src" | "srcset" | "sizes") {
+        if tag == "img" && matches!(name, "src" | "srcset" | "sizes" | "loading") {
             with(|s| {
                 let env = rush_css::MediaEnv {
                     width: s.viewport.0,
@@ -666,8 +609,10 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
                     dark: s.dark,
                 };
                 rush_engine::pictures::choose(&mut s.doc, id, &env);
-                if name != "sizes" {
-                    queue_img_load(s, id);
+                match name {
+                    "sizes" => {}
+                    "loading" => crate::imgs::loading_changed(s, id),
+                    _ => crate::imgs::changed(s, id),
                 }
             });
         }
@@ -675,8 +620,8 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
     }
     match (tag, name) {
         ("link", "href" | "rel" | "media" | "disabled") => {
-            crate::sheets::on_link_connected(rt, id);
             with(|s| {
+                crate::sheets::link_changed(s, id, false);
                 s.sheets_dirty = true;
                 debug_sheets("atributo de <link>");
                 s.record_mutation(DomMutation::StyleSheets);
@@ -687,7 +632,8 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
             debug_sheets("media de <style>");
             s.record_mutation(DomMutation::StyleSheets);
         }),
-        ("img", "src" | "srcset") => with(|s| queue_img_load(s, id)),
+        ("img", "src" | "srcset") => with(|s| crate::imgs::changed(s, id)),
+        ("img", "loading") => with(|s| crate::imgs::loading_changed(s, id)),
         ("audio" | "video", "src") => with(|s| media_load(s, id)),
         ("script", "src") => crate::scripts::on_connected(rt, id),
         ("iframe", _) => with(|s| crate::frames::attr(s, id, name)),
@@ -3923,15 +3869,15 @@ fn get_labels(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     Ok(live_list(rt, id, List::Labels, ""))
 }
 
-/// Sem `src`, ou com o `load` já entregue.
+/// Sem `src`, pronta ou com erro.
 fn get_complete(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Bool(with(|s| !img_load_pending(s, id))))
+    Ok(Value::Bool(with(|s| crate::imgs::state_of(s, id) != 1)))
 }
 
 fn img_natural(rt: &mut Runtime, this: Value, attr: &str) -> R {
     let id = this_node(rt, this)?;
-    let n = with(|s| crate::webgl::natural_size(s, id));
+    let n = with(|s| crate::imgs::natural(s, id));
     let v = n.map_or(0, |(w, h)| if attr == "width" { w } else { h });
     Ok(Value::Number(v as f64))
 }

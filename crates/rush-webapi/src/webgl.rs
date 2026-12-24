@@ -116,26 +116,6 @@ pub(crate) fn data_url(s: &State, id: NodeId) -> Option<String> {
     )))
 }
 
-/// Tamanho natural de um `<img>`: o da imagem que a página já tem ou, para
-/// uma que não está na árvore (`new Image()`), o da imagem decodificada.
-pub(crate) fn natural_size(s: &mut State, id: NodeId) -> Option<(u32, u32)> {
-    let e = s.doc.element(id);
-    let d = e.map_or(1.0, rush_layout::img_density);
-    let scaled = |w: f32, h: f32| ((w / d).round() as u32, (h / d).round() as u32);
-    let known = e
-        .and_then(rush_layout::img_key)
-        .and_then(|k| s.images.get(k))
-        .map(|p| scaled(p.width, p.height));
-    if known.is_some() {
-        return known;
-    }
-    if s.doc.is_connected(id) && s.webgl.ctxs.is_empty() {
-        return None;
-    }
-    let url = img_url(s, id)?;
-    load_url(s, &url).map(|i| scaled(i.w as f32, i.h as f32))
-}
-
 /// Fonte de `drawImage`/`createPattern` com o tamanho natural dela (o da
 /// imagem guardada pode ser menor: a página decodifica no tamanho da tela).
 pub(crate) fn drawable(
@@ -158,6 +138,10 @@ pub(crate) fn drawable(
             let key = s.doc.element(id).and_then(rush_layout::img_key);
             if let Some(p) = key.and_then(|k| s.images.get(k)) {
                 return Some((p.image.clone(), p.width, p.height));
+            }
+            // Ainda carregando, ou com erro: não há o que desenhar.
+            if crate::imgs::state_of(s, id) != 2 {
+                return None;
             }
             let url = img_url(s, id)?;
             if let Some(i) = s.webgl.bitmaps.get(&url) {
@@ -297,6 +281,8 @@ fn load_url(s: &mut State, url: &str) -> Option<Arc<DomImage>> {
     }
     let bytes = if url.starts_with("data:") {
         data_bytes(url)
+    } else if let Some(b) = s.imgs.bytes(url) {
+        Some(b.to_vec())
     } else {
         rush_engine::blob::resource(url)
             .unwrap_or_else(|| s.loader.fetch_subresource(url))
@@ -354,6 +340,9 @@ fn dom_source(rt: &mut Runtime, v: Value) -> Result<Option<DomImage>, Value> {
         "img" => {
             let id = NodeId(num(rt, 1)? as u32);
             Ok(with(|s| {
+                if crate::imgs::state_of(s, id) != 2 {
+                    return None;
+                }
                 let url = img_url(s, id)?;
                 load_url(s, &url).map(|a| (*a).clone())
             }))

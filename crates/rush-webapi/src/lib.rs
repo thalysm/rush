@@ -39,6 +39,7 @@ pub mod frames;
 mod geom;
 mod icu;
 pub mod idna;
+mod imgs;
 mod importmap;
 mod keyfmt;
 mod mo;
@@ -139,6 +140,10 @@ pub struct Options {
     /// Medidas de texto do motor: as leituras de geometria (`offsetWidth`,
     /// `getBoundingClientRect`) saem iguais ao que vai para a tela.
     pub measurer: Option<std::rc::Rc<dyn TextMeasurer>>,
+    /// O embutidor busca as imagens do documento e avisa em
+    /// [`WebRuntime::images_settled`] e [`WebRuntime::images_wanted`]. Sem
+    /// isto, os `load` e `error` dos `<img>` saem de pedidos feitos aqui.
+    pub page_images: bool,
 }
 
 impl Default for Options {
@@ -153,6 +158,7 @@ impl Default for Options {
             service_worker: false,
             frame: None,
             measurer: None,
+            page_images: false,
         }
     }
 }
@@ -243,6 +249,7 @@ impl WarmRuntime {
         s.cookies = opts.cookies;
         s.log = opts.log;
         s.measurer = opts.measurer;
+        s.imgs.embedder = opts.page_images;
         s.platform.port = opts.platform;
         s.platform.service_worker = opts.service_worker;
         s.worker_side = side;
@@ -303,9 +310,9 @@ impl WarmRuntime {
             //Elementos já presentes no HTML não passam pelo `on_connected`
             //do wrapper: sem isto um `<video src>` da primeira tela nunca
             //chega ao motor de mídia.
-            let media: Vec<_> = s
-                .doc
-                .deep_nodes()
+            let nodes = s.doc.deep_nodes();
+            imgs::discover(s, &nodes);
+            let media: Vec<_> = nodes
                 .into_iter()
                 .filter(|&n| {
                     s.doc.element(n).is_some_and(|e| {
@@ -403,7 +410,11 @@ impl WebRuntime {
         }
         std::mem::swap(&mut s.doc, &mut page.doc);
         std::mem::swap(&mut s.sheets, &mut page.sheets);
-        for node in page.settle_pictures(s.viewport.0, s.viewport.1) {
+        let moved = page.settle_pictures(s.viewport.0, s.viewport.1);
+        if imgs::flushes(&s, &moved) {
+            with_page(&mut s, page, |s| imgs::flush(s, &moved));
+        }
+        for node in moved {
             let name = "srcset".to_string();
             s.record_mutation(DomMutation::Attr { node, name });
         }
@@ -753,6 +764,29 @@ impl WebRuntime {
     /// chegada das imagens `keys`.
     pub fn images_arrived(&mut self, page: &Page, keys: &std::collections::HashSet<String>) {
         geom::images_arrived(self.st_mut(), &page.doc, keys);
+    }
+
+    /// O embutidor terminou de buscar estas imagens: a chave e o tamanho
+    /// natural (`None`: falhou). Saem o `load` e o `error` dos `<img>`.
+    pub fn images_settled(&mut self, page: &mut Page, got: &[(String, Option<(f32, f32)>)]) {
+        with_page(self.st_mut(), page, |s| imgs::settled(s, got));
+    }
+
+    /// O embutidor pediu as imagens que o layout usa; `requested` são todas
+    /// as chaves já pedidas. As que ficaram de fora (`display: none`) são
+    /// buscadas aqui, só para os eventos.
+    pub fn images_wanted(
+        &mut self,
+        page: &mut Page,
+        requested: &std::collections::HashSet<String>,
+    ) {
+        with_page(self.st_mut(), page, |s| imgs::wanted(s, requested));
+    }
+
+    /// Imagens que falharam e que a página pôs de novo: o embutidor deve
+    /// pedi-las outra vez.
+    pub fn images_again(&mut self) -> Vec<String> {
+        imgs::take_again(self.st_mut())
     }
 
     /// Valores animados neste quadro, para o `getComputedStyle`.
@@ -2120,6 +2154,11 @@ pub(crate) fn route_done(s: &mut State, d: net::Done) {
         Some(Purpose::Sheet(url)) => {
             sheets::on_sheet_response(s, &url, d.result.map(rush_engine::Response::into_resource))
         }
+        Some(Purpose::Preload(url)) => {
+            let ok = d.result.is_ok_and(|r| r.ok());
+            sheets::preloaded(s, &url, ok);
+        }
+        Some(Purpose::Image(hash, url)) => imgs::on_response(s, hash, url, d.result),
         Some(Purpose::Callback(r)) => s.tasks.push_back(Task::Net(r, d.result)),
         Some(Purpose::Stream(_) | Purpose::Socket(_)) | None => {}
     }
@@ -2404,6 +2443,15 @@ fn key_code(key: &str) -> u32 {
     }
 }
 
+/// Roda `f` com o documento e as imagens da página emprestados ao estado.
+fn with_page(s: &mut State, page: &mut Page, f: impl FnOnce(&mut State)) {
+    std::mem::swap(&mut s.doc, &mut page.doc);
+    std::mem::swap(&mut s.images, &mut page.images);
+    f(s);
+    std::mem::swap(&mut s.doc, &mut page.doc);
+    std::mem::swap(&mut s.images, &mut page.images);
+}
+
 /// Nós removidos que disparam a coleta de destacados com a página em uso.
 const DETACHED_GC_NODES: usize = 2000;
 
@@ -2430,6 +2478,17 @@ fn maybe_collect_detached(rt: &mut Runtime) {
 fn collect_detached(rt: &mut Runtime) {
     // Raízes das árvores destacadas.
     let detached: Vec<NodeId> = with(|s| {
+        // `new Image()` largado com o `onload` por vir: fica até carregar.
+        let busy: rush_dom::NodeSet = s
+            .imgs
+            .busy()
+            .filter(|&n| !s.doc.is_connected(n))
+            .map(|n| {
+                std::iter::successors(Some(n), |&n| s.doc.parent(n))
+                    .last()
+                    .unwrap_or(n)
+            })
+            .collect();
         let free: rush_dom::NodeSet = s.doc.free_ids().iter().copied().collect();
         (0..s.doc.len() as u32)
             .map(NodeId)
@@ -2437,6 +2496,7 @@ fn collect_detached(rt: &mut Runtime) {
                 n != NodeId::ROOT
                     && s.doc.parent(n).is_none()
                     && !free.contains(&n)
+                    && !busy.contains(&n)
                     // Shadow roots e conteúdos de `<template>` vão com o dono.
                     && s.doc.shadow_host(n).is_none()
                     && s.doc.template_of(n).is_none()
@@ -2515,10 +2575,12 @@ fn collect_detached(rt: &mut Runtime) {
                 s.nodes.forget(*id);
                 s.cssom.forget(*id);
                 s.base_nodes.remove(id);
+                s.link_loads.remove(id);
                 s.started_scripts.remove(id);
                 s.async_unforced.remove(id);
                 s.canvases.remove(id);
                 s.img_blobs.remove(id);
+                s.imgs.forget(*id);
                 s.carets.remove(id);
                 s.field_scroll.remove(id);
                 s.pointer.forget(*id);

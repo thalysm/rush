@@ -406,6 +406,7 @@ impl WarmJs {
             platform,
             frame,
             measurer: Some(measurer),
+            page_images: true,
             ..Options::default()
         };
         WarmJs {

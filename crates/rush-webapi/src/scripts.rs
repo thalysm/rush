@@ -159,6 +159,7 @@ pub(crate) fn on_response(s: &mut State, url: &str, result: Result<rush_engine::
         }
         arrived(s, idx);
     }
+    crate::sheets::preloaded(s, url, entry.is_ok());
     // Módulos esperando dependências.
     crate::modules::on_fetched(s, url, entry.is_ok());
     if let Ok(t) = &entry {
@@ -456,6 +457,9 @@ pub(crate) fn pump(rt: &mut Runtime) {
                 && s.pending_sheets == 0
                 && s.modules_pending == 0
                 && !s.frames.blocking()
+                && !s.imgs.blocking()
+                // Os `load` das imagens e folhas saem antes do da janela.
+                && !s.tasks.iter().any(crate::state::Task::is_load)
             {
                 return Next::Load;
             }

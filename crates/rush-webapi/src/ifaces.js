@@ -820,8 +820,8 @@
   function imageReady(img) {
     return new Promise(function (res, rej) {
       function bad() { rej(new DOMException('The source image cannot be decoded.', 'EncodingError')); }
-      if (!img.getAttribute('src') && !img.getAttribute('srcset')) { bad(); return; }
-      if (img.complete) { res(); return; }
+      var state = N.imgState(img);
+      if (state !== 1) { if (state === 2) res(); else bad(); return; }
       img.addEventListener('load', function () { res(); }, { once: true });
       img.addEventListener('error', bad, { once: true });
     });

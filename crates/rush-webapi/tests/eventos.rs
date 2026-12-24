@@ -24,6 +24,11 @@ impl ResourceLoader for Rede {
         let (kind, body) = match name.rsplit('.').next() {
             _ if name.starts_with("falta") => return Err("não existe".into()),
             Some("js") => ("text/javascript", format!("ordem.push('{name}')")),
+            Some("css") => {
+                let class = name.trim_end_matches(".css");
+                ("text/css", format!(".{class}{{width:7px}}"))
+            }
+            Some("svg") => ("image/svg+xml", "<svg width=40 height=30></svg>".into()),
             _ => ("text/plain", String::new()),
         };
         Ok(Resource {
@@ -63,12 +68,17 @@ struct Aba {
 
 impl Aba {
     fn new(html: &str) -> Aba {
-        let rede = Arc::new(Rede::default());
-        let mut page = Page::from_html("https://exemplo.test/p.html", html, &*rede);
-        let web = WebRuntime::new(&mut page, rede.clone(), Options::default());
-        let mut aba = Aba { page, web, rede };
+        let mut aba = Aba::com(html, Options::default());
         aba.quieta();
         aba
+    }
+
+    /// Sem rodar nada ainda.
+    fn com(html: &str, opts: Options) -> Aba {
+        let rede = Arc::new(Rede::default());
+        let mut page = Page::from_html("https://exemplo.test/p.html", html, &*rede);
+        let web = WebRuntime::new(&mut page, rede.clone(), opts);
+        Aba { page, web, rede }
     }
 
     /// Roda até não haver mais tarefa nem pedido.
@@ -111,7 +121,7 @@ impl Aba {
     fn js(&mut self, src: &str) -> String {
         self.web
             .eval(&mut self.page, &format!("String({src})"))
-            .unwrap_or_else(|e| format!("erro: {e}"))
+            .unwrap_or_else(|e| panic!("{e}: {src}"))
     }
 }
 
@@ -233,4 +243,119 @@ fn medidas_de_elemento_recem_inserido() {
     a.quieta();
     a.web.run_animation_frame(&mut a.page);
     assert_eq!(a.anotado(), "70");
+}
+
+#[test]
+fn imagens_avisam_quando_chegam_de_verdade() {
+    let mut a = Aba::new(
+        "<script>var ordem = []; const ver = (n, i) => ordem.push(n + i.naturalWidth + i.complete);
+        onload = () => ordem.push('janela');
+        function nova(src, n) {
+          const i = new Image();
+          i.onload = () => ver(n, i); i.onerror = () => ver('erro-' + n, i);
+          i.src = src;
+          return i;
+        }</script>
+        <img src='html.svg?ms=200' onload=\"ver('html', this)\" onerror=\"ver('erro', this)\">
+        <img src='falta.svg' onload=\"ver('404', this)\" onerror=\"ver('erro', this)\">
+        <script>
+        ver('ja', nova('js.svg?ms=900', 'js'));
+        ver('sem', new Image());
+        const d = new Image(); d.src = 'dec.svg?ms=500'; d.decode().then(() => ver('decode', d));
+        const e = new Image(); e.src = 'falta2.svg'; e.decode().catch(x => ordem.push(x.name));
+        </script>",
+    );
+    assert_eq!(
+        a.anotado(),
+        "ja0false sem0true erro0true EncodingError html40true decode40true js40true janela"
+    );
+    // A mesma de novo: já está pronta, e o `load` sai do mesmo jeito.
+    a.js("ver('ja', nova('js.svg?ms=900', 'js'))");
+    a.quieta();
+    assert_eq!(a.anotado(), "ja40true js40true");
+    // Trocar o `src` antes de chegar: só o último avisa.
+    a.js("nova('x.svg?ms=50', 'x').src = 'y.svg'");
+    a.quieta();
+    assert_eq!(a.anotado(), "x40true");
+}
+
+#[test]
+fn imagens_do_documento_esperam_o_embutidor() {
+    let opts = Options {
+        page_images: true,
+        ..Options::default()
+    };
+    let mut a = Aba::com(
+        "<script>var ordem = []; onload = () => ordem.push('janela');
+        document.addEventListener('load', e => ordem.push(e.target.id + e.target.naturalWidth), true);
+        document.addEventListener('error', e => ordem.push('erro-' + e.target.id), true);</script>
+        <img id=vista src=vista.svg><img id=some src=some.svg style='display:none'>
+        <img id=longe loading=lazy src=longe.svg><img id=ruim src=ruim.svg>",
+        opts,
+    );
+    a.quieta();
+    assert!(a.rede.pedidos.lock().unwrap().is_empty());
+    assert_eq!(a.js("[vista.complete, longe.complete]"), "false,false");
+    // O layout só usa a primeira e a última: a escondida é buscada aqui.
+    let pedidas = ["vista.svg", "ruim.svg"].map(String::from).into();
+    a.web.images_wanted(&mut a.page, &pedidas);
+    a.quieta();
+    assert_eq!(
+        *a.rede.pedidos.lock().unwrap(),
+        ["https://exemplo.test/some.svg"]
+    );
+    assert_eq!(a.anotado(), "some40");
+    a.web.images_settled(
+        &mut a.page,
+        &[
+            ("vista.svg".into(), Some((8.0, 4.0))),
+            ("ruim.svg".into(), None),
+        ],
+    );
+    a.quieta();
+    // A preguiçosa não segura o `load` da janela.
+    assert_eq!(a.anotado(), "vista8 erro-ruim janela");
+    assert_eq!(a.js("[ruim.complete, longe.complete]"), "true,false");
+    a.web
+        .images_settled(&mut a.page, &[("longe.svg".into(), Some((2.0, 2.0)))]);
+    a.quieta();
+    assert_eq!(a.anotado(), "longe2");
+    // Pôr o mesmo `src` de novo tenta outra vez.
+    a.js("ruim.src = 'ruim.svg'");
+    assert_eq!(a.web.images_again(), ["ruim.svg"]);
+}
+
+#[test]
+fn imagem_largada_ainda_avisa() {
+    let mut a = Aba::new("<script>var ordem = [];</script>");
+    a.js("(() => { new Image().src = 'a.svg'; const i = new Image(); i.onload = () => ordem.push('foi'); i.src = 'z.svg?ms=300'; })()");
+    a.web.collect_garbage(&mut a.page);
+    a.quieta();
+    assert_eq!(a.anotado(), "foi");
+}
+
+#[test]
+fn link_avisa_o_que_carregou() {
+    let mut a = Aba::new(
+        "<script>var ordem = []; onload = () => ordem.push('janela')</script>
+        <link rel=preload as=style href='pre.css?ms=30' onload=\"ordem.push('pre'); this.onload = null; this.rel = 'stylesheet'\">
+        <link rel=stylesheet media=print href=imp.css onload=\"ordem.push('imp'); this.media = 'all'\">
+        <link rel=stylesheet href=um.css onload=\"ordem.push('um')\">
+        <link rel=stylesheet href=falta.css onload=\"ordem.push('?')\" onerror=\"ordem.push('erro')\">
+        <link rel=preload as=font href=f.woff2 onload=\"ordem.push('fonte')\">
+        <p class=pre></p><p class=imp></p><p class=um></p>",
+    );
+    let mut veio: Vec<String> = a.anotado().split(' ').map(String::from).collect();
+    let fim = veio.pop();
+    veio.sort();
+    assert_eq!(veio, ["erro", "fonte", "imp", "pre", "um"]);
+    assert_eq!(fim.as_deref(), Some("janela"));
+    assert_eq!(
+        a.js("[...document.querySelectorAll('p')].map(p => getComputedStyle(p).width)"),
+        "7px,7px,7px"
+    );
+    // Trocar só o `media` não repete o aviso.
+    a.js("document.querySelectorAll('link')[1].media = 'screen'");
+    a.quieta();
+    assert_eq!(a.anotado(), "");
 }

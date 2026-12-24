@@ -341,6 +341,20 @@ pub(crate) enum Task {
     Frame(NodeId),
 }
 
+impl Task {
+    /// `load` ou `error` de um elemento.
+    pub fn is_load(&self) -> bool {
+        matches!(
+            self,
+            Task::Event {
+                target: Target::Node(_),
+                kind: "load" | "error",
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadyState {
     Loading,
@@ -392,6 +406,11 @@ pub(crate) enum Purpose {
     Sheet(String),
     /// Script ou módulo (pela URL): vai para o cache de scripts.
     Prefetch(String),
+    /// Imagem de um `<img>` que o embutidor não busca (`imgs.rs`): o hash da
+    /// chave e a URL.
+    Image(u64, String),
+    /// `<link rel=preload>` do que o motor busca depois (fonte, imagem...).
+    Preload(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,6 +687,10 @@ pub(crate) struct State {
     pub initial_links: Vec<(NodeId, String)>,
     /// `<link>` inseridos por JS esperando a folha (nó, URL).
     pub pending_links: Vec<(NodeId, String)>,
+    /// O que cada `<link>` carregou por último (ver [`crate::sheets`]).
+    pub(crate) link_loads: rush_dom::NodeMap<(crate::sheets::LinkKind, String)>,
+    /// `<link>` à espera de uma pré-carga (pela URL).
+    pub(crate) link_waiters: Vec<(NodeId, String)>,
 
     /// `<script type="importmap">` do documento.
     pub import_map: crate::importmap::ImportMap,
@@ -824,6 +847,7 @@ pub(crate) struct State {
     pub blobs: rush_engine::blob::Owned,
     /// `blob:` que cada `<img>` segura: a página pode revogar a URL no
     /// `load`, e a imagem só é lida depois (no layout ou no `drawImage`).
+    pub(crate) imgs: crate::imgs::Imgs,
     pub(crate) img_blobs: rush_dom::NodeMap<rush_engine::blob::Hold>,
     /// Imagens da página, emprestadas enquanto o JS roda.
     pub images: rush_layout::Images,
@@ -927,6 +951,8 @@ impl State {
             sheets_gen: 0,
             initial_links: Vec::new(),
             pending_links: Vec::new(),
+            link_loads: Default::default(),
+            link_waiters: Vec::new(),
             import_map: Default::default(),
             script_cache: HashMap::new(),
             warmed: 0,
@@ -1012,6 +1038,7 @@ impl State {
             input_files: rush_dom::NodeMap::default(),
             files_seq: 0,
             blobs: Default::default(),
+            imgs: Default::default(),
             img_blobs: rush_dom::NodeMap::default(),
             images: Default::default(),
             pending_file_picks: Vec::new(),
@@ -1098,6 +1125,7 @@ impl State {
         let dest = match purpose {
             Purpose::Sheet(_) => rush_engine::Destination::Style,
             Purpose::Prefetch(_) => rush_engine::Destination::Script,
+            Purpose::Image(..) | Purpose::Preload(_) => rush_engine::Destination::Image,
             Purpose::Callback(_) | Purpose::Stream(_) | Purpose::Socket(_) => {
                 rush_engine::Destination::Fetch
             }
