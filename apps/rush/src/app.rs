@@ -50,6 +50,7 @@ mod script;
 mod shot;
 mod sidebar;
 mod urlbar;
+mod wheel;
 mod windows;
 mod zoom;
 
@@ -199,6 +200,8 @@ pub struct TabContent {
     shown: bool,
     /// Altura do documento (px CSS), do último quadro.
     page_h: f32,
+    /// Largura que a página rola e onde ela está (px CSS), do último quadro.
+    across: (f32, f32),
     stats: PageStats,
     /// O processo da página caiu ou travou: motivo.
     crashed: Option<String>,
@@ -234,6 +237,7 @@ impl TabContent {
             next: None,
             shown: false,
             page_h: 0.0,
+            across: (0.0, 0.0),
             stats: PageStats::default(),
             crashed: None,
             hung: false,
@@ -1429,6 +1433,7 @@ impl App {
                 }
                 tab.scroll_y = f.scroll_y;
                 c.page_h = f.page_height;
+                c.across = (f.page_width, f.scroll_x);
                 // Vídeos compostos aqui: posição nova e, se mudou, a camada
                 // que fica por cima. A área deles entra no dano.
                 let mut videos = Vec::with_capacity(f.videos.len());
@@ -1587,6 +1592,7 @@ impl App {
                     self.on_compose_area(x, y, w, h);
                 }
             }
+            ToBrowser::Unhandled(u) => self.on_unhandled(id, u),
             ToBrowser::Picker(ask) => {
                 if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
                     self.open_picker(id, hid, ask);
@@ -2132,6 +2138,9 @@ impl App {
                 return;
             }
         }
+        if self.bar_move(x) {
+            return;
+        }
         let zoom = self.active_zoom();
         if let Some(drag_off) = self.scroll_drag {
             let card = self.geom().card;
@@ -2288,6 +2297,10 @@ impl App {
                 true,
             );
         };
+        if let Some(b) = wheel::side_button(button) {
+            self.side_press(b, hit == Hit::Page);
+            return;
+        }
         if button == MouseButton::Middle {
             match hit {
                 Hit::Tab(i) | Hit::TabClose(i) => self.close_tab(i),
@@ -2350,6 +2363,9 @@ impl App {
                     }
                     return;
                 }
+            }
+            if self.bar_press(x, y) {
+                return;
             }
         }
         if hit != Hit::Url && self.url_focus {
@@ -2422,6 +2438,10 @@ impl App {
         if button == MouseButton::Middle {
             self.release_autoscroll();
         }
+        if let Some(b) = wheel::side_button(button) {
+            self.side_release(b);
+            return;
+        }
         if self.devtools_release(button) {
             return;
         }
@@ -2431,7 +2451,7 @@ impl App {
                 if self.drag_release() {
                     return;
                 }
-                if self.scroll_drag.take().is_some() {
+                if self.scroll_drag.take().is_some() || self.bar_release() {
                     return;
                 }
                 Button::Left
@@ -2845,6 +2865,11 @@ impl App {
                     2.0,
                     Color::rgba(0, 0, 0, 70),
                 );
+                p.c.set_clip(clip);
+            }
+            if c.across.0 > card.w / c.zoom + 0.5 {
+                p.c.set_clip(phys.intersect(&clip));
+                self.paint_bar(p, card, card.w / c.zoom);
                 p.c.set_clip(clip);
             }
             self.devtools_paint_paused(p, card);
@@ -3272,6 +3297,7 @@ impl App {
             self.shot_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
+            self.side_deadline(),
             self.zoom_deadline(),
         ]
         .into_iter()
@@ -3409,11 +3435,12 @@ impl App {
                 self.stop_autoscroll();
                 // Roda com "dentes": rolagem animada. Trackpad (pixels): o
                 // sistema já suaviza, então vai direto.
-                let (dy, smooth) = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, true),
-                    MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale, false),
+                let s = self.scale;
+                let (dx, dy, smooth) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * WHEEL_STEP, -y * WHEEL_STEP, true),
+                    MouseScrollDelta::PixelDelta(p) => (-p.x as f32 / s, -p.y as f32 / s, false),
                 };
-                self.on_wheel(dy, smooth);
+                self.on_wheel(dx, dy, smooth);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -3428,15 +3455,15 @@ impl App {
 
 impl App {
     /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
-    fn on_wheel(&mut self, dy: f32, smooth: bool) {
+    fn on_wheel(&mut self, dx: f32, dy: f32, smooth: bool) {
         if self.picker_wheel(dy) || self.fill_wheel(dy) {
             return;
         }
-        if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
+        if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dx, dy, smooth) {
             return;
         }
         if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
-            self.send_input(InputEvent::Wheel { dy, smooth }, true);
+            self.page_wheel(dx, dy, smooth);
         }
     }
 
@@ -4028,6 +4055,7 @@ mod tests {
                 next: None,
                 shown: false,
                 page_h: 1200.0,
+                across: (0.0, 0.0),
                 stats: PageStats::default(),
                 crashed: None,
                 hung: false,

@@ -100,6 +100,83 @@ macro_rules! title_log {
 }
 
 #[test]
+fn wheel_and_side_buttons_ask_the_page_first() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            concat!(
+                "<!doctype html><body style='margin:0;width:1500px;height:3000px'>",
+                title_log!(),
+                "<div id=mapa style='width:200px;height:200px'></div>
+                <iframe src='@B/dentro' style='border:0;display:block;width:300px;height:100px'></iframe>
+                <script>
+                mapa.addEventListener('wheel',function(e){
+                  e.preventDefault();L('mapa:'+e.deltaX+','+e.deltaY+','+e.ctrlKey+','+e.defaultPrevented)});
+                addEventListener('wheel',function(e){if(e.target!==mapa)L('w:'+e.deltaX+','+e.deltaY+','+e.deltaMode)});
+                addEventListener('scroll',function(){L('em:'+scrollX+','+scrollY)});
+                addEventListener('auxclick',function(e){L('aux:'+e.button)});
+                mapa.onmouseup=function(e){L('solto:'+e.button);e.preventDefault()};
+                L('ok')
+                </script>"
+            ),
+        ),
+        ("/dentro", "", "<!doctype html><body style='margin:0'>oi"),
+    ]);
+    let out = drive(
+        "roda",
+        &format!("http://{host}/"),
+        "until ok
+wait 300
+move 100 100
+wheel 100
+until mapa:0,100,false,true
+wheel -100 0 ctrl
+until mapa:0,-100,true,true
+title
+move 400 400
+wheel 100
+until em:0,100
+until w:0,100,0
+wheel 0 50
+until em:50,100
+wait 600
+wheel -100 0 ctrl
+wait 300
+bclick 400 400
+until aux:3
+wait 200
+wheel -100 -50
+until em:0,0
+wait 600
+fclick 100 100
+until solto:4
+wait 200
+move 100 250
+wheel 100 0 ctrl
+wait 400
+title
+",
+    );
+    has(
+        &out,
+        &[
+            "janela: Zoom(-100.0)",
+            "janela: Side { canceled: false }",
+            "janela: Side { canceled: true }",
+            // Do quadro, que não tem ouvinte nenhum.
+            "janela: Zoom(100.0)",
+        ],
+    );
+    let first = out.lines().find(|l| l.contains("mapa:")).unwrap();
+    assert!(
+        !first.contains("em:"),
+        "rolou apesar do cancelamento: {out}"
+    );
+    assert_eq!(out.matches("Zoom(-100.0)").count(), 1, "{out}");
+}
+
+#[test]
 fn messages_input_and_composition_across_origins() {
     let (host, _) = serve(&[
         (

@@ -278,6 +278,18 @@
   function isRootTarget(t) {
     return t === G || t === D || t === D.documentElement || t === D.body;
   }
+  // Quem pinta pergunta quem ouve a roda antes de rodar JS (wheel.rs): 0
+  // ninguém, 1 só passivos, 2 alguém pode cancelar.
+  function noteWheel(t) {
+    var node = t === G ? null : t;
+    if (node && !(node instanceof NodeC)) return;
+    var level = 0, m = t.__ls, h = t.__on && t.__on.wheel;
+    if (h) level = isRootTarget(t) ? 1 : 2;
+    [m && m.wheel, m && m.mousewheel].forEach(function (list) {
+      if (list) list.forEach(function (l) { level = Math.max(level, l.passive ? 1 : 2); });
+    });
+    N.wheelListens(node, level);
+  }
   methods(ETP, {
     addEventListener: function (type, cb, opts) {
       var t = this == null ? G : this;
@@ -297,18 +309,21 @@
         passive: passive === undefined ? !!(PASSIVE_DEFAULT[type] && isRootTarget(t)) : !!passive
       };
       list.push(l);
+      if (type === 'wheel' || type === 'mousewheel') noteWheel(t);
       if (signal) signal.addEventListener('abort', function () { t.removeEventListener(type, cb, { capture: capture }); });
     },
     removeEventListener: function (type, cb, opts) {
       var t = this == null ? G : this;
       var capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
       var m = lsOf(t, false);
-      var list = m && m[String(type)];
+      type = String(type);
+      var list = m && m[type];
       if (!list) return;
       for (var i = 0; i < list.length; i++) {
         if (list[i].cb === cb && list[i].capture === capture) {
           list[i].removed = true;
           list.splice(i, 1);
+          if (type === 'wheel' || type === 'mousewheel') noteWheel(t);
           return;
         }
       }
@@ -394,13 +409,23 @@
   function invoke(t, e, s, capture) {
     s.current = t;
     var m = t.__ls;
+    // Páginas antigas só ouvem `mousewheel`: recebem o mesmo evento com o
+    // nome antigo, onde ninguém ouve o novo.
+    if (s.type === 'wheel' && s.trusted && m && m.mousewheel && !(m.wheel && m.wheel.length) && !handlerOf(t, 'wheel')) {
+      s.type = 'mousewheel';
+      invoke(t, e, s, capture);
+      s.type = 'wheel';
+      return;
+    }
     var list = m && m[s.type];
     if (!capture) {
       var h = handlerOf(t, s.type);
       if (typeof h === 'function') {
+        s.passive = !!(PASSIVE_DEFAULT[s.type] && isRootTarget(t));
         var r = callListener(h, t, e);
         if (r === false && s.type !== 'mouseover' && s.type !== 'error') e.preventDefault();
         else if (r === true && s.type === 'error' && t === G) e.preventDefault();
+        s.passive = false;
       }
     }
     if (!list || s.stopImm) return;
@@ -436,6 +461,7 @@
         var hs = this.__on;
         if (!hs) { hs = Object.create(null); def(this, '__on', hs); }
         hs[type] = typeof f === 'function' ? f : null;
+        if (type === 'wheel') noteWheel(this);
       }
     });
   }
@@ -3315,6 +3341,12 @@
       return dispatch(target, trusted(G.TouchEvent, 'touch' + phase, Object.assign({}, at, {
         cancelable: phase !== 'cancel' && !free, touches: list(down ? [t] : []), targetTouches: list(down ? [t] : []), changedTouches: list([t])
       })));
+    },
+    // Um passo da roda. Devolve `false` se a página o cancelou.
+    wheel: function (target, x, y, dx, dy, mods, cancelable) {
+      return dispatch(target, trusted(G.WheelEvent, 'wheel', { bubbles: true, cancelable: cancelable, composed: true, view: G,
+        clientX: x, clientY: y, screenX: x, screenY: y + 85, deltaX: dx, deltaY: dy, deltaMode: 0,
+        ctrlKey: !!(mods & 1), shiftKey: !!(mods & 2), altKey: !!(mods & 4), metaKey: !!(mods & 8) }));
     },
     moDeliver: function (id, list) {
       var o = observers[id];

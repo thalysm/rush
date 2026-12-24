@@ -9,8 +9,9 @@
 //! N move X Y           ponteiro (px lógicos da janela)
 //! N click X Y [mods]   clique (mods: ctrl, shift, alt)
 //! N rclick X Y         botão direito;  N mclick X Y: do meio
+//! N bclick X Y         lateral de voltar;  N fclick X Y: de avançar
 //! N drag X Y X2 Y2     arrasta com o botão esquerdo
-//! N wheel DY           roda do mouse
+//! N wheel DY [DX] [mods]  roda do mouse (dentes)
 //! N action NOME        ação de atalho (`new_window`; ver `shortcuts.rs`)
 //! N vk CÓDIGO          tecla por código virtual do Windows (13: Enter)
 //! N over X Y           algo arrastado de fora passa por ali
@@ -134,25 +135,26 @@ impl App {
                 .and_then(|w| w.parse::<f32>().ok())
                 .unwrap_or(0.0)
         };
+        let held = || {
+            words.iter().fold(ModifiersState::empty(), |m, w| match *w {
+                "ctrl" => m | ModifiersState::CONTROL,
+                "shift" => m | ModifiersState::SHIFT,
+                "alt" => m | ModifiersState::ALT,
+                _ => m,
+            })
+        };
         match op {
             "move" => self.script_move(n(0), n(1)),
-            "click" | "rclick" | "mclick" => {
+            "click" | "rclick" | "mclick" | "bclick" | "fclick" => {
                 let b = match op {
                     "click" => MouseButton::Left,
                     "rclick" => MouseButton::Right,
+                    "bclick" => MouseButton::Back,
+                    "fclick" => MouseButton::Forward,
                     _ => MouseButton::Middle,
                 };
-                let mut m = ModifiersState::empty();
-                for w in words.iter().skip(2) {
-                    match *w {
-                        "ctrl" => m |= ModifiersState::CONTROL,
-                        "shift" => m |= ModifiersState::SHIFT,
-                        "alt" => m |= ModifiersState::ALT,
-                        _ => {}
-                    }
-                }
                 self.script_move(n(0), n(1));
-                let old = std::mem::replace(&mut self.mods, m);
+                let old = std::mem::replace(&mut self.mods, held());
                 self.script_button(b, true);
                 self.script_button(b, false);
                 self.mods = old;
@@ -188,11 +190,15 @@ impl App {
                     self.script_button(MouseButton::Left, false);
                 }
             }
-            "wheel" => self.script_event(WindowEvent::MouseWheel {
-                device_id: DeviceId::dummy(),
-                delta: MouseScrollDelta::LineDelta(0.0, -n(0)),
-                phase: TouchPhase::Moved,
-            }),
+            "wheel" => {
+                let old = std::mem::replace(&mut self.mods, held());
+                self.script_event(WindowEvent::MouseWheel {
+                    device_id: DeviceId::dummy(),
+                    delta: MouseScrollDelta::LineDelta(-n(1), -n(0)),
+                    phase: TouchPhase::Moved,
+                });
+                self.mods = old;
+            }
             "action" => match crate::shortcuts::Action::from_key(rest.trim()) {
                 Some(a) => self.run_action(a),
                 None => eprintln!("roteiro: ação desconhecida: {rest}"),

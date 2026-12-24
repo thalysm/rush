@@ -58,6 +58,7 @@ pub mod subtle;
 pub mod url;
 mod wasm;
 mod webgl;
+mod wheel;
 mod window;
 mod worker;
 mod wrap;
@@ -89,6 +90,8 @@ pub use state::{
     BoxRect, DomMutation, HistoryOp, LogFn, MediaCmd, MseSample, MseTrack, NavRequest,
     PickedFileData, Stats, WindowOp,
 };
+
+pub use wheel::WheelListening;
 
 use state::{with, Purpose, State, Target, Task};
 
@@ -176,6 +179,22 @@ pub enum Button {
     Left,
     Middle,
     Right,
+    /// Laterais: voltar e avançar.
+    Back,
+    Forward,
+}
+
+impl Button {
+    /// `MouseEvent.button`.
+    fn number(self) -> u8 {
+        match self {
+            Button::Left => 0,
+            Button::Middle => 1,
+            Button::Right => 2,
+            Button::Back => 3,
+            Button::Forward => 4,
+        }
+    }
 }
 
 /// Teclas modificadoras.
@@ -185,6 +204,13 @@ pub struct Modifiers {
     pub shift: bool,
     pub alt: bool,
     pub meta: bool,
+}
+
+impl Modifiers {
+    /// Um bit por tecla, como os ganchos do prelúdio esperam.
+    pub(crate) fn bits(self) -> u8 {
+        self.ctrl as u8 | (self.shift as u8) << 1 | (self.alt as u8) << 2 | (self.meta as u8) << 3
+    }
 }
 
 /// JS de uma página.
@@ -717,7 +743,7 @@ impl WebRuntime {
     pub fn set_boxes(
         &mut self,
         page: &Page,
-        doc_height: f32,
+        doc_size: (f32, f32),
         boxes: rush_dom::NodeMap<BoxRect>,
         scrolls: &[rush_layout::ScrollBox],
     ) {
@@ -727,7 +753,7 @@ impl WebRuntime {
         geom::set_box_scrolls(s, scrolls);
         s.sync_layout_sheets_gen = s.sheets_gen;
         s.after_layout_pending = true;
-        s.doc_height = doc_height;
+        (s.doc_width, s.doc_height) = doc_size;
         s.canvas_dirty = false;
         s.rendered_epoch = epoch;
         s.rendered_sheets_gen = s.sheets_gen;
@@ -864,6 +890,7 @@ impl WebRuntime {
             geom::set_box_scrolls(s, &tree.scrolls);
             s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;
+            s.doc_width = tree.scroll_width;
             s.canvas_dirty = false;
             s.rendered_epoch = epoch;
             s.rendered_sheets_gen = s.sheets_gen;
@@ -936,10 +963,7 @@ impl WebRuntime {
             TouchPhase::End => "end",
             TouchPhase::Cancel => "cancel",
         };
-        let bits = mods.ctrl as u8
-            | (mods.shift as u8) << 1
-            | (mods.alt as u8) << 2
-            | (mods.meta as u8) << 3;
+        let bits = mods.bits();
         self.inside(page, |rt| {
             let t = wrap::wrap(rt, target);
             let name = rt.new_string(name);
@@ -1234,11 +1258,7 @@ impl WebRuntime {
             }
             return true;
         };
-        let b = match button {
-            Button::Left => 0,
-            Button::Middle => 1,
-            Button::Right => 2,
-        };
+        let b = button.number();
         self.inside(page, |rt| {
             let p_ok = mouse_event(
                 rt,
@@ -1349,16 +1369,12 @@ impl WebRuntime {
         let Some(target) = self.hit_test(page, x, y) else {
             return true;
         };
-        let b = match button {
-            Button::Left => 0,
-            Button::Middle => 1,
-            Button::Right => 2,
-        };
+        let b = button.number();
         self.inside(page, |rt| {
             if b == 0 {
                 autofill::pressed(target);
             }
-            mouse_event(
+            let p_ok = mouse_event(
                 rt,
                 "PointerEvent",
                 target,
@@ -1370,7 +1386,7 @@ impl WebRuntime {
                 true,
                 true,
             );
-            mouse_event(
+            let m_ok = mouse_event(
                 rt,
                 "MouseEvent",
                 target,
@@ -1391,6 +1407,9 @@ impl WebRuntime {
                 "auxclick"
             };
             let ok = mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
+            // Voltar e avançar são do soltar: cancelar qualquer um dos três
+            // eventos dele segura a página.
+            let ok = ok && (b < 3 || p_ok && m_ok);
             if b == 0
                 && ok
                 && was_range.is_none()
@@ -2387,6 +2406,9 @@ fn set_mods(rt: &mut Runtime, init: Value, m: Modifiers) {
     let _ = rt.set(init, "metaKey", Value::Bool(m.meta));
 }
 
+/// `MouseEvent.buttons` de cada botão (a ordem não é a de `button`).
+const BUTTONS: [u32; 5] = [1, 4, 2, 8, 16];
+
 #[allow(clippy::too_many_arguments)]
 fn mouse_event(
     rt: &mut Runtime,
@@ -2414,7 +2436,7 @@ fn mouse_event(
     let _ = rt.set(init, "screenY", Value::Number(y as f64 + 85.0));
     let _ = rt.set(init, "button", Value::Number(button as f64));
     let pressed = matches!(kind, "mousedown" | "pointerdown");
-    let buttons = if pressed { 1u32 << button.min(2) } else { 0 };
+    let buttons = if pressed { BUTTONS[button as usize] } else { 0 };
     let _ = rt.set(init, "buttons", Value::Number(buttons as f64));
     let _ = rt.set(
         init,
@@ -2660,6 +2682,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.field_scroll.remove(id);
                 s.defaults.remove(id);
                 webgl::forget(s, *id);
+                s.wheel.forget(*id);
             }
             freed += ids.len();
             s.doc.free_subtree(root);

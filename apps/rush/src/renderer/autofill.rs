@@ -16,7 +16,7 @@ pub(super) struct Autofill {
     nav: u64,
     info: Option<FieldInfo>,
     /// Foco, versão do documento e rolagem da última descrição.
-    key: Option<(NodeId, u64, i32)>,
+    key: Option<(NodeId, u64, (i32, i32))>,
     at: Option<Instant>,
     login_form: Option<bool>,
     /// A página pediu outra navegação nesta volta.
@@ -37,11 +37,15 @@ impl Autofill {
 
 /// Onde o elemento está na janela, se a pessoa consegue vê-lo: tem caixa,
 /// não é transparente nem minúsculo, e nada em volta o corta por inteiro.
-fn in_sight(live: &Live, scroll_y: f32, doc: &Document, id: NodeId) -> Option<[f32; 4]> {
+fn in_sight(live: &Live, (left, top): (f32, f32), doc: &Document, id: NodeId) -> Option<[f32; 4]> {
     let a = live.anchor(id)?;
     let r = a.rect;
     let small = |r: &Rect| r.w < 4.0 || r.h < 4.0;
-    if small(&r) || r.x + r.w <= 0.0 || r.y + r.h <= 0.0 || r.x >= live.width {
+    if small(&r)
+        || r.x + r.w <= 0.0
+        || r.y + r.h <= 0.0
+        || r.x >= live.tree.scroll_width.max(live.width)
+    {
         return None;
     }
     let styles = live.styles();
@@ -68,8 +72,8 @@ fn in_sight(live: &Live, scroll_y: f32, doc: &Document, id: NodeId) -> Option<[f
         }
         cur = doc.parent(n);
     }
-    let y = if a.fixed { r.y } else { r.y - scroll_y };
-    Some([r.x, y, r.w, r.h])
+    let (left, top) = if a.fixed { (0.0, 0.0) } else { (left, top) };
+    Some([r.x - left, r.y - top, r.w, r.h])
 }
 
 impl Renderer {
@@ -98,11 +102,11 @@ impl Renderer {
         if !(p.page.url.starts_with("http://") || p.page.url.starts_with("https://")) {
             return;
         }
-        let scroll_y = p.scroll_y;
+        let scroll = (p.scroll_x, p.scroll_y);
         let sight = p
             .live
             .as_ref()
-            .map(|l| move |d: &Document, id: NodeId| in_sight(l, scroll_y, d, id));
+            .map(|l| move |d: &Document, id: NodeId| in_sight(l, scroll, d, id));
         let polled = js.web().autofill_poll(
             &mut p.page,
             sight.as_ref().map(|s| s as rush_webapi::Visible),
@@ -124,7 +128,7 @@ impl Renderer {
             let key = js
                 .web()
                 .focused_node()
-                .map(|f| (f, p.page.doc.epoch(), scroll_y as i32));
+                .map(|f| (f, p.page.doc.epoch(), (scroll.0 as i32, scroll.1 as i32)));
             let due = self.fill.at.map_or(true, |t| t.elapsed() >= GAP);
             let moved = key.map(|k| k.0) != self.fill.key.map(|k| k.0);
             if (key != self.fill.key && (due || moved)) || (urgent && key.is_some()) {
@@ -156,8 +160,8 @@ impl Renderer {
         let (Some(js), Some(live)) = (p.js.as_mut(), p.live.as_ref()) else {
             return;
         };
-        let scroll_y = p.scroll_y;
-        let sight = move |d: &Document, id: NodeId| in_sight(live, scroll_y, d, id);
+        let scroll = (p.scroll_x, p.scroll_y);
+        let sight = move |d: &Document, id: NodeId| in_sight(live, scroll, d, id);
         js.web().autofill_fill(&mut p.page, cmd, &sight);
         self.fill.urgent = true;
         let _ = self.tx.send(Event::Js);

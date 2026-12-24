@@ -319,6 +319,8 @@ pub(super) struct Extras {
     /// "O Rush fechou sem avisar" (`rescue.rs`).
     pub offer_restore: bool,
     pub rescue_hover: Option<super::rescue::Act>,
+    /// Roda e botões laterais do mouse (`wheel.rs`).
+    pub wheel: super::wheel::WheelUi,
     /// O cartão do zoom (`zoom.rs`).
     pub zoom: super::zoom::ZoomUi,
     /// Item sob o mouse num painel (`id` do botão).
@@ -343,6 +345,7 @@ impl Extras {
             picker: Default::default(),
             offer_restore: false,
             rescue_hover: None,
+            wheel: Default::default(),
             zoom: Default::default(),
             hover: None,
         }

@@ -244,7 +244,9 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `Alt ←` / `Alt →` | voltar / avançar |
 | `F5` / `Ctrl R` | recarregar |
 | `Ctrl F` / `F3` | procurar na página / próxima ocorrência |
-| `Ctrl +` / `Ctrl -` / `Ctrl 0` | zoom |
+| `Ctrl +` / `Ctrl -` / `Ctrl 0`, ou `Ctrl`+roda | zoom do site (lembrado; a lista fica em Configurações > Conteúdo) |
+| `Shift`+roda | rolar para o lado |
+| botões laterais do mouse | voltar / avançar |
 | `Ctrl Shift S` | capturar a tela |
 | `F12` / `Ctrl Shift I` | ferramentas de desenvolvedor |
 | `Ctrl D` | favoritar a página |

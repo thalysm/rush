@@ -19,6 +19,7 @@ pub mod msg;
 pub mod picker;
 pub mod platform;
 pub mod shot;
+pub mod wheel;
 pub mod wire;
 
 use std::collections::VecDeque;
@@ -30,6 +31,7 @@ pub use msg::*;
 pub use picker::*;
 pub use platform::{PVal, PermissionKind, PermissionState};
 pub use shot::*;
+pub use wheel::{Unhandled, Wheel};
 pub use wire::DecodeError;
 
 /// Escreve uma mensagem já codificada (`encode()`, com o prefixo) e esvazia
