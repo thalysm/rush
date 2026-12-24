@@ -1507,7 +1507,7 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
     if pos[n - 1].is_none() {
         pos[n - 1] = Some(if n == 1 { 0.0 } else { 1.0 });
     }
-    let mut last = 0.0f32;
+    let mut last = f32::NEG_INFINITY;
     for p in pos.iter_mut().flatten() {
         *p = p.max(last);
         last = *p;
@@ -1538,7 +1538,29 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
     if stops.len() == 1 {
         stops.push((stops[0].0, 1.0));
     }
-    Some(Gradient { kind, stops })
+    let mut g = Gradient {
+        kind,
+        stops,
+        repeating: g.repeating,
+    };
+    let (from, period) = g.period();
+    let radial = matches!(g.kind, GradientKind::Radial { .. });
+    if g.repeating && period * line < 0.01 {
+        // Sem comprimento para repetir: a cor da última parada.
+        let c = g.stops[g.stops.len() - 1].0;
+        g.stops = vec![(c, 0.0), (c, 1.0)];
+        g.repeating = false;
+    } else if g.repeating && from <= 0.0 && from + period >= 1.0 && !radial {
+        // Uma volta só cobre a linha toda (o raio pode acabar antes do canto).
+        g.repeating = false;
+    }
+    if !g.repeating && from < 0.0 {
+        // Paradas antes do começo: a linha começa na cor que há em 0.
+        let c = g.at(0.0);
+        g.stops.retain(|s| s.1 > 0.0);
+        g.stops.insert(0, (c, 0.0));
+    }
+    Some(g)
 }
 
 /// Sombras de `box-shadow` de uma caixa: (externas, internas), já na ordem
@@ -1761,6 +1783,20 @@ fn static_align(s: &ComputedStyle, cs: &ComputedStyle) -> [f32; 2] {
     }
 }
 
+/// As caixas de padding e de conteúdo de uma caixa de borda `rect`.
+fn inner_boxes(s: &ComputedStyle, rect: Rect) -> (Rect, Rect) {
+    let inset = |r: Rect, v: [f32; 4]| {
+        Rect::new(
+            r.x + v[LEFT],
+            r.y + v[TOP],
+            (r.w - v[LEFT] - v[RIGHT]).max(0.0),
+            (r.h - v[TOP] - v[BOTTOM]).max(0.0),
+        )
+    };
+    let pad = inset(rect, s.border_width);
+    (pad, inset(pad, s.padding.map(|p| p.or_zero(rect.w))))
+}
+
 /// `background-size` efetivo de uma imagem: sem medidas próprias, `auto` vale
 /// `contain`.
 fn image_size(pic: &Picture, size: BgSize) -> BgSize {
@@ -1770,24 +1806,11 @@ fn image_size(pic: &Picture, size: BgSize) -> BgSize {
     }
 }
 
-/// Ladrilhos de uma camada de fundo / máscara que tocam `r` (com
-/// `background-size`, `-position` e `-repeat`), no máximo `cap`.
-fn bg_tiles(
-    natural: Option<(f32, f32)>,
-    r: Rect,
-    size: BgSize,
-    pos: [BgPos; 2],
-    repeat: [bool; 2],
-    cap: usize,
-    slack: bool,
-) -> Vec<Rect> {
-    bg_tiles_in(natural, r, r, size, pos, repeat, cap, slack)
-}
-
-/// Como [`bg_tiles`], posicionando em `r` (`background-origin`) e cobrindo
-/// `cover` (`background-clip`).
+/// Ladrilhos de uma camada de fundo ou máscara posicionada em `r`
+/// (`background-origin`) que tocam `cover` (`background-clip`), no máximo
+/// `cap`.
 #[allow(clippy::too_many_arguments)]
-fn bg_tiles_in(
+fn bg_tiles(
     natural: Option<(f32, f32)>,
     r: Rect,
     cover: Rect,
@@ -3096,7 +3119,7 @@ impl<'a> Lay<'a> {
         }
         if saved.own != 0 {
             if let Some(m) = s.mask.as_deref().filter(|m| m.is_active()) {
-                let mask = self.resolve_mask(m, rect).map(Box::new);
+                let mask = self.resolve_mask(m, s, rect).map(Box::new);
                 self.layers[saved.own as usize - 1].l.mask = mask;
             }
             if let Some(cp) = s.ext.as_deref().and_then(|e| e.clip_path.as_deref()) {
@@ -3249,7 +3272,13 @@ impl<'a> Lay<'a> {
     /// `mask-*` resolvido contra a border box `rect` (origem e recorte da
     /// máscara). Imagens ainda não carregadas e camadas `none` ficam de
     /// fora; sem nenhuma camada, sem máscara.
-    fn resolve_mask(&self, m: &MaskSpec, rect: Rect) -> Option<Mask> {
+    fn resolve_mask(&self, m: &MaskSpec, s: &ComputedStyle, rect: Rect) -> Option<Mask> {
+        let (pad, content) = inner_boxes(s, rect);
+        let boxed = |b: BgBox| match b {
+            BgBox::Padding => pad,
+            BgBox::Content => content,
+            BgBox::Border | BgBox::Text => rect,
+        };
         fn nth<T: Copy>(v: &[T], i: usize, def: T) -> T {
             if v.is_empty() {
                 def
@@ -3265,9 +3294,11 @@ impl<'a> Lay<'a> {
             let pos = nth(&m.positions, i, [BgPos::default(); 2]);
             let rep = nth(&m.repeats, i, [true, true]);
             let mut size = size;
+            let area = boxed(nth(&m.origins, i, BgBox::Border));
+            let clip = boxed(nth(&m.clips, i, BgBox::Border));
             let (image, natural) = match img {
                 BgImage::Gradient(g) => {
-                    let (tw, th) = tile_size(None, rect, size);
+                    let (tw, th) = tile_size(None, area, size);
                     let Some(gr) = resolve_gradient(g, Rect::new(0.0, 0.0, tw, th)) else {
                         continue;
                     };
@@ -3296,8 +3327,8 @@ impl<'a> Lay<'a> {
             };
             layers.push(MaskLayer {
                 image,
-                tiles: bg_tiles(natural, rect, size, pos, rep, BG_TILE_CAP, false),
-                clip: rect,
+                tiles: bg_tiles(natural, area, clip, size, pos, rep, BG_TILE_CAP, false),
+                clip,
                 composite: nth(&m.composites, i, Default::default()),
                 luminance: nth(&m.luminance, i, false),
             });
@@ -3313,21 +3344,7 @@ impl<'a> Lay<'a> {
         let mut out = Vec::new();
         let lists = s.bg_lists();
         let n = s.bg_layers.as_ref().map_or(1, |l| l.len().max(1));
-        // Caixas: borda, padding e conteúdo.
-        let bw = s.border_width;
-        let pad = Rect::new(
-            rect.x + bw[LEFT],
-            rect.y + bw[TOP],
-            (rect.w - bw[LEFT] - bw[RIGHT]).max(0.0),
-            (rect.h - bw[TOP] - bw[BOTTOM]).max(0.0),
-        );
-        let p = |i: usize| s.padding[i].or_zero(rect.w);
-        let content = Rect::new(
-            pad.x + p(LEFT),
-            pad.y + p(TOP),
-            (pad.w - p(LEFT) - p(RIGHT)).max(0.0),
-            (pad.h - p(TOP) - p(BOTTOM)).max(0.0),
-        );
+        let (pad, content) = inner_boxes(s, rect);
         let boxed = |b: BgBox| -> (Rect, Radii) {
             let inner = match b {
                 BgBox::Border | BgBox::Text => return (rect, radii),
@@ -3412,7 +3429,7 @@ impl<'a> Lay<'a> {
         };
         match layer {
             BgImage::Gradient(g) => {
-                let tiles = bg_tiles_in(None, area, clip, size, pos, rep, cap, slack);
+                let tiles = bg_tiles(None, area, clip, size, pos, rep, cap, slack);
                 // O degradê é relativo ao ladrilho: resolve uma vez (todos
                 // têm o mesmo tamanho).
                 let gradient = tiles
@@ -3444,7 +3461,7 @@ impl<'a> Lay<'a> {
                     image: pic.image.clone(),
                     alpha: 1.0,
                 };
-                bg_tiles_in(nat, area, clip, size, pos, rep, cap, slack)
+                bg_tiles(nat, area, clip, size, pos, rep, cap, slack)
                     .into_iter()
                     .map(item)
                     .collect()

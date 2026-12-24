@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::computed::*;
+use crate::BgBox;
 use rush_css::{parse_color, Value};
 use rush_gfx::{Color, Line};
 
@@ -995,6 +996,14 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
             _ => return None,
         })
     };
+    let boxed = |v: &Value| -> Option<BgBox> {
+        Some(match v.ident()?.to_ascii_lowercase().as_str() {
+            "border-box" | "border" | "stroke-box" | "view-box" => BgBox::Border,
+            "padding-box" | "padding" => BgBox::Padding,
+            "content-box" | "content" | "fill-box" => BgBox::Content,
+            _ => return None,
+        })
+    };
     if name == "mask" && vals.len() == 1 && vals[0].is_ident("none") {
         s.mask = None;
         return true;
@@ -1025,6 +1034,15 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
         "mask-mode" => per_layer(vals, |l| mode(one(l)?))
             .map(|v| m.luminance = v)
             .is_some(),
+        "mask-clip" => per_layer(vals, |l| {
+            let v = one(l)?;
+            boxed(v).or(v.is_ident("no-clip").then_some(BgBox::Border))
+        })
+        .map(|v| m.clips = v)
+        .is_some(),
+        "mask-origin" => per_layer(vals, |l| boxed(one(l)?))
+            .map(|v| m.origins = v)
+            .is_some(),
         "mask" => {
             // Atalho: cada camada traz imagem, posição / tamanho, repetição,
             // composição e modo; o que falta volta ao inicial.
@@ -1033,6 +1051,8 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
                 let mut image = None;
                 let (mut pos, mut size, mut rep) = (Vec::new(), Vec::new(), Vec::new());
                 let (mut comp, mut lum) = (MaskComposite::Add, false);
+                // Uma caixa vale para a origem e o recorte; duas, um cada.
+                let mut boxes = Vec::new();
                 let mut after_slash = false;
                 for v in layer {
                     if let Some(img) = bg_image(v, mask_style(), c) {
@@ -1043,6 +1063,8 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
                         comp = k;
                     } else if let Some(l) = mode(v) {
                         lum = l;
+                    } else if let Some(b) = boxed(v) {
+                        boxes.push(b);
                     } else if bg_repeat(std::slice::from_ref(v)).is_some() {
                         rep.push(v.clone());
                     } else if after_slash {
@@ -1067,6 +1089,9 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
                 spec.repeats.push(bg_repeat(&rep).unwrap_or([true, true]));
                 spec.composites.push(comp);
                 spec.luminance.push(lum);
+                let origin = boxes.first().copied().unwrap_or_default();
+                spec.origins.push(origin);
+                spec.clips.push(boxes.get(1).copied().unwrap_or(origin));
             }
             *m = spec;
             true

@@ -1181,11 +1181,20 @@ pub enum GradientKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     pub kind: GradientKind,
-    /// Paradas com posição 0..1, em ordem crescente.
+    /// Paradas com posição 0..1, em ordem crescente. Com `repeating` podem
+    /// ficar em qualquer lugar: o trecho entre elas se repete nos dois lados.
     pub stops: Vec<(Color, f32)>,
+    pub repeating: bool,
 }
 
 impl Gradient {
+    /// Primeira parada e comprimento do trecho das paradas.
+    pub fn period(&self) -> (f32, f32) {
+        let first = self.stops.first().map_or(0.0, |s| s.1);
+        let last = self.stops.last().map_or(0.0, |s| s.1);
+        (first, last - first)
+    }
+
     /// Cor no ponto `t` (0..1) da linha do degradê.
     pub fn at(&self, t: f32) -> Color {
         let s = &self.stops;

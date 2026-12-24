@@ -414,6 +414,9 @@ pub struct MaskSpec {
     /// `mask-mode: luminance` (o padrão `match-source` é alfa para
     /// degradês e imagens).
     pub luminance: Vec<bool>,
+    /// `mask-clip` e `mask-origin`.
+    pub clips: Vec<crate::BgBox>,
+    pub origins: Vec<crate::BgBox>,
 }
 
 impl MaskSpec {

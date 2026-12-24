@@ -5,6 +5,7 @@ use rush_style::{compute_styles, StyleContext};
 
 mod canvas;
 mod grid;
+mod pintura;
 mod sticky;
 
 /// Fonte monoespaçada fictícia: cada caractere mede metade do tamanho.

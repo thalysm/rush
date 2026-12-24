@@ -1724,6 +1724,7 @@ fn paint_color(p: &mut Painter, k: &Picker, t: &Tint, r: Rect) {
     let linear = |angle: f32, stops: Vec<(Color, f32)>| Gradient {
         kind: GradientKind::Linear { angle },
         stops,
+        repeating: false,
     };
     for (a, act) in Tint::areas(r) {
         let px = Rect::new(a.x * p.s, a.y * p.s, a.w * p.s, a.h * p.s);

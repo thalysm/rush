@@ -899,6 +899,12 @@ impl<'a, 'e> Ctx<'a, 'e> {
             return;
         }
         let (kind, coords, cm) = match g.kind {
+            // O PDF não tem degradê que se repete.
+            _ if g.repeating => {
+                let b = rect.intersect(&clip);
+                self.raster(std::slice::from_ref(item), b);
+                return;
+            }
             GradientKind::Linear { angle } => {
                 let a = angle.to_radians();
                 let (dx, dy) = (a.sin(), -a.cos());
