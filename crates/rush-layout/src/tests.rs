@@ -2710,6 +2710,61 @@ fn found(html: &str, css: &str, w: f32, q: &str) -> (usize, usize) {
 }
 
 #[test]
+fn closed_details_show_only_the_summary_and_its_triangle() {
+    let texts = |html: &str| -> Vec<(String, f32, f32)> {
+        let t = lay(html, "body { margin: 0 }", 400.0);
+        let items = t.items.iter().filter_map(|d| match d {
+            DisplayItem::Text {
+                x, baseline, text, ..
+            } => Some((text.to_string(), *x, *baseline)),
+            _ => None,
+        });
+        items.collect()
+    };
+    let inner = "<summary>Mais</summary>solto <b>negrito</b><p>par</p></details>";
+    let closed = texts(&format!("<details>{inner}"));
+    let words: Vec<&str> = closed.iter().map(|t| &*t.0).collect();
+    assert_eq!(words, ["▸", "Mais"]);
+    // O texto abre espaço para o triângulo, na mesma linha.
+    assert_eq!((closed[0].1, closed[1].1 > 10.0), (0.0, true), "{closed:?}");
+    assert_eq!(closed[0].2, closed[1].2);
+    let open = texts(&format!("<details open>{inner}"));
+    let words: Vec<&str> = open.iter().map(|t| &*t.0).collect();
+    assert_eq!(words, ["▾", "Mais", "solto", "negrito", "par"]);
+    // Sem marcador, sem espaço.
+    let bare = texts("<details><summary style='list-style: none'>Mais</summary></details>");
+    assert_eq!((bare.len(), bare[0].1), (1, 0.0));
+}
+
+#[test]
+fn an_inside_marker_goes_with_the_text() {
+    let x_of = |css: &str, body: &str, what: &str| {
+        let t = lay(body, css, 400.0);
+        t.items
+            .iter()
+            .find_map(|d| match d {
+                DisplayItem::Text {
+                    x, baseline, text, ..
+                } if &**text == what => Some((*x, *baseline)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{what}"))
+    };
+    let css = "body, ul, p { margin: 0; padding: 0 } ul { list-style-position: inside }";
+    let li = "<ul><li>texto</li></ul>";
+    assert_eq!(x_of(css, li, "•").0, 0.0);
+    assert!(x_of(css, li, "texto").0 > 5.0);
+    // Centralizado, os dois vão juntos.
+    let mid = format!("{css} li {{ text-align: center }}");
+    let gap = x_of(css, li, "texto").0;
+    let (m, t) = (x_of(&mid, li, "•").0, x_of(&mid, li, "texto").0);
+    assert!(m > 100.0 && (t - m - gap).abs() < 0.1);
+    // Antes de um bloco, o marcador tem a linha dele.
+    let p = "<ul><li><p>texto</p></li></ul>";
+    assert!(x_of(css, p, "texto").1 > x_of(css, p, "•").1 + 5.0);
+}
+
+#[test]
 fn find_crosses_elements_and_lines_but_not_blocks() {
     let css = "body, p { margin: 0 } .off { visibility: hidden } .none { display: none }";
     let html = "<p>uma frase <b>partida</b> no meio</p><p>Coração</p>";
