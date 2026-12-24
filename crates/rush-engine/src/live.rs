@@ -27,7 +27,7 @@ use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
 use rush_layout::TagProp;
 use rush_style::anim::{self, AnimValue, KeyframeSet, Prop, Transition};
-use rush_style::registered::{with_animated, Animated};
+use rush_style::registered::{changed, with_animated, Animated};
 use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles, Touch};
 
 use crate::{LayoutTree, Page};
@@ -1806,12 +1806,8 @@ impl Live {
                 next.insert(n, vals);
             }
         }
-        let forced: Vec<NodeId> = next
-            .keys()
-            .chain(self.vars.keys().filter(|n| !next.contains_key(n)))
-            .copied()
-            .filter(|n| next.get(n) != self.vars.get(n) && page.doc.is_connected(*n))
-            .collect();
+        let mut forced = changed(&self.vars, &next);
+        forced.retain(|n| page.doc.is_connected(*n));
         self.vars = Arc::new(next);
         (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
     }

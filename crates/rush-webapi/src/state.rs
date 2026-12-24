@@ -783,6 +783,8 @@ pub(crate) struct State {
     pub icon_changed: bool,
     /// Valores que as animações do motor mostram agora (`set_animated`).
     pub animated: rush_dom::NodeMap<rush_style::anim::Shown>,
+    /// Entre eles, as propriedades personalizadas, que passam pela cascata.
+    pub animated_vars: std::sync::Arc<rush_style::registered::Animated>,
     /// Contextos WebGL (vazio até a página pedir um).
     pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
@@ -985,6 +987,7 @@ impl State {
             canvas_dirty: false,
             icon_changed: false,
             animated: Default::default(),
+            animated_vars: Default::default(),
             workers: HashMap::new(),
             next_worker: 0,
             worker_side: None,

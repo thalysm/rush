@@ -467,3 +467,26 @@ fn zoom_aumenta_a_caixa_e_nao_o_valor_lido() {
         ],
     );
 }
+
+#[test]
+fn propriedade_animada_vale_para_quem_a_usa() {
+    use rush_style::anim::{AnimValue, Prop, Shown};
+    let (mut p, mut w) = page(
+        "<style>#a { --l: 5 } #b { z-index: var(--l) }</style><div id=a><div id=b></div></div>",
+    );
+    let read = "getComputedStyle(b).zIndex";
+    assert_eq!(eval(&mut w, &mut p, read), "5");
+    let mut all = p.doc.descendants(rush_dom::NodeId::ROOT);
+    let a = all.find(|n| p.doc.element(*n).and_then(|e| e.attr("id")) == Some("a"));
+    let a = a.unwrap();
+    let id = Prop::Var(rush_style::registered::VarId::of("--l").unwrap());
+    let now = AnimValue::Tokens(Some(rush_css::parse_value("30").into()));
+    let shown = Shown {
+        animation: None,
+        values: vec![(id, AnimValue::Tokens(None), now)],
+    };
+    w.set_animated([(a, shown)].into_iter().collect());
+    assert_eq!(eval(&mut w, &mut p, read), "30");
+    w.set_animated(Default::default());
+    assert_eq!(eval(&mut w, &mut p, read), "5");
+}

@@ -1533,6 +1533,16 @@ pub struct Shown {
 }
 
 impl Shown {
+    /// As propriedades personalizadas, se alguma está animada.
+    pub fn vars(&self) -> Option<Vec<(VarId, Arc<[Value]>)>> {
+        let var = |(p, _, v): &(Prop, AnimValue, AnimValue)| match (p, v) {
+            (Prop::Var(id), AnimValue::Tokens(Some(v))) => Some((*id, v.clone())),
+            _ => None,
+        };
+        let l: Vec<_> = self.values.iter().filter_map(var).collect();
+        (!l.is_empty()).then_some(l)
+    }
+
     /// Põe em `s` os valores mostrados. Se o script acabou de mudar a
     /// animação ou a propriedade, os valores antigos já não valem.
     pub fn apply(&self, s: &mut ComputedStyle) {

@@ -6,9 +6,12 @@
 //! zero (como um elemento ainda não diagramado), exceto o `<html>`, que
 //! mede a janela.
 
+use std::sync::Arc;
+
 use rush_dom::NodeId;
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
+use rush_style::registered::{changed, with_animated, Animated};
 
 use crate::dom::{arg, num_arg, R};
 use crate::state::{with, BoxRect, BoxScroll, State};
@@ -208,6 +211,8 @@ pub(crate) struct SyncStyles {
     focus: Option<NodeId>,
     /// Contêineres com que os estilos foram calculados.
     containers: Vec<rush_style::ContainerBox>,
+    /// Propriedades personalizadas com valor de animação nos estilos.
+    vars: Arc<Animated>,
     /// Conjuntos de invalidação das folhas (alcance de cada atributo).
     inv: rush_style::Invalidation,
     /// Subárvores já diagramadas que não mudaram.
@@ -417,9 +422,14 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         } else {
             Vec::new()
         };
+        let known = |n: &NodeId| n.index() < doc.len();
+        let mut animated = changed(&c.vars, &s.animated_vars);
+        animated.retain(known);
+        c.vars = s.animated_vars.clone();
         let same_sheets = c.sheets_gen == s.sheets_gen;
         let same_doc = c.doc.1 == doc.journal_pos();
-        if same && same_sheets && same_doc && c.focus == focus && resized.is_empty() {
+        let same_page = same && same_sheets && same_doc && c.focus == focus;
+        if same_page && resized.is_empty() && animated.is_empty() {
             s.sync_styles = Some(c);
             return;
         }
@@ -429,8 +439,8 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             .and_then(|ch| forced_nodes(doc, &c.inv, ch))
             .map(|mut f| {
                 f.extend(resized);
+                f.extend(animated);
                 if c.focus != focus {
-                    let known = |n: &NodeId| n.index() < doc.len();
                     f.extend(rush_style::focus_affected(
                         doc,
                         c.focus.filter(known),
@@ -458,8 +468,9 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         if let Some(forced) = forced {
             c.hidden.clear();
             c.matched.clear();
-            let changed =
-                rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
+            let changed = with_animated(&s.animated_vars, || {
+                rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced)
+            });
             // O layout só esquece o que mudou de estilo, de texto ou de
             // filhos (não todo mundo que foi conferido).
             for ch in doc.changes_since(c.doc.1).into_iter().flatten() {
@@ -473,7 +484,6 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
                 }
             }
             if c.focus != focus {
-                let known = |n: &NodeId| n.index() < doc.len();
                 for n in [c.focus, focus].into_iter().flatten().filter(known) {
                     c.layout_cache.invalidate_node(doc, n);
                 }
@@ -500,7 +510,9 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             old_inv = Some(c.inv);
         }
     }
-    let (styles, memo) = rush_style::compute_styles_memo(doc, &s.sheets, ctx);
+    let (styles, memo) = with_animated(&s.animated_vars, || {
+        rush_style::compute_styles_memo(doc, &s.sheets, ctx)
+    });
     let inv = old_inv.unwrap_or_else(|| rush_style::Invalidation::new(&s.sheets));
     inv.learn(doc);
     s.sync_styles = Some(Box::new(SyncStyles {
@@ -512,6 +524,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         sheets_gen: s.sheets_gen,
         focus,
         containers: rush_style::containers(),
+        vars: s.animated_vars.clone(),
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
@@ -542,6 +555,8 @@ pub(crate) fn seed_styles(s: &mut State, seed: rush_engine::live::StyleSeed) {
         focus: None,
         // Com contêineres, vale a medida do primeiro layout de verdade.
         containers: Vec::new(),
+        // Os estilos são de antes da primeira animação.
+        vars: Default::default(),
         inv: seed.invalidation,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,

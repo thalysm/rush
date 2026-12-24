@@ -172,6 +172,13 @@ impl VarId {
 /// O que as animações mostram agora em cada elemento.
 pub type Animated = NodeMap<Vec<(VarId, Arc<[Value]>)>>;
 
+/// Elementos cujo valor animado não é o mesmo nos dois.
+pub fn changed(a: &Animated, b: &Animated) -> Vec<NodeId> {
+    let gone = a.keys().filter(|n| !b.contains_key(n));
+    let all = b.keys().chain(gone).copied();
+    all.filter(|n| a.get(n) != b.get(n)).collect()
+}
+
 thread_local! {
     static ANIMATED: RefCell<Arc<Animated>> = RefCell::default();
 }

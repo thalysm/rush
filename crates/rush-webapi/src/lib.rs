@@ -753,7 +753,15 @@ impl WebRuntime {
 
     /// Valores animados neste quadro, para o `getComputedStyle`.
     pub fn set_animated(&mut self, animated: rush_dom::NodeMap<rush_style::anim::Shown>) {
-        self.st_mut().animated = animated;
+        let vars: rush_style::registered::Animated = animated
+            .iter()
+            .filter_map(|(n, shown)| Some((*n, shown.vars()?)))
+            .collect();
+        let s = self.st_mut();
+        if *s.animated_vars != vars {
+            s.animated_vars = vars.into();
+        }
+        s.animated = animated;
     }
 
     /// As caixas do último [`WebRuntime::layout`] valem para o documento
