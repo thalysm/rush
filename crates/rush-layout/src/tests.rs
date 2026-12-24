@@ -548,6 +548,25 @@ fn blend_mode_makes_a_layer_and_isolation_alone_does_not() {
     );
 }
 
+/// Sem `viewBox`, uma unidade do desenho é um px CSS, qualquer que seja o
+/// tamanho da caixa (o texto do botão da stripe.com saía pela metade).
+#[test]
+fn svg_without_a_viewbox_uses_css_pixels() {
+    for attrs in ["", "width=30 height=30"] {
+        let t = lay(
+            &format!("<svg {attrs}><rect width=50 height=10 fill=red></rect></svg>"),
+            "body{margin:0} svg{display:block;width:100px;height:20px}",
+            400.0,
+        );
+        let [DisplayItem::Image { image, .. }] = &t.items[..] else {
+            panic!("{:?}", t.items);
+        };
+        let row = |x: u32| image.px[(5 * image.width + x) as usize] >> 24;
+        let edge = image.width / 2;
+        assert_eq!((row(edge - 2), row(edge + 2)), (255, 0), "{attrs}");
+    }
+}
+
 /// SVGs grandes que passam do teto do cache, mas estão na página: o layout
 /// seguinte usa os mesmos pixels em vez de desenhar tudo de novo.
 #[test]

@@ -4542,7 +4542,8 @@ impl<'a> Lay<'a> {
                 );
                 let t = std::time::Instant::now();
                 let image = svg_raster(key, || {
-                    raster_svg(self.doc, self.st, node, pw, ph, c, Some(self.m))
+                    let size = Some((content.w, content.h));
+                    raster_svg(self.doc, self.st, node, pw, ph, size, c, Some(self.m))
                 });
                 self.stats
                     .svg_us
@@ -4629,15 +4630,18 @@ impl<'a> Lay<'a> {
     }
 }
 
-/// Rasteriza um `<svg>` com os estilos da página. `color` é o
+/// Rasteriza um `<svg>` com os estilos da página. `size` é a caixa dele em
+/// px CSS (`None`: o tamanho declarado), `color` é o
 /// `currentColor` a usar (o motor o troca sem refazer a cascata); `m`, as
 /// fontes da página (`None`: as do sistema).
+#[allow(clippy::too_many_arguments)]
 pub fn raster_svg(
     doc: &Document,
     styles: &Styles,
     root: NodeId,
     w: u32,
     h: u32,
+    size: Option<(f32, f32)>,
     color: Color,
     m: Option<&dyn TextMeasurer>,
 ) -> Image {
@@ -4665,7 +4669,7 @@ pub fn raster_svg(
             clip: e.clip_path_url.as_deref(),
         })
     };
-    rush_svg::rasterize_with(doc, root, w, h, color, Some(&css), m)
+    rush_svg::rasterize_with(doc, root, w, h, size, color, Some(&css), m)
 }
 
 /// Hash (FNV-1a) do conteúdo de um `<svg>` inline: tags, atributos, texto e

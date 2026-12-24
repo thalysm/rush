@@ -1084,17 +1084,20 @@ pub fn external_refs(doc: &Document, root: NodeId) -> bool {
 /// Desenha o elemento `<svg>` `root` em `w` × `h` px. `color` é o
 /// `currentColor` herdado do documento.
 pub fn rasterize(doc: &Document, root: NodeId, w: u32, h: u32, color: Color) -> Image {
-    rasterize_with(doc, root, w, h, color, None, None)
+    rasterize_with(doc, root, w, h, None, color, None, None)
 }
 
 /// Como [`rasterize`], com o CSS da página: além dos elementos do desenho, os
 /// ancestrais do `<svg>` contam para o que é herdado (`fill`, `stroke`...), e
-/// com as fontes dela.
+/// com as fontes dela. `size` é o tamanho da caixa em px CSS (`None`: o
+/// declarado no `<svg>`).
+#[allow(clippy::too_many_arguments)]
 pub fn rasterize_with<'a>(
     doc: &'a Document,
     root: NodeId,
     w: u32,
     h: u32,
+    size: Option<(f32, f32)>,
     color: Color,
     css: Option<CssOf<'a>>,
     text: Option<&'a dyn TextMeasurer>,
@@ -1103,7 +1106,7 @@ pub fn rasterize_with<'a>(
     let Some(re) = doc.element(root) else {
         return Image::default();
     };
-    // Sem `viewBox`, as unidades são px CSS do tamanho declarado.
+    // Sem `viewBox`, as unidades são px CSS da caixa.
     let num = |k: &str| {
         at(re, k)
             .filter(|v| !v.contains('%'))
@@ -1121,10 +1124,12 @@ pub fn rasterize_with<'a>(
     let (mut base, view) = ctx.view_box(re, w as f32, h as f32);
     ctx.view = view;
     if at(re, "viewBox").is_none() {
-        let (vw, vh) = (
-            num("width").unwrap_or(w as f32),
-            num("height").unwrap_or(h as f32),
-        );
+        let (vw, vh) = size.unwrap_or_else(|| {
+            (
+                num("width").unwrap_or(w as f32),
+                num("height").unwrap_or(h as f32),
+            )
+        });
         let s = (w as f32 / vw.max(1e-3)).min(h as f32 / vh.max(1e-3));
         base = Mat([s, 0.0, 0.0, s, 0.0, 0.0]);
         ctx.view = (vw, vh);
@@ -1219,7 +1224,7 @@ mod tests {
     fn row(body: &str, y: u32) -> String {
         let doc = rush_html::parse(&format!("<svg viewBox='0 0 40 20'>{body}</svg>"));
         let root = doc.find_element("svg").unwrap();
-        let img = rasterize_with(&doc, root, 40, 20, Color::BLACK, None, Some(&Blocks));
+        let img = rasterize_with(&doc, root, 40, 20, None, Color::BLACK, None, Some(&Blocks));
         let dot = |x| if alpha(&img, x, y) > 128 { '#' } else { '.' };
         (0..40).map(dot).collect::<String>()
     }
@@ -1460,7 +1465,7 @@ mod tests {
                 clip: None,
             })
         };
-        let img = rasterize_with(&doc, root, 10, 10, Color::BLACK, Some(&css), None);
+        let img = rasterize_with(&doc, root, 10, 10, None, Color::BLACK, Some(&css), None);
         assert_eq!(rgb(&img, 2, 5), (0, 255, 0));
         assert_eq!(rgb(&img, 7, 5), (0, 0, 255));
     }

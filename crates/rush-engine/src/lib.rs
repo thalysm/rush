@@ -1645,7 +1645,7 @@ fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
             dark: rush_css::prefers_dark(),
         };
         let styles = compute_styles(&doc, &sheets, &ctx);
-        rush_layout::raster_svg(&doc, &styles, root, pw, ph, Color::BLACK, None)
+        rush_layout::raster_svg(&doc, &styles, root, pw, ph, None, Color::BLACK, None)
     };
     let meet = vb.len() == 4
         && !e

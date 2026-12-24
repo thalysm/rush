@@ -2670,7 +2670,9 @@ impl Live {
                 }
                 continue;
             }
-            if let (Some((svg, drawn)), DisplayItem::Image { image, .. }) = (slot.svg, &mut *it) {
+            if let (Some((svg, drawn)), DisplayItem::Image { image, rect, .. }) =
+                (slot.svg, &mut *it)
+            {
                 // Ícone: rasteriza de novo no mesmo tamanho com a cor nova.
                 let c = shown.color;
                 if c != drawn {
@@ -2680,6 +2682,7 @@ impl Live {
                         svg,
                         image.width,
                         image.height,
+                        Some((rect.w, rect.h)),
                         c,
                         Some(m),
                     ));
