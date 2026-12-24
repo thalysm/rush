@@ -748,6 +748,8 @@ pub struct FontSpec {
     pub families: [u32; 4],
     /// `letter-spacing` em px, somado depois de cada caractere.
     pub letter_spacing: f32,
+    /// `word-spacing` em px, somado a cada espaço.
+    pub word_spacing: f32,
     /// Recursos OpenType, variações e síntese (`font-feature-settings`,
     /// `font-variant-*`, `font-kerning`, `font-variation-settings`,
     /// `font-optical-sizing`, `font-synthesis`), já combinados.
@@ -899,6 +901,7 @@ impl FontSpec {
             weight: 400,
             families: [0; 4],
             letter_spacing: 0.0,
+            word_spacing: 0.0,
             features: FontFeatures::DEFAULT,
         }
     }
@@ -922,6 +925,7 @@ impl FontSpec {
         FontSpec {
             size: self.size * s,
             letter_spacing: self.letter_spacing * s,
+            word_spacing: self.word_spacing * s,
             ..*self
         }
     }

@@ -22,6 +22,7 @@
 
 mod canvas;
 mod control;
+mod decoration;
 pub mod find;
 mod flex;
 mod grid;
@@ -56,7 +57,7 @@ use rush_gfx::{
 use rush_style::{
     Align, BgBox, BgImage, BgPos, BgSize, Clear, ClipPath, ComputedStyle, Display, Fit, Float,
     GradSpec, Justify, Len, ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles,
-    TextAlign, TextTransform, VAlign, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP,
+    TextAlign, TextTransform, VAlign, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, OVERLINE, RIGHT, TOP,
     UNDERLINE,
 };
 

@@ -2179,15 +2179,30 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         ),
         "text-decoration" | "text-decoration-line" => {
             let mut d = 0;
+            let mut deco = crate::ext::Deco::default();
             for v in vals {
                 match v.ident() {
                     Some("underline") => d |= UNDERLINE,
                     Some("line-through") => d |= LINE_THROUGH,
-                    _ => {}
+                    Some("overline") => d |= OVERLINE,
+                    Some("none" | "blink") => {}
+                    _ if name == "text-decoration" && deco.read(v, c) => {}
+                    _ => return false,
                 }
             }
-            if vals.iter().any(|v| v.is_ident("none")) || d != 0 {
-                s.decoration = d;
+            s.decoration = d | (s.decoration & DECORATED);
+            if name == "text-decoration" && s.ext().deco != deco {
+                s.ext_mut().deco = deco;
+            }
+            true
+        }
+        "text-decoration-style" | "text-decoration-color" | "text-decoration-thickness" => {
+            let mut deco = s.ext().deco;
+            if !deco.read(v0, c) {
+                return false;
+            }
+            if s.ext().deco != deco {
+                s.ext_mut().deco = deco;
             }
             true
         }

@@ -613,6 +613,11 @@ pub const HINT_CLIP: [u8; 2] = [1 << 4, 1 << 5];
 
 pub const UNDERLINE: u8 = 1;
 pub const LINE_THROUGH: u8 = 2;
+pub const OVERLINE: u8 = 4;
+/// Algum ancestral tem uma linha de [`DECO_LINES`], que também passa por
+/// baixo do texto de dentro dele.
+pub const DECORATED: u8 = 128;
+pub const DECO_LINES: u8 = UNDERLINE | LINE_THROUGH | OVERLINE;
 
 /// Índices dos lados em arrays de 4 posições.
 pub const TOP: usize = 0;
@@ -909,7 +914,7 @@ impl ComputedStyle {
             text_balance: p.text_balance,
             line_height: p.line_height,
             text_align: p.text_align,
-            decoration: p.decoration,
+            decoration: if p.decoration == 0 { 0 } else { DECORATED },
             white_space: p.white_space,
             text_transform: p.text_transform,
             list_style: p.list_style,
@@ -928,6 +933,7 @@ impl ComputedStyle {
             weight: self.font_weight,
             families: self.families,
             letter_spacing: self.letter_spacing,
+            word_spacing: self.inh.as_ref().map_or(0.0, |i| i.word_spacing),
             features: self.font_variants.features(),
         }
     }

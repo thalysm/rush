@@ -352,10 +352,13 @@ impl<'a> Run<'a> {
         m: &dyn TextMeasurer,
         words: &WordWidths,
         node: NodeId,
+        from: Option<(NodeId, u32)>,
         raw: &'a str,
         s: &'a ComputedStyle,
         ib: u32,
     ) {
+        // Pedaço de outro nó (`::first-letter`): a origem é o nó inteiro.
+        let (node, base) = from.unwrap_or((node, 0));
         let key = (raw.as_ptr(), s as *const ComputedStyle);
         self.known = words.borrow().get(&key).map(|v| (v.clone(), 0));
         self.fresh.clear();
@@ -376,6 +379,12 @@ impl<'a> Run<'a> {
             if let Cow::Owned(shown) = &e.text {
                 e.map = char_map(raw, shown);
             }
+            if base != 0 {
+                if e.map.is_empty() {
+                    e.map.push((0, 0));
+                }
+                e.map.iter_mut().for_each(|m| m.1 += base);
+            }
         }
         if matches!(ws, WhiteSpace::Pre | WhiteSpace::PreWrap) {
             // Tabulações viram espaços até a próxima parada.
@@ -384,7 +393,7 @@ impl<'a> Run<'a> {
                 let tab = s.inh().tab_size.unwrap_or(8.0).max(1.0) as usize;
                 let mut out = String::with_capacity(e.text.len() + 16);
                 let mut col = self.col;
-                let mut map = vec![(0, 0)];
+                let mut map = vec![(0, base)];
                 for (i, c) in e.text.char_indices() {
                     if matches!(c, '\t' | '\r') {
                         map.push((out.len() as u32, e.raw(i as u32)));
@@ -1093,7 +1102,8 @@ impl<'a> Lay<'a> {
             NodeData::Text(t) => {
                 if let Some(s) = doc.parent(node).and_then(|p| self.style(p)) {
                     if s.display != Display::None {
-                        run.text(self.m, &self.word_widths, node, t, s, ib);
+                        let from = self.st.excerpts.get(&node).copied();
+                        run.text(self.m, &self.word_widths, node, from, t, s, ib);
                     }
                 }
                 return;
@@ -1126,6 +1136,13 @@ impl<'a> Lay<'a> {
             }
             return;
         }
+        if &*e.tag == "wbr" {
+            if s.white_space.wraps() {
+                run.opp();
+                run.prev = None;
+            }
+            return;
+        }
         if &*e.tag == "br" {
             run.hard(Tok::Break { node, raw: 0, ib });
             return;
@@ -1137,7 +1154,7 @@ impl<'a> Lay<'a> {
         let outer = run.boxes[ib as usize].s;
         if self.is_replaced(node) && &*e.tag == "img" {
             if let Some(alt) = self.alt_text(node, e, s, avail) {
-                run.text(self.m, &self.word_widths, node, alt, s, ib);
+                run.text(self.m, &self.word_widths, node, None, alt, s, ib);
                 return;
             }
         }
@@ -1314,7 +1331,16 @@ impl<'a> Lay<'a> {
             };
             let (mut frags, mut lw, spaces) = run.build(i, end_tok, 0.0);
             let soft = stop == Stop::Soft;
-            if cs.text_align == TextAlign::Justify && soft && spaces > 0 && avail > lw {
+            let align = if soft {
+                cs.text_align
+            } else {
+                // Última linha, ou a de antes de uma quebra obrigatória.
+                cs.inh().align_last.unwrap_or(match cs.text_align {
+                    TextAlign::Justify => TextAlign::Start,
+                    a => a,
+                })
+            };
+            if align == TextAlign::Justify && spaces > 0 && avail > lw {
                 (frags, lw, _) = run.build(i, end_tok, (avail - lw) / spaces as f32);
             }
             let has_break = matches!(run.toks[end_tok - 1], Tok::Break { .. });
@@ -1357,7 +1383,7 @@ impl<'a> Lay<'a> {
             let h = self.emit_line(
                 &mut run,
                 line,
-                cs,
+                (cs, align),
                 lx + ind,
                 top,
                 avail,
@@ -1636,7 +1662,7 @@ impl<'a> Lay<'a> {
         &mut self,
         run: &mut Run<'a>,
         mut line: Line<'a>,
-        cs: &'a ComputedStyle,
+        (cs, align): (&'a ComputedStyle, TextAlign),
         x: f32,
         y: f32,
         avail: f32,
@@ -1751,7 +1777,7 @@ impl<'a> Lay<'a> {
         }
 
         let rtl = cs.inh().rtl;
-        let off = match cs.text_align {
+        let off = match align {
             // O que não cabe sai pelo lado do fim.
             TextAlign::Start | TextAlign::Justify if rtl => avail - line.w,
             TextAlign::End if !rtl => (avail - line.w).max(0.0),
@@ -1793,7 +1819,7 @@ impl<'a> Lay<'a> {
                 self.paint_inline_box(run, sp, x, base_of);
             }
         }
-        for f in &line.frags {
+        for (i, f) in line.frags.iter().enumerate() {
             let fx = x + f.x;
             match &f.kind {
                 FragKind::Open => {
@@ -1813,7 +1839,13 @@ impl<'a> Lay<'a> {
                             Rect::new(x + sp.x0, base - b.asc, sp.x1 - sp.x0, b.asc + b.desc)
                         });
                     let area = area.translate(b.rel.0, 0.0);
-                    self.emit_text(fx + b.rel.0, base, f.w, text, s, area, f.ib != 0);
+                    // O espaço até o próximo pedaço também é sublinhado.
+                    let w = match line.frags.get(i + 1).filter(|_| !bidi) {
+                        Some(n) if !matches!(n.kind, FragKind::Close) => (n.x - f.x).max(f.w),
+                        _ => f.w,
+                    };
+                    let inner = (f.ib != 0).then_some(area);
+                    self.emit_text(fx + b.rel.0, base, w, text, s, b.node, inner);
                     self.mark_source(fx + b.rel.0, base, text, s, src);
                 }
                 FragKind::Atomic(i) => {
@@ -2000,7 +2032,8 @@ impl<'a> Lay<'a> {
             NodeData::Text(t) => {
                 if let Some(s) = doc.parent(node).and_then(|p| self.style(p)) {
                     if s.display != Display::None {
-                        run.text(self.m, &self.word_widths, node, t, s, ib);
+                        let from = self.st.excerpts.get(&node).copied();
+                        run.text(self.m, &self.word_widths, node, from, t, s, ib);
                     }
                 }
                 return;
@@ -2040,6 +2073,13 @@ impl<'a> Lay<'a> {
             }
             return;
         }
+        if &*e.tag == "wbr" {
+            if s.white_space.wraps() {
+                run.opp();
+                run.prev = None;
+            }
+            return;
+        }
         if &*e.tag == "br" {
             run.hard(Tok::Break { node, raw: 0, ib });
             return;
@@ -2051,7 +2091,7 @@ impl<'a> Lay<'a> {
         let replaced = self.is_replaced(node);
         if replaced && &*e.tag == "img" {
             if let Some(alt) = self.alt_text(node, e, s, f32::INFINITY) {
-                run.text(self.m, &self.word_widths, node, alt, s, ib);
+                run.text(self.m, &self.word_widths, node, None, alt, s, ib);
                 return;
             }
         }
@@ -2152,8 +2192,8 @@ impl<'a> Lay<'a> {
         w: f32,
         text: &str,
         s: &'a ComputedStyle,
-        area: Rect,
-        inline: bool,
+        node: NodeId,
+        area: Option<Rect>,
     ) {
         if !s.visible || text.is_empty() {
             return;
@@ -2167,7 +2207,7 @@ impl<'a> Lay<'a> {
         let fill = s.inh().text_fill_color;
         let fg_tag = tag_of(s, TagProp::Color).filter(|_| fill.is_none());
         let color = fill.unwrap_or(s.color);
-        if inline && s.bg_clip_text() {
+        if let Some(area) = area.filter(|_| s.bg_clip_text()) {
             // Fundo recortado pelos glifos deste pedaço.
             let glyphs = DisplayItem::Text {
                 x,
@@ -2178,6 +2218,15 @@ impl<'a> Lay<'a> {
             };
             let items = self.clip_text_bg(s, area, vec![glyphs], self.key);
             self.items.extend(items);
+        }
+        // Os traços por baixo do texto, e depois dele o que o risca.
+        let lines = if s.decoration == 0 {
+            Vec::new()
+        } else {
+            self.decorators(node, s)
+        };
+        for d in &lines {
+            self.decorate(d, UNDERLINE | OVERLINE, x, baseline, w);
         }
         self.push_tagged(
             DisplayItem::Text {
@@ -2191,20 +2240,8 @@ impl<'a> Lay<'a> {
         );
         self.last_text = self.items.len() - 1;
         self.text_stroke(x, baseline, text, font, s);
-        let thick = (s.font_size / 14.0).max(1.0);
-        for (bit, y) in [
-            (UNDERLINE, baseline + (s.font_size * 0.12).max(1.0)),
-            (LINE_THROUGH, baseline - s.font_size * 0.3),
-        ] {
-            if s.decoration & bit != 0 {
-                self.push_tagged(
-                    DisplayItem::Rect {
-                        rect: Rect::new(x, y, w, thick),
-                        color,
-                    },
-                    fg_tag,
-                );
-            }
+        for d in &lines {
+            self.decorate(d, LINE_THROUGH, x, baseline, w);
         }
     }
 

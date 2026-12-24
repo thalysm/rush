@@ -574,6 +574,7 @@ fn style_of(s: &State, t: Style) -> Option<&ComputedStyle> {
     match t.pseudo? {
         PseudoElement::Before => p.before.as_ref(),
         PseudoElement::After => p.after.as_ref(),
+        PseudoElement::FirstLetter => p.first_letter.as_ref(),
         PseudoElement::Marker => p.marker.as_ref(),
         PseudoElement::Placeholder => p.placeholder.as_ref(),
         PseudoElement::Selection => p.selection.as_ref(),

@@ -7,6 +7,7 @@ mod canvas;
 mod grid;
 mod pintura;
 mod sticky;
+mod texto;
 
 /// Fonte monoespaçada fictícia: cada caractere mede metade do tamanho.
 struct Fixed;
@@ -14,6 +15,7 @@ struct Fixed;
 impl TextMeasurer for Fixed {
     fn advance(&self, text: &str, font: &FontSpec) -> f32 {
         text.chars().count() as f32 * (font.size * 0.5 + font.letter_spacing)
+            + text.matches(' ').count() as f32 * font.word_spacing
     }
 
     fn line_metrics(&self, font: &FontSpec) -> LineMetrics {

@@ -2721,8 +2721,13 @@ impl Live {
                     *color = v;
                 }
                 DisplayItem::Border { colors, .. } => {
-                    changed = *colors != sides;
-                    *colors = sides;
+                    // Um traço pontilhado de `text-decoration` segue `color`.
+                    let next = match slot.prop {
+                        Prop::Color => [v; 4],
+                        _ => sides,
+                    };
+                    changed = *colors != next;
+                    *colors = next;
                 }
                 _ => {}
             }
