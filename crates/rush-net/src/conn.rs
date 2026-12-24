@@ -119,7 +119,19 @@ pub fn drain(io: &mut Io, buf: &mut Vec<u8>, tmp: &mut [u8], max: usize) -> io::
 pub struct ProxyAddr {
     pub host: String,
     pub port: u16,
+    /// `Proxy-Authorization` da sessão, se a pessoa já entrou nele.
+    pub auth: Option<String>,
 }
+
+impl ProxyAddr {
+    pub fn name(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// Começo do erro de um túnel que o proxy só abre com login; depois dele vem
+/// o desafio.
+pub const PROXY_LOGIN: &str = "o proxy pede login: ";
 
 /// O que discar.
 pub struct Dial<'a> {
@@ -382,7 +394,8 @@ fn probe_rejected_cert(d: &Dial, dns: &Dns, sni: &str, why: &str, known: bool) -
     tcp.set_read_timeout(Some(left(limit).ok()?)).ok()?;
     tcp.set_write_timeout(Some(left(limit).ok()?)).ok()?;
     if d.proxy.is_some() {
-        tunnel(&mut tcp, d.host, d.port).ok()?;
+        let auth = d.proxy.and_then(|p| p.auth.as_deref());
+        tunnel(&mut tcp, d.host, d.port, auth).ok()?;
     }
     let tls = connector_with(false, true).ok()?.connect(sni, tcp).ok()?;
     let der = tls.peer_certificate().ok().flatten()?.to_der().ok()?;
@@ -394,9 +407,10 @@ fn probe_rejected_cert(d: &Dial, dns: &Dns, sni: &str, why: &str, known: bool) -
 
 /// `CONNECT host:porta` pelo proxy (só a resposta do proxy é lida, byte a
 /// byte, para não consumir nada do fluxo seguinte).
-fn tunnel(tcp: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
+fn tunnel(tcp: &mut TcpStream, host: &str, port: u16, auth: Option<&str>) -> io::Result<()> {
+    let auth = auth.map_or_else(String::new, |a| format!("Proxy-Authorization: {a}\r\n"));
     let req = format!(
-        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\nUser-Agent: {}\r\n\r\n",
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\nUser-Agent: {}\r\n{auth}\r\n",
         crate::user_agent()
     );
     tcp.write_all(req.as_bytes())?;
@@ -410,6 +424,18 @@ fn tunnel(tcp: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
     }
     let line = String::from_utf8_lossy(&head);
     let status = line.split_whitespace().nth(1).unwrap_or("");
+    if status == "407" {
+        let asks: Vec<&str> = line
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("proxy-authenticate"))
+            .map(|(_, v)| v.trim())
+            .collect();
+        return Err(io::Error::other(format!(
+            "{PROXY_LOGIN}{}",
+            asks.join(", ")
+        )));
+    }
     if status != "200" {
         return Err(io::Error::other(format!(
             "proxy recusou o túnel: {}",
@@ -434,7 +460,8 @@ pub fn dial(d: &Dial, dns: &Dns) -> io::Result<Conn> {
     if d.proxy.is_some() && d.https {
         tcp.set_read_timeout(Some(left(d.deadline)?))?;
         tcp.set_write_timeout(Some(left(d.deadline)?))?;
-        tunnel(&mut tcp, d.host, d.port)?;
+        let auth = d.proxy.and_then(|p| p.auth.as_deref());
+        tunnel(&mut tcp, d.host, d.port, auth)?;
     }
     let t_tcp = t0.elapsed();
     if !d.https {

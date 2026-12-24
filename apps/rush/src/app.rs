@@ -38,6 +38,7 @@ mod badges;
 mod connection;
 mod device;
 mod devtools;
+mod dialogs;
 mod dropin;
 mod field;
 mod fill;
@@ -47,12 +48,14 @@ mod forms;
 mod frames;
 mod fsnote;
 mod ime;
+mod login;
 mod menu;
 mod panels;
 mod picker;
 mod reading;
 mod rescue;
 mod script;
+mod sheet;
 mod shot;
 mod sidebar;
 mod urlbar;
@@ -84,6 +87,12 @@ pub enum UserEvent {
         seq: u64,
         url: String,
         result: Result<host::NavFetch, String>,
+    },
+    /// Uma navegação parou num pedido de login HTTP.
+    Login {
+        tab: TabId,
+        seq: u64,
+        wanted: crate::login::Wanted,
     },
     /// Aviso do histórico, favoritos, downloads ou permissões.
     Notice(crate::notify::Notice),
@@ -228,6 +237,8 @@ pub struct TabContent {
     failed: Option<connection::Failure>,
     /// O que foi preenchido nas páginas do histórico dela.
     forms: forms::Forms,
+    /// Perguntas abertas sobre a página (`alert`, "sair sem salvar?").
+    dialogs: dialogs::Dialogs,
 }
 
 impl TabContent {
@@ -253,6 +264,7 @@ impl TabContent {
             article: false,
             failed: None,
             forms: forms::Forms::default(),
+            dialogs: Default::default(),
         }
     }
 }
@@ -783,6 +795,16 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        // Uma pergunta sobre a página espera resposta: só passa o que solta
+        // um botão ou uma tecla.
+        if self.sheet_shown()
+            && !matches!(
+                event,
+                InputEvent::MouseUp { .. } | InputEvent::KeyUp { .. } | InputEvent::MouseLeave
+            )
+        {
+            return;
+        }
         // Pré-visualização de impressão aberta: a entrada é dela.
         let Some(event) = self.route_print_input(event) else {
             return;
@@ -833,6 +855,15 @@ impl App {
     /// `post`: corpo de um formulário, com o endereço e a origem de quem o
     /// enviou.
     fn navigate_with(&mut self, id: TabId, url: String, push: bool, post: Option<Form>) {
+        let leave = dialogs::Leave::Go {
+            url: url.clone(),
+            push,
+            replace: false,
+            post: post.clone(),
+        };
+        if self.hold_leave(id, leave) {
+            return;
+        }
         crate::navlog::mark(|| format!("navegador: pedida {url}"));
         if self.is_active(id) {
             self.close_shot();
@@ -909,10 +940,14 @@ impl App {
                     downloading = true;
                     send(Ok(f));
                 };
-                let result = match post {
-                    Some((body, from)) => host::fetch_form(&loader, &url, body, from, &mut early),
-                    None => host::fetch_document_or_download(&loader, &url, &mut early),
+                let login = |wanted| {
+                    let _ = proxy.send_event(UserEvent::Login {
+                        tab: id,
+                        seq,
+                        wanted,
+                    });
                 };
+                let result = crate::login::fetch_page(&loader, &url, post, login, &mut early);
                 if !downloading {
                     send(result);
                 }
@@ -1101,6 +1136,7 @@ impl App {
         if self.is_active(id) {
             self.sync_url_text();
         }
+        self.dialogs_new_page(id);
         self.redraw();
     }
 
@@ -1131,6 +1167,9 @@ impl App {
 
     fn close_tab(&mut self, index: usize) {
         let src = self.tabs.iter().nth(index).map(|t| t.id);
+        if src.is_some_and(|id| self.hold_leave(id, dialogs::Leave::Close)) {
+            return;
+        }
         if src.is_some() && self.print.as_ref().map(|p| p.src) == src {
             self.close_print();
         }
@@ -1284,6 +1323,12 @@ impl App {
                 return;
             }
         }
+        if self.hold_leave(id, dialogs::Leave::Traverse(delta)) {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return;
+        };
         if tab.history.go(delta) {
             let url = tab.url().to_string();
             self.navigate_tab(id, url, false);
@@ -1404,6 +1449,7 @@ impl App {
                         c.crashed = Some(reason);
                     }
                 }
+                self.dialogs_gone(id);
                 if active {
                     self.page_valid = false;
                     self.hover_link = None;
@@ -1417,6 +1463,7 @@ impl App {
             HostEvent::Frame(from, ev) => self.on_frame_event(id, active, from, *ev),
             HostEvent::FrameDoc(d) => self.on_frame_doc(id, active, *d),
             HostEvent::Hung(on) => self.on_hung(id, on),
+            HostEvent::Login(w) => self.on_login(id, None, *w),
             HostEvent::VideoFrame { media, image } => {
                 if self.shot_hold_frame(hid, media, &image) {
                     return;
@@ -1732,6 +1779,16 @@ impl App {
                     to_opener,
                 });
             }
+            ToBrowser::Dialog(a) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_dialog(id, hid, a);
+                }
+            }
+            ToBrowser::BeforeUnloadDone { id: ask, block } => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_unload_done(id, hid, ask, block);
+                }
+            }
             // Respondidos pelo `Host` ou só do modo sem janela.
             ToBrowser::Hello { .. }
             | ToBrowser::Fetch { .. }
@@ -1745,6 +1802,7 @@ impl App {
             | ToBrowser::GetStorage { .. }
             | ToBrowser::SetStorage { .. }
             | ToBrowser::Pong(_)
+            | ToBrowser::UnloadGuard { .. }
             | ToBrowser::Panic(_)
             | ToBrowser::Captured { .. }
             | ToBrowser::MediaCommand { .. }
@@ -2649,6 +2707,7 @@ impl App {
             self.full = true;
         }
         self.sync_visibility();
+        self.restore_behind();
         if self.ui_anim.is_sliding() {
             // O cartão está deslizando: a posição muda a cada quadro.
             self.full = true;
@@ -2782,7 +2841,7 @@ impl App {
             p.rrect(card, radius, Color::WHITE);
         }
         // A página: vem pronta do renderer.
-        if self.page_valid && self.crashed().is_none() {
+        if self.page_valid && self.crashed().is_none() && !self.page_covered() {
             raster::blit(
                 &self.page_px,
                 self.page_size.0,
@@ -2859,7 +2918,9 @@ impl App {
 
         if let Some(reason) = content.and_then(|c| c.crashed.as_deref()) {
             self.paint_crash(p, card, reason);
-        } else if let (Some(tab), Some(c), true) = (tab, content, self.page_valid) {
+        } else if let (Some(tab), Some(c), true) =
+            (tab, content, self.page_valid && !self.page_covered())
+        {
             // Barra de rolagem fina, só quando há o que rolar.
             let view_h = card.h / c.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
             if c.page_h > view_h + 0.5 {
@@ -2877,7 +2938,7 @@ impl App {
                 p.c.set_clip(clip);
             }
             self.devtools_paint_paused(p, card);
-        } else if tab.is_some_and(|t| t.loading) {
+        } else if tab.is_some_and(|t| t.loading) && !self.page_covered() {
             let f = FontSpec::new(13.0);
             let msg = "Carregando…";
             let tw = p.measure(msg, f);
@@ -3323,6 +3384,7 @@ impl App {
             self.shot_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
+            self.dialogs_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -3352,6 +3414,7 @@ impl App {
                 url,
                 result,
             } => self.on_fetched(tab, seq, url, result),
+            UserEvent::Login { tab, seq, wanted } => self.on_login(tab, Some(seq), wanted),
             UserEvent::Notice(n) => self.on_notice(n),
             UserEvent::Host { id, ev } => self.on_host(id, ev),
             UserEvent::Print(ev) => self.on_print_event(ev),
@@ -3478,7 +3541,11 @@ impl App {
 impl App {
     /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
     fn on_wheel(&mut self, dy: f32, smooth: bool) {
-        if self.menu_wheel(dy) || self.picker_wheel(dy) || self.fill_wheel(dy) {
+        if self.menu_wheel(dy)
+            || self.picker_wheel(dy)
+            || self.fill_wheel(dy)
+            || self.sheet_wheel(dy)
+        {
             return;
         }
         if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {

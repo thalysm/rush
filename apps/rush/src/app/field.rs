@@ -56,6 +56,17 @@ impl Field {
         }
     }
 
+    /// O mesmo campo com bolinhas no lugar das letras.
+    pub fn masked(&self) -> Field {
+        const DOT: &str = "•";
+        let at = |i: usize| self.text[..i].chars().count() * DOT.len();
+        Field {
+            text: DOT.repeat(self.text.chars().count()),
+            cursor: at(self.cursor),
+            anchor: at(self.anchor),
+        }
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();

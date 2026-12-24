@@ -1356,6 +1356,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("locHref", loc_href, 0),
         ("navigate", navigate, 2),
         ("openTab", open_tab, 3),
+        ("dialog", crate::dialogs::dialog, 3),
+        ("unloadGuard", crate::dialogs::unload_guard, 1),
         ("constant", constant, 2),
         ("windowOp", window_op, 3),
         ("reload", reload, 0),
