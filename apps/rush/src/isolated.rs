@@ -44,6 +44,9 @@ struct Session {
     captured: Option<(u64, u32, u32, Vec<u32>, String)>,
     /// Navegações da aba pedidas por um quadro (ou por formulário).
     top: Vec<String>,
+    /// Resposta da página ao que foi solto nela, e o último ponteiro pedido.
+    dropped: Option<rush_ipc::Verdict>,
+    pointer: String,
     /// O que a página e os quadros deixaram para a janela.
     left: Vec<rush_ipc::Unhandled>,
 }
@@ -73,6 +76,8 @@ impl Session {
             js,
             captured: None,
             top: Vec::new(),
+            dropped: None,
+            pointer: String::new(),
             left: Vec::new(),
         })
     }
@@ -91,6 +96,8 @@ impl Session {
         for e in f(&mut self.tree, &env, &self.host) {
             match e {
                 Effect::Tab(ToBrowser::Unhandled(u)) => self.left.push(u),
+                Effect::Tab(ToBrowser::Cursor(c)) => self.pointer = c,
+                Effect::Dropped(v) => self.dropped = Some(v),
                 Effect::Tab(m) => note_ask(&m),
                 Effect::Ask(hid, m) => {
                     note_ask(&m);
@@ -244,6 +251,11 @@ impl Session {
                 ToBrowser::Frames(m) => {
                     let m = m.clone();
                     self.with_frames(|f, env, root| f.on_root(env, root, m));
+                }
+                ToBrowser::Cursor(c) => self.pointer.clone_from(c),
+                ToBrowser::Drag(m) => {
+                    let m = m.clone();
+                    self.with_frames(|f, _, root| f.on_root_drag(root, m));
                 }
                 _ => {}
             }

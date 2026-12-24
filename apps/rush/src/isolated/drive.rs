@@ -13,10 +13,16 @@
 //! menu X Y             clique com o botão direito; diz o menu pedido
 //! bclick X Y           com o lateral de voltar (`fclick`: o de avançar)
 //! drag X Y X2 Y2       arrasta com o botão esquerdo
+//! down X Y             aperta o botão esquerdo (`up X Y` o solta)
+//! hold TECLA           aperta uma tecla e a deixa (`release TECLA` solta)
+//! drop X Y CAMINHO…    solta arquivos do sistema; diz a resposta da página
+//! pointer              o último ponteiro que a página pediu
 //! wheel DY [DX] [ctrl] [shift]  roda (px CSS)
 //! type TEXTO           digita tecla por tecla
 //! key TECLA            uma tecla (`Tab`, `Shift+Tab`, `Ctrl+z`)
 //! paste TEXTO          cola (`\n` quebra a linha)
+//! pastehtml TEXTO      cola com `text/html`
+//! pasteimg ARQUIVO     cola um PNG
 //! compose TEXTO        texto provisório do IME; `commit TEXTO` o termina
 //! pixel X Y            cor composta no ponto
 //! frames               os quadros da aba (sem medidas)
@@ -134,9 +140,10 @@ impl Drive {
         ) {
             crate::policy::note_activation(self.s.host.id);
         }
-        if let Some(event) = self.s.tree.route(seq, event) {
+        for event in self.s.tree.route(seq, event) {
             self.s.host.send(&ToRenderer::Input { seq, event });
         }
+        self.s.with_frames(|f, _, _| f.drag_effects());
     }
 
     fn key(&mut self, name: &str, text: &str) {
@@ -174,6 +181,39 @@ impl Drive {
             .tree
             .compose(&mut px, w as usize, (0, 0), &self.s.px, w as usize, all);
         px
+    }
+
+    /// Arquivos do sistema passam por cima de `(x, y)` e são soltos ali, como
+    /// a janela faz (`app/pagedrag.rs`).
+    fn drop_files<'a>(
+        &mut self,
+        x: f32,
+        y: f32,
+        paths: impl Iterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let files = crate::app::read_files(paths.map(Into::into).collect());
+        let kinds = files.iter().map(|f| rush_ipc::DragKind {
+            file: true,
+            mime: f.mime.clone(),
+        });
+        let kinds = kinds.collect();
+        self.s.tree.drag_enter(kinds, rush_ipc::Effects::ALL);
+        self.input(InputEvent::MouseMove { x, y });
+        self.run(200)?;
+        self.s.dropped = None;
+        let (button, mods) = (Button::Left, Mods::default());
+        self.input(InputEvent::MouseUp { x, y, button, mods });
+        let end = Instant::now() + crate::frames::PATIENCE;
+        while self.s.dropped.is_none() && Instant::now() < end {
+            self.run(20)?;
+        }
+        let v = self.s.dropped.take();
+        self.out.push_str(&format!("soltou: {v:?}\n"));
+        if matches!(v, Some(rush_ipc::Verdict::Take(_))) {
+            self.s
+                .with_frames(|f, _, root| f.drag_give(root, Vec::new(), files));
+        }
+        Ok(())
     }
 
     fn step(&mut self, line: &str) -> Result<(), String> {
@@ -221,6 +261,44 @@ impl Drive {
                 }
                 let (x, y) = at(1.0);
                 self.input(InputEvent::MouseUp { x, y, button, mods });
+            }
+            "down" | "up" => {
+                let (x, y, button, mods) = (n(0), n(1), Button::Left, Mods::default());
+                self.input(match op {
+                    "down" => InputEvent::MouseDown { x, y, button, mods },
+                    _ => InputEvent::MouseUp { x, y, button, mods },
+                });
+            }
+            "hold" | "release" => {
+                let (key, code) = (rest.to_string(), String::new());
+                let mods = Mods::default();
+                self.input(match op {
+                    "hold" => InputEvent::KeyDown {
+                        key,
+                        code,
+                        text: String::new(),
+                        mods,
+                        repeat: false,
+                    },
+                    _ => InputEvent::KeyUp { key, code, mods },
+                });
+            }
+            "drop" => self.drop_files(n(0), n(1), rest.split_whitespace().skip(2))?,
+            "pointer" => {
+                let p = self.s.pointer.clone();
+                self.out.push_str(&format!("ponteiro: {p}\n"));
+            }
+            "pastehtml" => self.input(InputEvent::PasteClip(Box::new(rush_ipc::Clip {
+                text: "texto".into(),
+                html: Some(rest.into()),
+                image: None,
+            }))),
+            "pasteimg" => {
+                let image = std::fs::read(rest).map_err(|e| format!("{rest}: {e}"))?;
+                self.input(InputEvent::PasteClip(Box::new(rush_ipc::Clip {
+                    image: Some(image),
+                    ..Default::default()
+                })));
             }
             "paste" => self.input(InputEvent::Paste(rest.replace("\\n", "\n"))),
             "compose" | "commit" => self.input(InputEvent::Compose {

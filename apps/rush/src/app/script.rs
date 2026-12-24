@@ -221,15 +221,35 @@ impl App {
                     o.x + (n(0) * self.scale) as i32,
                     o.y + (n(1) * self.scale) as i32,
                 );
+                // `over x y [arq:caminho…]` começa um arrasto de fora;
+                // `drop x y arq:caminho…` ou `drop x y endereço` solta.
+                let paths: Vec<std::path::PathBuf> = words
+                    .iter()
+                    .skip(2)
+                    .filter_map(|w| Some(w.strip_prefix("arq:")?.into()))
+                    .collect();
+                let keys = rush_sys::DropKeys::default();
+                if op == "over" {
+                    if words.len() > 2 {
+                        let ext = |p: &std::path::PathBuf| {
+                            let e = p.extension().unwrap_or_default();
+                            e.to_string_lossy().into_owned()
+                        };
+                        self.on_drop_event(rush_sys::DropEvent::Enter(match paths.is_empty() {
+                            true => rush_sys::Offer::Url,
+                            false => rush_sys::Offer::Files(paths.iter().map(ext).collect()),
+                        }));
+                    }
+                    return self.on_drop_event(rush_sys::DropEvent::Over(x, y, keys));
+                }
                 self.on_drop_event(match words.get(2) {
-                    _ if op == "over" => rush_sys::DropEvent::Over(x, y),
                     None => rush_sys::DropEvent::Leave,
                     Some(u) => {
-                        let what = match u.strip_prefix("arq:") {
-                            Some(p) => rush_sys::Dropped::Files(vec![p.into()]),
-                            None => rush_sys::Dropped::Url((*u).into()),
+                        let what = match paths.is_empty() {
+                            false => rush_sys::Dropped::Files(paths),
+                            true => rush_sys::Dropped::Url((*u).into()),
                         };
-                        rush_sys::DropEvent::Drop(x, y, what)
+                        rush_sys::DropEvent::Drop(x, y, keys, what)
                     }
                 });
             }
@@ -251,6 +271,13 @@ impl App {
         m.set(ModifiersState::ALT, c.alt);
         let old = std::mem::replace(&mut self.mods, m);
         let key = key_of(c);
+        if self.page_dragging() {
+            if let Some(k) = key_name(&key) {
+                self.drag_key_named(k, true);
+            }
+            self.mods = old;
+            return;
+        }
         let find = self.find.typing() && self.find_press(&key, None);
         if !find && !self.picker_key(&key) && !self.fill_key(&key) && !self.shot_key(&key) {
             let action = self.cfg.keymap.lookup(c);

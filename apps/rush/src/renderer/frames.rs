@@ -10,7 +10,7 @@ use rush_gfx::Affine;
 use rush_ipc::frames::{
     FrameContext, FrameIn, FrameInfo, FrameOut, FrameRef, FrameSlot, MAX_SLOTS, ROOT_FRAME,
 };
-use rush_ipc::Wheel;
+use rush_ipc::{DragIn, DragOver, Wheel};
 use rush_webapi::frames::{dest_of, target_of, Dest, FrameSelf};
 
 use super::*;
@@ -401,11 +401,15 @@ impl Renderer {
             InputEvent::MouseMove { x, y }
             | InputEvent::Click { x, y, .. }
             | InputEvent::MouseDown { x, y, .. }
-            | InputEvent::MouseUp { x, y, .. } => Some((*x, *y)),
+            | InputEvent::MouseUp { x, y, .. }
+            | InputEvent::Drag(DragIn::Over(DragOver { x, y, .. })) => Some((*x, *y)),
             InputEvent::Wheel(_) => self.mouse,
             _ => return false,
         };
         let down = matches!(ev, InputEvent::MouseDown { .. });
+        // Num arrasto o botão já não segura o ponteiro nesta página.
+        let drag = matches!(ev, InputEvent::Drag(_));
+        self.frames.held &= !drag;
         let own = (self.frames.held && !down)
             || self.devtools.inspecting
             || self.devtools.swallow
@@ -424,6 +428,10 @@ impl Renderer {
         let Some(n) = hit else {
             return false;
         };
+        if drag {
+            self.drag_out();
+            return true;
+        }
         if let (InputEvent::MouseMove { x, y }, true) = (ev, entered) {
             // A página vê o ponteiro chegar ao elemento, e mais nada.
             self.mouse = Some((*x, *y));

@@ -28,12 +28,18 @@ use rush_ipc::frames::{
     Allowed, FocusMove, FrameContext, FrameIn, FrameInfo, FrameMessage, FrameOut, FrameRef,
     FrameSlot, FrameSource, PostBody, ROOT_FRAME,
 };
-use rush_ipc::{Disposition, IRect, InputEvent, PermissionKind, ToBrowser, ToRenderer, Viewport};
+use rush_ipc::{
+    Button, Disposition, DragIn, DragOver, IRect, InputEvent, PermissionKind, ToBrowser,
+    ToRenderer, Viewport,
+};
 
 use crate::adblock;
 use crate::host::{self, site_of, FrameLock, Host, HostEvent, NavFetch, Sink};
 use crate::internal::AppLoader;
 use crate::policy;
+
+mod drag;
+pub use drag::PATIENCE;
 
 /// Quadros vivos por aba (contando os aninhados) e fundura da árvore.
 /// Passando disso o quadro fica vazio, com o `load` disparado.
@@ -86,6 +92,10 @@ pub enum Effect {
     Audio,
     /// Um processo de quadro acabou.
     HostGone(u64),
+    /// Mudou o que se vê de um arrasto (ou ele acabou).
+    Drag,
+    /// O que veio de outro programa foi solto na página, que respondeu isto.
+    Dropped(rush_ipc::Verdict),
 }
 
 /// Um `<video>` dentro de um quadro (ver `ShownVideo` da janela).
@@ -177,6 +187,7 @@ pub struct Frames {
     focus: u32,
     hover: u32,
     capture: Option<u32>,
+    carry: drag::Carry,
 }
 
 impl Default for Frames {
@@ -198,6 +209,7 @@ impl Default for Frames {
             focus: ROOT_FRAME,
             hover: ROOT_FRAME,
             capture: None,
+            carry: drag::Carry::default(),
         }
     }
 }
@@ -481,7 +493,8 @@ fn event_at(ev: &InputEvent, nx: f32, ny: f32) -> InputEvent {
         InputEvent::MouseMove { x, y }
         | InputEvent::Click { x, y, .. }
         | InputEvent::MouseDown { x, y, .. }
-        | InputEvent::MouseUp { x, y, .. } => (*x, *y) = (nx, ny),
+        | InputEvent::MouseUp { x, y, .. }
+        | InputEvent::Drag(DragIn::Over(DragOver { x, y, .. })) => (*x, *y) = (nx, ny),
         _ => {}
     }
     ev
@@ -492,7 +505,8 @@ fn point_of(ev: &InputEvent) -> Option<(f32, f32)> {
         InputEvent::MouseMove { x, y }
         | InputEvent::Click { x, y, .. }
         | InputEvent::MouseDown { x, y, .. }
-        | InputEvent::MouseUp { x, y, .. } => Some((*x, *y)),
+        | InputEvent::MouseUp { x, y, .. }
+        | InputEvent::Drag(DragIn::Over(DragOver { x, y, .. })) => Some((*x, *y)),
         _ => None,
     }
 }
@@ -721,6 +735,7 @@ impl Frames {
             self.remove(c, out);
         }
         self.touch(id);
+        self.drag_gone(id);
         if let Some(n) = self.nodes.remove(&id) {
             if let Some(h) = &n.host {
                 out.push(Effect::HostGone(h.id));
@@ -979,6 +994,7 @@ impl Frames {
     /// O bloqueador recusou o documento do quadro: ele fica vazio e
     /// transparente, e para a página ele carregou.
     fn vacate(&mut self, root: &Host, id: u32, url: &str, out: &mut Vec<Effect>) {
+        self.drag_gone(id);
         for c in self.children(id) {
             self.remove(c, out);
         }
@@ -1124,6 +1140,7 @@ impl Frames {
         for c in self.children(id) {
             self.remove(c, out);
         }
+        self.drag_gone(id);
         let ancestors = self
             .ancestors(id)
             .into_iter()
@@ -1601,6 +1618,7 @@ impl Frames {
         }
         match m {
             ToBrowser::Frames(f) => return self.on_out(env, root, id, f),
+            ToBrowser::Drag(d) => self.on_drag(root, id, d, &mut out),
             ToBrowser::Committed { nav, .. } => {
                 if let Some(n) = self.nodes.get_mut(&id) {
                     if n.nav == nav || !n.doc.live {
@@ -2003,9 +2021,25 @@ impl Frames {
         }
     }
 
-    /// Uma entrada da aba (px CSS da página de cima). `Some`: vai para a
-    /// página de cima com o número `seq`; `None`: já foi para um quadro.
-    pub fn route(&mut self, seq: u64, event: InputEvent) -> Option<InputEvent> {
+    /// Uma entrada da aba (px CSS da página de cima). Devolve o que vai para
+    /// a página de cima com o número `seq`; nada: já foi para um quadro.
+    pub fn route(&mut self, seq: u64, event: InputEvent) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        if !self.drag_input(seq, &event, &mut out) {
+            out.extend(self.route_plain(seq, event));
+        }
+        out
+    }
+
+    /// Guarda a entrada até a página de cima dizer quem está embaixo dela.
+    fn wait_target(&mut self, seq: u64, event: &InputEvent) {
+        self.root_pending.push_back((seq, event.clone()));
+        if self.root_pending.len() > MAX_PENDING {
+            self.root_pending.pop_front();
+        }
+    }
+
+    fn route_plain(&mut self, seq: u64, event: InputEvent) -> Option<InputEvent> {
         if self.nodes.is_empty() {
             return Some(event);
         }
@@ -2033,10 +2067,7 @@ impl Frames {
             }
             InputEvent::ScrollTo(_) => Some(event),
             e if is_pointer(e) => {
-                self.root_pending.push_back((seq, event.clone()));
-                if self.root_pending.len() > MAX_PENDING {
-                    self.root_pending.pop_front();
-                }
+                self.wait_target(seq, &event);
                 Some(event)
             }
             _ if self.focus != ROOT_FRAME => {
@@ -2063,7 +2094,7 @@ impl Frames {
         while queue.front().is_some_and(|(s, _)| *s <= seq) {
             found = queue.pop_front().filter(|(s, _)| *s == seq);
         }
-        let Some((_, event)) = found else { return };
+        let Some((_, mut event)) = found else { return };
         let to = match node {
             0 => from,
             n => match self.child(from, n) {
@@ -2071,11 +2102,22 @@ impl Frames {
                 None => return,
             },
         };
-        if !matches!(event, InputEvent::Wheel(_)) || to != from {
+        if let InputEvent::Drag(DragIn::Over(o)) = &mut event {
+            if !self.drag_down(to, o) {
+                return;
+            }
+        } else if !matches!(event, InputEvent::Wheel(_)) || to != from {
             self.set_hover(to, out);
         }
         if matches!(event, InputEvent::MouseDown { .. }) {
             self.set_focus(root, to);
+        }
+        if let InputEvent::MouseDown {
+            button: Button::Left,
+            ..
+        } = event
+        {
+            self.drag_press(to);
         }
         if to == from {
             return;

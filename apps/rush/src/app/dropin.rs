@@ -1,6 +1,9 @@
 //! Links, arquivos e textos arrastados de outros programas para a janela.
-//! Na barra de endereço abrem na aba atual; no resto, em abas novas. O
+//! A página embaixo do ponteiro responde antes (`pagedrag.rs`). O que ela não
+//! quer abre: na barra de endereço, na aba atual; no resto, em abas novas. O
 //! sistema entrega pelo [`rush_sys::DropTarget`] de cada janela.
+
+use std::path::Path;
 
 use rush_gfx::Rect;
 use rush_sys::{DropEvent, Dropped};
@@ -34,13 +37,28 @@ pub(super) fn file_url(p: &std::path::Path) -> String {
     o
 }
 
+/// Atalho da internet (`.url`): o endereço que ele guarda.
+fn internet_shortcut(p: &Path) -> Option<String> {
+    let is = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("url"));
+    if !is || std::fs::metadata(p).ok()?.len() > 64 * 1024 {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&std::fs::read(p).ok()?).into_owned();
+    s.lines()
+        .find_map(|l| l.trim().strip_prefix("URL="))
+        .map(str::to_string)
+}
+
 impl App {
     /// Endereços do que foi solto. Um texto que não é endereço só vale na
     /// barra ou na lista de abas (`search`), como busca.
     fn dropped_urls(&self, d: Dropped, search: bool) -> Vec<String> {
         let mut urls: Vec<String> = match d {
             Dropped::Url(u) => vec![u],
-            Dropped::Files(f) => f.iter().map(|p| file_url(p)).collect(),
+            Dropped::Files(f) => f
+                .iter()
+                .map(|p| internet_shortcut(p).unwrap_or_else(|| file_url(p)))
+                .collect(),
             Dropped::Text(t) => {
                 let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
                 if lines.iter().all(|l| !self.is_search(l)) {
@@ -62,50 +80,45 @@ impl App {
 
     pub(super) fn on_drop_event(&mut self, ev: DropEvent) {
         match ev {
-            DropEvent::Over(x, y) => {
-                let at = self.screen_to_logical(x, y);
-                if at != self.drop_at {
-                    self.drop_at = at;
-                    self.redraw();
-                }
-            }
-            DropEvent::Leave => {
-                self.drop_at = None;
-                self.redraw();
-            }
-            DropEvent::Drop(x, y, what) => {
-                self.drop_at = None;
-                self.redraw();
-                let Some((x, y)) = self.screen_to_logical(x, y) else {
-                    return;
-                };
-                let g = self.geom();
-                let bar = g.panel.is_some() && g.url.contains(x, y);
-                let list = !bar && g.panel.is_some_and(|p| p.contains(x, y));
-                let mut urls = self.dropped_urls(what, bar || list).into_iter();
-                if bar {
-                    if let Some(u) = urls.next() {
-                        self.blur_url();
-                        self.navigate(u);
-                    }
-                }
-                let mut first = !bar;
-                for u in urls {
-                    if first {
-                        self.new_tab(&u, false);
-                    } else {
-                        self.new_background_tab(u);
-                    }
-                    first = false;
-                }
-                self.bring_to_front();
+            DropEvent::Enter(o) => self.drop_entered(o),
+            DropEvent::Over(x, y, keys) => self.drop_over(self.screen_to_logical(x, y), keys),
+            DropEvent::Leave => self.drop_left(),
+            DropEvent::Drop(x, y, keys, what) => {
+                self.drop_landed(self.screen_to_logical(x, y), keys, what);
             }
         }
     }
 
+    /// Abre o que foi solto em `at` e a página não quis: na barra de
+    /// endereço, na aba atual; no resto, em abas novas.
+    pub(super) fn open_dropped(&mut self, what: Dropped, (x, y): (f32, f32)) {
+        let g = self.geom();
+        let bar = g.panel.is_some() && g.url.contains(x, y);
+        let list = !bar && g.panel.is_some_and(|p| p.contains(x, y));
+        let mut urls = self.dropped_urls(what, bar || list).into_iter();
+        if bar {
+            if let Some(u) = urls.next() {
+                self.blur_url();
+                self.navigate(u);
+            }
+        }
+        let mut first = !bar;
+        for u in urls {
+            if first {
+                self.new_tab(&u, false);
+            } else {
+                self.new_background_tab(u);
+            }
+            first = false;
+        }
+        self.bring_to_front();
+    }
+
     /// Onde vai cair: a barra acesa, ou o contorno do cartão com o aviso.
     pub(super) fn paint_drop_hint(&self, p: &mut Painter) {
-        let Some((x, y)) = self.drop_at else { return };
+        let Some((x, y)) = self.drop_at.filter(|_| self.drop_opens()) else {
+            return;
+        };
         let th = self.cfg.theme;
         let g = self.geom();
         if g.panel.is_some() && g.url.contains(x, y) {
