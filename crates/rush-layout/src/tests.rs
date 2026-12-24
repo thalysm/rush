@@ -548,6 +548,30 @@ fn blend_mode_makes_a_layer_and_isolation_alone_does_not() {
     );
 }
 
+/// SVGs grandes que passam do teto do cache, mas estão na página: o layout
+/// seguinte usa os mesmos pixels em vez de desenhar tudo de novo.
+#[test]
+fn shown_svgs_stay_in_the_cache() {
+    let svgs: String = (0..6)
+        .map(|i| {
+            format!(
+                "<svg width=900 height=700><rect x={i} width=90 height=50 fill=red></rect></svg>"
+            )
+        })
+        .collect();
+    let (first, second) = (lay(&svgs, "", 1000.0), lay(&svgs, "", 1000.0));
+    let pixels = |t: &LayoutTree| -> Vec<std::sync::Arc<rush_gfx::Image>> {
+        let img = |it: &DisplayItem| match it {
+            DisplayItem::Image { image, .. } => Some(image.clone()),
+            _ => None,
+        };
+        t.items.iter().filter_map(img).collect()
+    };
+    let (a, b) = (pixels(&first), pixels(&second));
+    assert_eq!(a.len(), 6);
+    assert!(a.iter().zip(&b).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)));
+}
+
 #[test]
 fn floats_shorten_lines_and_stack() {
     // Linhas de 16px; o flutuante de 40px encurta as três primeiras.

@@ -4756,7 +4756,8 @@ fn svg_hash(doc: &Document, styles: &Styles, root: NodeId, m: &dyn TextMeasurer)
     h
 }
 
-/// Teto de memória do cache de SVGs rasterizados (por thread).
+/// Teto de memória do cache de SVGs rasterizados (por thread), sem contar os
+/// que uma página está mostrando.
 const SVG_CACHE_BYTES: usize = 8 << 20;
 
 /// Chave do cache de SVGs: (conteúdo, largura, altura, cor).
@@ -4778,8 +4779,12 @@ fn svg_raster(key: SvgKey, make: impl FnOnce() -> Image) -> Arc<Image> {
     SVG_CACHE.with(|c| {
         let (map, bytes) = &mut *c.borrow_mut();
         if *bytes + img.bytes() > SVG_CACHE_BYTES {
-            map.clear();
-            *bytes = 0;
+            // Os que a lista de pintura segura já ocupam a memória: soltar
+            // daqui só obrigaria o próximo layout a desenhar todos de novo
+            // (as máscaras grandes da linear.app custavam segundos por
+            // layout).
+            map.retain(|_, i| Arc::strong_count(i) > 1);
+            *bytes = map.values().map(|i| i.bytes()).sum();
         }
         *bytes += img.bytes();
         map.insert(key, img.clone());
