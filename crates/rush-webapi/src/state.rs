@@ -637,6 +637,7 @@ pub(crate) struct State {
     pub stuck: std::cell::RefCell<crate::geom::StuckAt>,
     pub spills: Spills,
     pub grids: rush_layout::Grids,
+    pub motion: crate::motion::Motion,
     /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
     pub box_scroll_requests: rush_dom::NodeMap<[f32; 2]>,
     /// Caixas que rolaram e ainda não receberam o evento `scroll`.
@@ -914,6 +915,7 @@ impl State {
             stuck: Default::default(),
             spills: Default::default(),
             grids: Default::default(),
+            motion: Default::default(),
             box_scroll_requests: rush_dom::NodeMap::default(),
             box_scrolled: Vec::new(),
             dark: false,

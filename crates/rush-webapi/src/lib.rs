@@ -44,6 +44,7 @@ mod importmap;
 mod keyfmt;
 mod mo;
 mod modules;
+mod motion;
 mod mse;
 mod net;
 mod nodes;
@@ -595,15 +596,20 @@ impl WebRuntime {
     /// houver tempo). No máximo um a cada [`FRAME_MS`] do relógio da página.
     pub fn run_animation_frame(&mut self, page: &mut Page) {
         let s = self.st();
-        if s.raf.is_empty() && s.idle.is_empty() {
+        let now = s.now();
+        let moves = s.motion.wake(now).is_some_and(|t| t <= now);
+        if s.raf.is_empty() && s.idle.is_empty() && !moves {
             return;
         }
-        let now = s.now();
         if now - s.last_frame < s.frame_ms - 0.5 {
             return;
         }
         self.st_mut().last_frame = now;
         self.inside(page, |rt| {
+            if moves {
+                motion::step(rt);
+                checkpoint(rt);
+            }
             let (cbs, now) = with(|s| {
                 s.stats.frames += 1;
                 (std::mem::take(&mut s.raf), s.now())
@@ -642,7 +648,8 @@ impl WebRuntime {
     /// Há `requestAnimationFrame` esperando quadro (ver
     /// [`WebRuntime::next_wake_time`] para quando).
     pub fn wants_frame(&self) -> bool {
-        !self.st().raf.is_empty() || !self.st().idle.is_empty()
+        let s = self.st();
+        !s.raf.is_empty() || !s.idle.is_empty() || s.motion.gliding()
     }
 
     /// Quando há trabalho (relógio da página, ms): já (`now`) se há
@@ -660,9 +667,12 @@ impl WebRuntime {
             .filter(|k| s.timers.map.contains_key(&k.0 .2))
             .map(|k| k.0 .0 as f64 / 1000.0)
             .reduce(f64::min);
+        let frame = now.max(s.last_frame + s.frame_ms - 0.5);
         if !s.raf.is_empty() || !s.idle.is_empty() {
-            let frame = now.max(s.last_frame + s.frame_ms - 0.5);
             t = Some(t.map_or(frame, |x| x.min(frame)));
+        }
+        if let Some(m) = s.motion.wake(frame) {
+            t = Some(t.map_or(m, |x| x.min(m)));
         }
         for m in s.media.values() {
             if !m.paused && !m.has_external_engine {
@@ -987,6 +997,11 @@ impl WebRuntime {
         }
         self.st_mut().scroll = (x, y);
         self.inside(page, |rt| {
+            with(|s| {
+                if let Some(root) = s.doc.document_element() {
+                    motion::note(s, root);
+                }
+            });
             dom::call_hook(rt, "scrolled", &[]);
             checkpoint(rt);
         });
@@ -1000,6 +1015,7 @@ impl WebRuntime {
         }
         self.inside(page, |rt| {
             for n in nodes {
+                with(|s| motion::note(s, n));
                 let t = wrap::wrap(rt, n);
                 dom::call_hook(rt, "boxScrolled", &[t]);
             }
@@ -1713,7 +1729,9 @@ impl WebRuntime {
     /// Rola até o `#fragmento` do endereço (documento que acabou de abrir).
     /// `false` se o elemento ainda não existe.
     pub fn to_fragment(&mut self, page: &mut Page) -> bool {
-        self.inside(page, |_| with(geom::to_fragment))
+        self.inside(page, |_| {
+            with(|s| geom::to_fragment(s, motion::Behavior::Instant))
+        })
     }
 
     /// URL atual do documento.

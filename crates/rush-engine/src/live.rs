@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
-use rush_layout::TagProp;
+use rush_layout::{snap, TagProp};
 use rush_style::anim::{self, AnimValue, KeyframeSet, Prop, Transition};
 use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles, Touch};
 
@@ -1840,68 +1840,28 @@ impl Live {
         }
     }
 
-    /// Rolagem do ponto de encaixe: com `mandatory`, o próximo no sentido da
-    /// rolagem; com `proximity`, o mais perto, se estiver perto.
+    /// Onde a caixa que a roda deixou em `w` encaixa.
     fn snap_target(&self, doc: &Document, w: SnapWait) -> Option<[f32; 2]> {
         let sc = self.tree.scrolls.iter().find(|s| s.node == w.node)?;
-        let props = &self.base.get(w.node)?.ext().scroll;
-        let snaps = |n: NodeId| {
-            let s = self.base.get(n);
-            s.is_some_and(|s| s.ext().scroll.snap_axes != [false; 2])
+        let port = snap::Port {
+            node: w.node,
+            style: self.base.get(w.node)?,
+            rect: sc.rect,
+            scroll: sc.scroll,
+            max: sc.max,
         };
-        let mut points: [Vec<f32>; 2] = Default::default();
-        for n in doc.descendants(w.node) {
-            let Some(s) = self.base.get(n) else { continue };
-            let align = s.ext().scroll.snap_align;
-            if align == [Snap::None; 2] {
-                continue;
-            }
-            // Vale o contêiner de encaixe mais próximo.
-            let mut up = std::iter::successors(doc.parent(n), |&p| doc.parent(p));
-            if up.find(|&a| snaps(a)) != Some(w.node) {
-                continue;
-            }
-            let Some(a) = self.anchors.get(&n) else {
-                continue;
-            };
-            let [pt, pr, pb, pl] = props.padding;
-            let axes = [
-                (a.rect.x - sc.rect.x, a.rect.w, sc.rect.w, pl, pr),
-                (a.rect.y - sc.rect.y, a.rect.h, sc.rect.h, pt, pb),
-            ];
-            for (i, (at, size, port, before, after)) in axes.into_iter().enumerate() {
-                let p = match align[i] {
-                    Snap::None => continue,
-                    Snap::Start => at - before,
-                    Snap::Center => at + size / 2.0 - (before + port - after) / 2.0,
-                    Snap::End => at + size - (port - after),
-                };
-                points[i].push((p + sc.scroll[i]).clamp(0.0, sc.max[i]));
-            }
-        }
-        let mut to = sc.scroll;
-        for i in 0..2 {
-            if !props.snap_axes[i] {
-                continue;
-            }
-            let cur = sc.scroll[i];
-            let near = |ahead: bool| {
-                points[i]
-                    .iter()
-                    .copied()
-                    .filter(|p| !ahead || (p - cur) * w.dir[i] >= -0.5)
-                    .min_by(|a, b| (a - cur).abs().total_cmp(&(b - cur).abs()))
-            };
-            let best = if props.snap_mandatory {
-                near(w.dir[i] != 0.0).or_else(|| near(false))
-            } else {
-                let port = if i == 0 { sc.rect.w } else { sc.rect.h };
-                near(false).filter(|p| (p - cur).abs() <= port * 0.3)
-            };
-            to[i] = best.unwrap_or(cur);
-        }
-        let moved = (0..2).any(|i| (to[i] - sc.scroll[i]).abs() > 0.5);
-        moved.then_some(to)
+        let ahead = snap::Ahead {
+            from: sc.scroll,
+            dir: w.dir,
+        };
+        snap::rest(
+            doc,
+            &port,
+            sc.scroll,
+            Some(&ahead),
+            &|n| self.base.get(n),
+            &|n| self.anchors.get(&n).map(|a| a.rect),
+        )
     }
 
     /// Os elementos presos na rolagem, para saber onde aparecem.

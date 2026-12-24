@@ -143,6 +143,8 @@ pub struct ScrollProps {
     pub scrollbar_width: u8,
     /// `scrollbar-color`: (polegar, trilho).
     pub scrollbar_color: Option<(Color, Color)>,
+    /// `scroll-margin` (topo, direita, base, esquerda) em px.
+    pub margin: [f32; 4],
     /// `scroll-padding` (topo, direita, base, esquerda) em px.
     pub padding: [f32; 4],
 }
@@ -825,6 +827,24 @@ fn outline_style(o: &mut Outline, k: &str) -> bool {
     true
 }
 
+/// Os lados (na ordem dos valores) de `scroll-margin*` (`true`) ou
+/// `scroll-padding*`.
+fn scroll_sides(name: &str) -> Option<(bool, &'static [usize])> {
+    let margin = name.strip_prefix("scroll-margin");
+    let rest = margin.or_else(|| name.strip_prefix("scroll-padding"))?;
+    let sides: &[usize] = match rest {
+        "" => &[0, 1, 2, 3],
+        "-top" | "-block-start" => &[0],
+        "-right" | "-inline-end" => &[1],
+        "-bottom" | "-block-end" => &[2],
+        "-left" | "-inline-start" => &[3],
+        "-block" => &[0, 2],
+        "-inline" => &[3, 1],
+        _ => return None,
+    };
+    Some((margin.is_some(), sides))
+}
+
 fn snap(k: &str) -> Option<Snap> {
     Some(match k {
         "none" => Snap::None,
@@ -929,6 +949,19 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "will-change" => set_hints(s, 0b11, src.ext().hints & 0b11),
         "contain" => set_hints(s, 0b100, src.ext().hints & 0b100),
         "overscroll-behavior" => ext!(scroll.overscroll_contain),
+        n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
+            let Some((margin, sides)) = scroll_sides(n) else {
+                return false;
+            };
+            for &i in sides {
+                let (from, old) = (&src.ext().scroll, &s.ext().scroll);
+                if margin && from.margin[i] != old.margin[i] {
+                    s.ext_mut().scroll.margin[i] = from.margin[i];
+                } else if !margin && from.padding[i] != old.padding[i] {
+                    s.ext_mut().scroll.padding[i] = from.padding[i];
+                }
+            }
+        }
         "scrollbar-width" => ext!(scroll.scrollbar_width),
         "scrollbar-color" => ext!(scroll.scrollbar_color),
         "text-overflow" => ext!(text_overflow_ellipsis),
@@ -1482,14 +1515,35 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             }
             true
         }
-        "scroll-padding" | "scroll-padding-top" | "scroll-padding-block-start" => {
-            let Some(p) = px(v0, c) else {
-                return Some(true);
+        n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
+            let Some((margin, sides)) = scroll_sides(n) else {
+                return None;
             };
-            if name == "scroll-padding" {
-                s.ext_mut().scroll.padding = [p; 4];
-            } else if p != s.ext().scroll.padding[0] {
-                s.ext_mut().scroll.padding[0] = p;
+            let read = |v: &Value| {
+                if v.is_ident("auto") {
+                    Some(0.0)
+                } else {
+                    px(v, c)
+                }
+            };
+            let given: Option<Vec<f32>> = vals.iter().map(read).collect();
+            let Some(given) = given.filter(|g| !g.is_empty() && g.len() <= sides.len()) else {
+                return Some(false);
+            };
+            let old = &s.ext().scroll;
+            let mut to = if margin { old.margin } else { old.padding };
+            for (i, &side) in sides.iter().enumerate() {
+                // O lado sem valor repete o oposto, e o segundo, o primeiro.
+                let v = given.get(i).or_else(|| given.get(i.wrapping_sub(2)));
+                to[side] = *v.unwrap_or(&given[0]);
+            }
+            if to != (if margin { old.margin } else { old.padding }) {
+                let sc = &mut s.ext_mut().scroll;
+                *(if margin {
+                    &mut sc.margin
+                } else {
+                    &mut sc.padding
+                }) = to;
             }
             true
         }

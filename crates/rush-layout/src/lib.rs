@@ -31,6 +31,7 @@ mod intrinsic;
 mod multicol;
 pub mod pins;
 pub mod selection;
+pub mod snap;
 pub mod sticky;
 mod table;
 

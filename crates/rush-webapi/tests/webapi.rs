@@ -1874,3 +1874,87 @@ fn grid_template_is_resolved_to_used_tracks() {
     assert_eq!(get("c", cols), "1fr 2fr");
     assert_eq!(get("d", cols), "none");
 }
+
+#[test]
+fn smooth_scrolling_moves_a_frame_at_a_time() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0;height:3000px} #c{width:100px;height:100px;overflow:auto;scroll-behavior:smooth}
+         #c div{height:1000px}</style><div id=c><div></div></div>
+         <script>var c = document.getElementById('c'), log = [], ends = [];
+           addEventListener('scroll', function () { log.push(scrollY) });
+           addEventListener('scrollend', function (e) { ends.push('janela ' + scrollY) });
+           c.addEventListener('scrollend', function (e) { ends.push('caixa ' + c.scrollTop + e.bubbles) });
+           function now(s) { return Math.round(eval(s)) }</script>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    let frame = |page: &mut Page, web: &mut WebRuntime, ms: f64| {
+        web.advance_clock(ms);
+        web.run_animation_frame(page);
+        let _ = web.layout(page, 800.0, 600.0, &FixedMeasurer);
+    };
+    eval(
+        &mut page,
+        &mut web,
+        "scrollTo({top: 900, behavior: 'smooth'})",
+    );
+    assert_eq!(eval(&mut page, &mut web, "scrollY"), "0");
+    // 30 quadros (a raiz de 900): na metade, meio caminho.
+    frame(&mut page, &mut web, 250.0);
+    assert_eq!(eval(&mut page, &mut web, "now('scrollY')"), "450");
+    assert_eq!(eval(&mut page, &mut web, "ends.length"), "0");
+    frame(&mut page, &mut web, 300.0);
+    frame(&mut page, &mut web, 20.0);
+    assert_eq!(eval(&mut page, &mut web, "ends.join()"), "janela 900");
+    assert_eq!(eval(&mut page, &mut web, "log.length"), "2");
+    // `scroll-behavior` vale para `scrollTop`, menos com `instant`.
+    eval(&mut page, &mut web, "ends = []; c.scrollTop = 400");
+    assert_eq!(eval(&mut page, &mut web, "c.scrollTop"), "0");
+    for _ in 0..4 {
+        frame(&mut page, &mut web, 200.0);
+    }
+    assert_eq!(eval(&mut page, &mut web, "ends.join()"), "caixa 400false");
+    let js = "c.scrollTo({top: 50, behavior: 'instant'}); c.scrollTop";
+    assert_eq!(eval(&mut page, &mut web, js), "50");
+    // A pessoa rola no meio: a rolagem suave para ali.
+    eval(
+        &mut page,
+        &mut web,
+        "scrollTo({top: 0, behavior: 'smooth'})",
+    );
+    frame(&mut page, &mut web, 100.0);
+    web.scrolled(&mut page, 0.0, 700.0);
+    frame(&mut page, &mut web, 300.0);
+    assert_eq!(eval(&mut page, &mut web, "scrollY"), "700");
+    let bad = "try { scrollTo({behavior: 'x'}) } catch (e) { e.name }";
+    assert_eq!(eval(&mut page, &mut web, bad), "TypeError");
+}
+
+#[test]
+fn script_scrolling_snaps_and_honors_margins() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0} #c{display:flex;width:300px;height:100px;overflow:auto;
+         scroll-snap-type:x mandatory;scroll-padding-left:10px}
+         #c div{flex:none;width:200px;scroll-snap-align:start;background:red}
+         #v{height:100px;overflow:auto;scroll-padding:5px 0} #v div{height:80px} #x{scroll-margin:7px}</style>
+         <div id=c><div></div><div></div><div></div><div></div><div></div></div>
+         <div id=v><div></div><div></div><div id=x></div><div></div><div></div></div>
+         <script>var c = document.getElementById('c'), v = document.getElementById('v')</script>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    let mut x = |js: &str| {
+        let got = eval(&mut page, &mut web, &format!("{js}; c.scrollLeft"));
+        let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+        got
+    };
+    assert_eq!(x("c.scrollLeft = 260"), "190");
+    // Um pouco adiante já leva ao próximo.
+    assert_eq!(x("c.scrollBy(30, 0)"), "390");
+    assert_eq!(x("c.scrollBy(-30, 0)"), "190");
+    assert_eq!(x("c.scrollTo(0, 0)"), "0");
+    let js = "document.getElementById('x').scrollIntoView(); v.scrollTop";
+    assert_eq!(eval(&mut page, &mut web, js), "148");
+}

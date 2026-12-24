@@ -13,7 +13,7 @@ Fases do plano original, com o estado atual.
   `infinity`, variáveis do Tailwind v4.
 - Layout: flexbox completo (grow/shrink/basis, wrap, order, alinhamentos),
   grid (colunas `fr`/`auto-fill`, posicionamento por linha), `position`
-  relative/absolute/fixed (sticky fica como relative), `z-index`, `opacity`, `overflow` com recorte,
+  relative/absolute/fixed/sticky, `z-index`, `opacity`, `overflow` com recorte,
   `aspect-ratio`, `translate`.
 - Pintura: gradientes lineares e radiais, cantos arredondados, imagens
   (PNG/JPEG/GIF/WebP pelo adaptador, SVG pelo motor) e `object-fit`; imagens
