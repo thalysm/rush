@@ -3338,6 +3338,11 @@ pub(crate) fn input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let Some(files) = files else {
         return Ok(Value::Null);
     };
+    Ok(files_value(rt, &files))
+}
+
+/// `[[nome, tipo, bytes, modificação]...]`.
+pub(crate) fn files_value(rt: &mut Runtime, files: &[crate::state::PickedFileData]) -> Value {
     let mut items = Vec::with_capacity(files.len());
     for f in files {
         let name = rt.new_string(&f.name);
@@ -3346,7 +3351,7 @@ pub(crate) fn input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         let lm = Value::Number(f.last_modified as f64);
         items.push(rt.new_array(&[name, mime, bytes_arr, lm]));
     }
-    Ok(rt.new_array(&items))
+    rt.new_array(&items)
 }
 
 /// `formSubmitting(form)`: logo antes do evento `submit`, que a página pode

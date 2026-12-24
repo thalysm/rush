@@ -645,6 +645,43 @@ pub(crate) fn press(rt: &mut Runtime, id: NodeId, at: (f32, f32), mods: Modifier
     }
 }
 
+/// O lugar do texto em `at` (px CSS da janela).
+pub(crate) fn spot_at(s: &mut State, id: NodeId, at: (f32, f32)) -> Option<usize> {
+    let (t, fixed) = text_geom(s, id)?;
+    let (x, y) = local(s, at, fixed);
+    let m = crate::geom::measurer(s);
+    Some(t.pos_at(&*m, x, y))
+}
+
+/// Começo e fim do que está selecionado no campo.
+pub(crate) fn selection(s: &State, id: NodeId) -> (usize, usize) {
+    let (a, c) = caret_of(s, id, editable_text(s, id).chars().count());
+    (a.min(c), a.max(c))
+}
+
+/// As caixas do texto selecionado, na janela.
+pub(crate) fn selection_boxes(s: &mut State, id: NodeId) -> Vec<Rect> {
+    let (lo, hi) = selection(s, id);
+    let Some((t, fixed)) = text_geom(s, id) else {
+        return Vec::new();
+    };
+    let (dx, dy) = if fixed { (0.0, 0.0) } else { s.scroll };
+    let m = crate::geom::measurer(s);
+    t.selection(&*m, lo, hi)
+        .iter()
+        .map(|r| r.intersect(&t.view).translate(-dx, -dy))
+        .collect()
+}
+
+/// O ponto está em cima do texto selecionado?
+pub(crate) fn on_selection(s: &mut State, id: NodeId, (x, y): (f32, f32)) -> bool {
+    let (lo, hi) = selection(s, id);
+    // Um pouco para cada lado: no vazio depois do texto, não.
+    lo < hi
+        && spot_at(s, id, (x + 5.0, y)).is_some_and(|p| p > lo)
+        && spot_at(s, id, (x - 5.0, y)).is_some_and(|p| p < hi)
+}
+
 /// Botão direito: o cursor vai para o ponto, a não ser que ele esteja
 /// dentro da seleção.
 pub(crate) fn context_press(s: &mut State, id: NodeId, at: (f32, f32)) {

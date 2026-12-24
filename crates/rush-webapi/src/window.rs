@@ -1441,6 +1441,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("inputFiles", crate::dom::input_files, 1),
         ("inputFilesSeq", crate::dom::input_files_seq, 1),
         ("setInputFiles", crate::dom::set_input_files, 2),
+        ("dropInField", crate::drag::drop_in_field, 5),
+        ("eraseDragged", crate::drag::erase_dragged, 1),
         ("formSubmit", crate::dom::form_submit_native, 2),
         ("formSubmitting", crate::dom::form_submitting, 1),
         ("blobPut", blob_put, 3),

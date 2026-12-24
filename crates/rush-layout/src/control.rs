@@ -730,7 +730,7 @@ impl FieldText {
     }
 
     /// Fundo do trecho `lo..hi`, uma faixa por linha.
-    fn selection(&self, m: &dyn TextMeasurer, lo: usize, hi: usize) -> Vec<Rect> {
+    pub fn selection(&self, m: &dyn TextMeasurer, lo: usize, hi: usize) -> Vec<Rect> {
         let mut out = Vec::new();
         for (i, r) in self.rows.iter().enumerate() {
             if r.start >= hi || r.end < lo {

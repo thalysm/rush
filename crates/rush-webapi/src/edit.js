@@ -906,21 +906,52 @@
     }
     return true;
   }
+  // Html de fora (colado ou solto) sem o que roda, carrega ou mexe na página.
+  // Os nós vêm de um documento à parte e entram como estão: nada é lido de
+  // novo como texto.
+  function cleanFrag(html) {
+    var box = new DOMParser().parseFromString(html, 'text/html'), frag = D.createDocumentFragment();
+    box.querySelectorAll('script,style,link,meta,base,title,object,embed,iframe,frame,frameset,noscript,template,svg,math').forEach(function (n) { n.remove(); });
+    box.querySelectorAll('*').forEach(function (el) {
+      Array.from(el.attributes).forEach(function (a) {
+        if (/^on/i.test(a.name) || /^(href|src|action|formaction|xlink:href|background|poster|data)$/i.test(a.name) && /^[\0-\x20]*(javascript|vbscript|data:(?!image\/))/i.test(a.value) || /^(srcdoc|ping|nonce)$/i.test(a.name)) el.removeAttribute(a.name);
+      });
+    });
+    Array.from(box.body.childNodes).forEach(function (n) { if (n.nodeType !== 8) frag.appendChild(D.importNode(n, true)); });
+    return frag;
+  }
+  // Texto ou html de fora num lugar editável, com os eventos.
+  function insertOutside(root, kind, text, html, dt) {
+    var plain = plainOnly(root), e = inputEvent('beforeinput', root, kind, plain ? text : null, { dataTransfer: plain ? null : dt }), r = selNow();
+    def(e, '__ranges', r ? [new StaticRange(r)] : []);
+    if (!dispatch(root, e) || !root.isConnected) return;
+    var frag = html && !plain ? cleanFrag(html) : null;
+    if (frag && frag.childNodes.length) recorded(root, kind, function () { removeSel(root); insertFrag(root, frag, selAt(false)); });
+    else if (text) perform(root, kind, text);
+    else return;
+    dispatch(root, inputEvent('input', root, kind, null));
+  }
+  function dataUrl(b, type) {
+    var s = '';
+    for (var i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+    return 'data:' + type + ';base64,' + btoa(s);
+  }
   // `paste`: devolve `true` se o texto ainda deve entrar no campo em foco.
-  function paste(text) {
+  // `image`: os bytes de um PNG.
+  function paste(text, html, image) {
     var f = N.focusedNode(), r = selNow(), root = r && f && !/^(input|textarea)$/.test(f.localName) ? N.editHost(r.startContainer) : null;
     var at = root ? (isEl(r.startContainer) ? r.startContainer : r.startContainer.parentElement) : f || D.body;
     var dt = new G.DataTransfer();
-    dt.setData('text/plain', text);
-    if (!dispatch(at, trusted(G.ClipboardEvent, 'paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt }))) return false;
-    if (!root) return true;
-    var e = inputEvent('beforeinput', root, 'insertFromPaste', plainOnly(root) ? text : null, { dataTransfer: dt });
-    def(e, '__ranges', [new StaticRange(selNow() || r)]);
-    if (dispatch(root, e) && root.isConnected) {
-      perform(root, 'insertFromPaste', text);
-      dispatch(root, inputEvent('input', root, 'insertFromPaste', null));
-    }
-    return false;
+    if (text) dt.setData('text/plain', text);
+    if (html) dt.setData('text/html', html);
+    if (image) dt.items.add(new G.File([image], 'image.png', { type: 'image/png', lastModified: Date.now() }));
+    dt._s.mode = 'r';
+    try {
+      if (!dispatch(at, trusted(G.ClipboardEvent, 'paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt }))) return false;
+      if (!root) return true;
+      if (root.isConnected) insertOutside(root, 'insertFromPaste', text, html || (image && !text ? '<img src="' + dataUrl(image, 'image/png') + '">' : ''), dt);
+      return false;
+    } finally { dtOff(dt); }
   }
   // Texto do IME: o provisório troca de lugar com o anterior.
   var composing = null;
@@ -1072,5 +1103,5 @@
   function fieldInput(target, type, kind, data) { return dispatch(target, inputEvent(type, target, kind, data)); }
   // Para o menu de contexto: 1, há o que desfazer; 2, o que refazer.
   function steps(root) { var h = historyOf(root); return (h.undo.length ? 1 : 0) | (h.redo.length ? 2 : 0); }
-  return { steps: steps, selected: selText_, edit: edit, copy: copy, paste: paste, compose: composeRich, selectAll: selectAllIn, field: fieldInput };
+  return { steps: steps, selected: selText_, edit: edit, insert: insertOutside, copy: copy, paste: paste, compose: composeRich, selectAll: selectAllIn, field: fieldInput };
   })();

@@ -819,6 +819,7 @@ pub(crate) struct State {
     /// `MediaKeys` criados pela página (soltos com a página).
     pub(crate) eme_keys: Vec<u32>,
     pub(crate) pointer: crate::pointer::Pointer,
+    pub(crate) drag: crate::drag::Drag,
     pub rendered_epoch: u64,
     /// `<canvas>` com `Context2D` aberto por JS e objetos de apoio.
     pub canvases: rush_dom::NodeMap<crate::canvas::CanvasRec>,
@@ -1038,6 +1039,7 @@ impl State {
             eme_task: false,
             eme_keys: Vec::new(),
             pointer: Default::default(),
+            drag: Default::default(),
             rendered_epoch: u64::MAX,
             canvases: rush_dom::NodeMap::default(),
             webgl: Default::default(),

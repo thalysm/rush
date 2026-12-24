@@ -759,6 +759,37 @@ pub(crate) fn context_press(rt: &mut Runtime, root: NodeId, at: (f32, f32)) {
     }
 }
 
+/// O ponto está em cima do que está selecionado?
+pub(crate) fn on_selection(rt: &mut Runtime, target: NodeId, (x, y): (f32, f32)) -> bool {
+    // Num lugar editável, só a seleção dele.
+    let same =
+        with(|s| points(s).is_some_and(|(a, _)| host_of(&s.doc, target) == host_of(&s.doc, a.0)));
+    same && selection_boxes(rt).iter().any(|r| r.contains(x, y))
+}
+
+/// As caixas do que está selecionado, na janela.
+pub(crate) fn selection_boxes(rt: &mut Runtime) -> Vec<Rect> {
+    let id = with(|s| {
+        let (a, b) = points(s)?;
+        (a != b).then_some(s.edit.sel?.0)
+    });
+    let Some(id) = id else { return Vec::new() };
+    let id = Value::Number(f64::from(id));
+    let Ok(v) = range_boxes(rt, Value::Undefined, &[id]) else {
+        return Vec::new();
+    };
+    let v: Vec<f32> = rush_js::embed::array_values(rt, v)
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::Number(n) => Some(n as f32),
+            _ => None,
+        })
+        .collect();
+    v.chunks_exact(4)
+        .map(|b| Rect::new(b[0], b[1], b[2], b[3]))
+        .collect()
+}
+
 pub(crate) fn dragging(s: &State) -> bool {
     s.edit.drag.is_some()
 }
