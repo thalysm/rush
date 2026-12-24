@@ -2078,19 +2078,8 @@
   // travessias, Range, tabelas, DOMParser...; ver lib.rs)
 
   // ------------------------------------------------------ CSS e folhas
-  var cssProps = Object.create(null);
   G.CSS = {
-    supports: function (a, b) {
-      if (b === undefined) {
-        var m = /^\s*\(?\s*([-a-zA-Z]+)\s*:\s*(.+?)\s*\)?\s*$/.exec(String(a));
-        if (!m) return false;
-        a = m[1];
-      }
-      a = String(a).toLowerCase();
-      if (a.indexOf('--') === 0) return true;
-      if (!(a in cssProps)) cssProps[a] = a in D.documentElement.style || a.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); }) in D.documentElement.style;
-      return cssProps[a];
-    },
+    supports: function (a, b) { return b === undefined ? N.cssSupports(String(a)) : N.cssSupports(String(a), String(b)); },
     escape: function (s) {
       s = String(s);
       var out = '';

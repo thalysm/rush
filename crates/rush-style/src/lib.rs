@@ -48,7 +48,7 @@ pub use units::{
 
 use rush_css::{
     parse_declarations, parse_stylesheet, AttrOp, AttrSelector, Combinator, Compound, Declaration,
-    MediaEnv, Pseudo, Selector, StyleRule, Stylesheet, Value, UNLAYERED,
+    MediaEnv, Pseudo, Selector, StyleRule, Stylesheet, Validity, Value, UNLAYERED,
 };
 use rush_dom::{Document, ElementData, NodeData, NodeId};
 
@@ -476,8 +476,8 @@ impl OwnedIndex {
     }
 }
 
-/// O seletor nunca contribui para a cascata: tem pseudo-classe desconhecida
-/// (`Pseudo::Never`, que nunca casa) ou estiliza um pseudo-elemento que
+/// O seletor nunca contribui para a cascata: tem pseudo-classe que aqui
+/// nunca casa (`Pseudo::Never`) ou estiliza um pseudo-elemento que
 /// [`Cascade::one`] não gera (`::-webkit-scrollbar`,
 /// `::-webkit-resizer`...). Esses seletores não têm classe nem tag no
 /// sujeito e caíam na lista universal, testada em todo elemento: no Tailwind
@@ -485,7 +485,7 @@ impl OwnedIndex {
 fn never_applies(sel: &Selector) -> bool {
     sel.compounds
         .iter()
-        .any(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Never)))
+        .any(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Never(_))))
         || !matches!(
             sel.pseudo_element(),
             None | Some(
@@ -1179,7 +1179,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         }
         Pseudo::Scope => SCOPE_ROOT.with(|s| s.get()).map_or(true, |r| r == id),
         Pseudo::Always => true,
-        Pseudo::Never => false,
+        Pseudo::Never(_) => false,
     })
 }
 
@@ -1205,7 +1205,7 @@ pub(crate) fn static_match(doc: &Document, c: &Compound, id: NodeId) -> bool {
         Pseudo::Matches(l) | Pseudo::Where(l) => {
             l.iter().any(|s| static_match(doc, s.subject(), id))
         }
-        Pseudo::Never => false,
+        Pseudo::Never(_) => false,
         _ => true,
     })
 }
@@ -1992,6 +1992,7 @@ impl<'a> Cascade<'a> {
                     name: n.clone(),
                     value: init.clone(),
                     important: false,
+                    quirk: false,
                 })
                 .collect()
         } else {
@@ -2129,8 +2130,14 @@ impl<'a> Cascade<'a> {
         c.cq = container_size(self.doc, id, c.cq);
         // `all` cobre tudo o que veio antes dele; o que vem depois vale. Fica
         // para trás só `direction` e, com `revert`, a folha do navegador.
-        let kept;
+        let strict;
         let mut matched = matched;
+        if !c.quirks && matched.iter().any(|m| m.4.quirk) {
+            let ok = matched.iter().copied().filter(|m| !m.4.quirk);
+            strict = ok.collect::<Vec<Decl>>();
+            matched = &strict;
+        }
+        let kept;
         if let Some(i) = matched.iter().rposition(|m| &*m.4.name == "all") {
             let (all, before) = (matched[i], &matched[..i]);
             let how = match &all.4.value[..] {
@@ -2176,7 +2183,12 @@ impl<'a> Cascade<'a> {
                 }
                 let resolved;
                 let vals: &[Value] = if has_var(&d.value) {
-                    match substitute(&d.value, vars, 0) {
+                    let ok = |v: &Vec<Value>| match rush_css::validity(&d.name, v) {
+                        Validity::Valid => true,
+                        Validity::Quirk => c.quirks,
+                        Validity::Invalid => false,
+                    };
+                    match substitute(&d.value, vars, 0).filter(ok) {
                         Some(v) => {
                             resolved = v;
                             &resolved
@@ -4374,6 +4386,44 @@ mod tests {
         let css = "p{--ok:#0f0;--md:var(--nada);--lg:var(--nada);\
                    color:var(--lg,var(--md,var(--ok)))}";
         assert_eq!(color_of("<p id=a>x</p>", css, "a"), Color::rgb(0, 255, 0));
+    }
+
+    #[test]
+    fn the_browser_sheet_passes_its_own_table() {
+        let css = include_str!("ua.css");
+        let mut bare = String::new();
+        for (i, part) in css.split("/*").enumerate() {
+            bare.push_str(match i {
+                0 => part,
+                _ => part.split_once("*/").map_or("", |p| p.1),
+            });
+        }
+        let mut seen = 0;
+        for block in bare.split('{').skip(1) {
+            let body = block.split('}').next().unwrap_or("");
+            for (name, value) in body.split(';').filter_map(|d| d.split_once(':')) {
+                let value = value.replace("!important", "");
+                assert!(
+                    rush_css::accepts(name.trim(), &value, false),
+                    "{name}: {value}"
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 200, "{seen}");
+    }
+
+    #[test]
+    fn invalid_after_var_means_unset() {
+        let (doc, st) = styles_for(
+            "<!DOCTYPE html><div id=p><p id=a>x</p></div>",
+            "#p { color: lime } p { color: red; width: 5px }
+             #a { --n: 10; color: var(--n); width: var(--n); height: calc(var(--n) * 1px) }",
+        );
+        let a = st.get(by_id(&doc, "a")).unwrap();
+        assert_eq!(a.color, Color::rgb(0, 255, 0), "herdada: a do pai");
+        assert_eq!(a.width, Len::Auto);
+        assert_eq!(a.height, Len::Px(10.0));
     }
 
     #[test]

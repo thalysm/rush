@@ -7,7 +7,7 @@
 //! `getComputedStyle` depois de mudar um elemento só recalcula o que a
 //! mudança alcança.
 
-use rush_css::PseudoElement;
+use rush_css::{property_names, PseudoElement};
 use rush_dom::NodeId;
 use rush_gfx::Color;
 use rush_js::{Runtime, Value};
@@ -19,7 +19,7 @@ use rush_style::{
 use crate::dom::{arg, js_str, str_arg, R};
 use crate::resolved::{self, Target as Style, Units};
 use crate::state::{with, State};
-use crate::style_decl::{self, PROPERTIES};
+use crate::style_decl;
 use crate::wrap::{node_of, TAG_COMPUTED};
 
 /// `getComputedStyle(el, pseudo)` (instalado como `N.computedStyle` e
@@ -711,7 +711,7 @@ fn prop_get(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
         Value::Number(n) => n as usize,
         _ => return Ok(Value::Undefined),
     };
-    let name = PROPERTIES.get(i).copied().unwrap_or("");
+    let name = property_names().get(i).copied().unwrap_or("");
     Ok(js_str(rt, &read(id, name)))
 }
 
@@ -737,13 +737,13 @@ fn ret_empty(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
 }
 
 fn length(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Number(PROPERTIES.len() as f64))
+    Ok(Value::Number(property_names().len() as f64))
 }
 
 fn item(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let i = crate::dom::num_arg(rt, args, 0)?;
     let name = if i >= 0.0 {
-        PROPERTIES.get(i as usize).copied().unwrap_or("")
+        property_names().get(i as usize).copied().unwrap_or("")
     } else {
         ""
     };
@@ -801,7 +801,7 @@ pub(crate) fn content_box(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 }
 
 pub(crate) fn install(rt: &mut Runtime, proto: Value) {
-    for (i, name) in PROPERTIES.iter().enumerate() {
+    for (i, name) in property_names().iter().enumerate() {
         let data = Value::Number(i as f64);
         let camel = style_decl::css_to_camel(name);
         rush_js::embed::define_accessor_data(rt, proto, &camel, prop_get, None, data);

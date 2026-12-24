@@ -6,6 +6,8 @@ pub enum Token {
     Function(Box<str>),
     AtKeyword(Box<str>),
     Hash(Box<str>),
+    /// `#1a2`: cor, mas não o `#id` de um seletor (começa como número).
+    HashNumber(Box<str>),
     Str(Box<str>),
     Url(Box<str>),
     Number(f32),
@@ -361,8 +363,13 @@ impl Lexer<'_> {
                 '#' => {
                     self.i += 1;
                     if self.peek(0).is_some_and(is_name) || self.peek(0) == Some('\\') {
-                        let n = self.name();
-                        self.out.push(Token::Hash(n.into()));
+                        let ident = self.starts_ident(0);
+                        let n = self.name().into();
+                        self.out.push(if ident {
+                            Token::Hash(n)
+                        } else {
+                            Token::HashNumber(n)
+                        });
                     } else {
                         self.out.push(Token::Delim('#'));
                     }

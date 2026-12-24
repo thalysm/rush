@@ -181,6 +181,11 @@ thread_local! {
     static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// `v` é uma cor que o Rush entende?
+pub(crate) fn is_color(v: &Value) -> bool {
+    v.is_ident("currentcolor") || parse_color(v).is_some()
+}
+
 /// Esquema (`color-scheme`) do elemento cujas cores serão lidas agora: vale
 /// para as cores de sistema e `light-dark()` nesta thread.
 pub fn set_dark(on: bool) {

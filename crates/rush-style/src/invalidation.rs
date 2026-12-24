@@ -416,7 +416,7 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         | Pseudo::Host(_)
         | Pseudo::HostContext(_)
         | Pseudo::Always
-        | Pseudo::Never => &[],
+        | Pseudo::Never(_) => &[],
     }
 }
 

@@ -795,14 +795,13 @@ pub(crate) fn selectors(rt: &mut Runtime, src: &str) -> Result<Rc<Vec<Selector>>
     // escopo (`with_scope`).
     let cleaned = src.replace(":scope", "[rush-scope]");
     let toks = rush_css::tokenize(&cleaned);
-    let list = rush_css::parse_selector_list(&toks);
-    if list.is_empty() {
+    let Some(list) = rush_css::parse_selector_list(&toks) else {
         return Err(dom_err(
             rt,
             "SyntaxError",
             &format!("'{src}' is not a valid selector."),
         ));
-    }
+    };
     let rc = Rc::new(list);
     with(|s| {
         if s.selector_cache.len() > 512 {
@@ -2976,13 +2975,20 @@ fn set_style(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
+/// `el.style` aceita `value` em `name`? Os descritores de `@font-face` e
+/// `@page` (`rule.style`) não são propriedades: passam como estão.
+fn accepts_style(s: &State, id: NodeId, name: &str, value: &str) -> bool {
+    s.cssom.raw_nodes.contains(&id) || rush_css::accepts(name, value, s.doc.quirks)
+}
+
+fn parse_style(s: &State, id: NodeId, text: &str) -> Vec<style_decl::Decl> {
+    style_decl::parse(text, |n, v| accepts_style(s, id, n, v))
+}
+
 fn decls(id: NodeId) -> Vec<style_decl::Decl> {
     with(|s| {
-        s.doc
-            .element(id)
-            .and_then(|e| e.attr("style"))
-            .map(style_decl::parse)
-            .unwrap_or_default()
+        let text = s.doc.element(id).and_then(|e| e.attr("style"));
+        text.map(|t| parse_style(s, id, t)).unwrap_or_default()
     })
 }
 
@@ -2999,6 +3005,11 @@ fn write_decls(rt: &mut Runtime, id: NodeId, d: &[style_decl::Decl]) {
 }
 
 pub(crate) fn style_set(rt: &mut Runtime, id: NodeId, name: &str, value: &str, important: bool) {
+    // Valor que a propriedade não aceita: o estilo fica como estava.
+    let name = &style_decl::norm_name(name.trim());
+    if !value.trim().is_empty() && !with(|s| accepts_style(s, id, name, value)) {
+        return;
+    }
     let mut d = decls(id);
     style_decl::set(&mut d, name, value, important);
     write_decls(rt, id, &d);
@@ -3006,11 +3017,8 @@ pub(crate) fn style_set(rt: &mut Runtime, id: NodeId, name: &str, value: &str, i
 
 fn style_prop_name(rt: &mut Runtime) -> String {
     let i = rt.callee_data().as_number().unwrap_or(-1.0);
-    style_decl::PROPERTIES
-        .get(i as usize)
-        .copied()
-        .unwrap_or("")
-        .to_string()
+    let name = rush_css::property_names().get(i as usize);
+    style_decl::norm_name(name.copied().unwrap_or(""))
 }
 
 fn style_prop_get(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -3082,7 +3090,7 @@ fn style_css_text(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 fn style_set_css_text(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = style_of(rt, this)?;
     let t = str_arg(rt, args, 0)?;
-    let d = style_decl::parse(&t);
+    let d = with(|s| parse_style(s, id, &t));
     write_decls(rt, id, &d);
     Ok(Value::Undefined)
 }
@@ -5068,7 +5076,7 @@ fn media_can_play_type(rt: &mut Runtime, _this: Value, args: &[Value]) -> R {
 
 /// Instala o protótipo do `CSSStyleDeclaration` e do `DOMTokenList`.
 pub(crate) fn install_style(rt: &mut Runtime, style_proto: Value, token_proto: Value) {
-    for (i, name) in style_decl::PROPERTIES.iter().enumerate() {
+    for (i, name) in rush_css::property_names().iter().enumerate() {
         let data = Value::Number(i as f64);
         let camel = style_decl::css_to_camel(name);
         E::define_accessor_data(

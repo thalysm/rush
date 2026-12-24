@@ -337,3 +337,33 @@ fn match_media_com_a_gramatica_inteira() {
         ],
     );
 }
+
+#[test]
+fn valor_invalido_e_recusado() {
+    check(
+        "<!DOCTYPE html><style id=st>#a { color: red; color: nada; width: 10px; width: 12 }</style>
+         <div id=a style='top: 1px; top: x'></div>",
+        "var a = document.getElementById('a'), s = a.style;
+         function erro(f) { try { f(); return 'passou'; } catch (e) { return e.name; } }",
+        &[
+            ("getComputedStyle(a).color + getComputedStyle(a).width", "rgb(255, 0, 0)10px"),
+            ("s.top", "1px"),
+            ("s.width = '5px'; s.width = 'nada'; s.width = '7'; s.width", "5px"),
+            ("s.setProperty('width', '1px 2px'); s.setProperty('opa', '1'); s.cssText", "top: 1px; width: 5px;"),
+            ("s.setProperty('--x', 'qualquer (coisa)'); s.getPropertyValue('--x')", "qualquer (coisa)"),
+            ("s.cssText = 'left: 3px; left: x; -webkit-transform: none'; s.cssText", "left: 3px; transform: none;"),
+            ("s.left = ''; s.left", ""),
+            ("CSS.supports('display', 'grid') + ' ' + CSS.supports('display', 'nada')", "true false"),
+            ("CSS.supports('selector(:has(a))') + ' ' + CSS.supports('selector(:nada)')", "true false"),
+            ("CSS.supports('(display: grid) and (not (width: 3))')", "true"),
+            ("CSS.supports('--qualquer', 'x')", "true"),
+            ("erro(() => document.querySelector('a, :nada'))", "SyntaxError"),
+            ("erro(() => a.matches('::nada'))", "SyntaxError"),
+            ("erro(() => a.closest('> b'))", "SyntaxError"),
+            ("document.querySelector(':visited, ::before') === null", "true"),
+            ("st.sheet.insertRule('b { top: 0 }') + erro(() => st.sheet.insertRule('b:nada { top: 0 }'))", "0SyntaxError"),
+            ("st.sheet.cssRules[0].selectorText = 'c:nada'; st.sheet.cssRules[0].selectorText", "b"),
+            ("st.sheet.insertRule('@font-face { font-family: x; src: url(a.woff2) }'); st.sheet.cssRules[0].style.getPropertyValue('src')", "url(a.woff2)"),
+        ],
+    );
+}

@@ -697,6 +697,21 @@ fn media_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(js_str(rt, &rush_css::media_text(&q)))
 }
 
+/// `N.cssSelectors(texto)`: a lista de seletores de uma regra é válida?
+fn css_selectors(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let text = str_arg(rt, args, 0)?;
+    Ok(Value::Bool(rush_css::valid_selectors(&text)))
+}
+
+/// `CSS.supports(condição)` e `CSS.supports(propriedade, valor)`.
+fn css_supports(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let a = str_arg(rt, args, 0)?;
+    Ok(Value::Bool(match args.get(1) {
+        Some(_) => rush_css::accepts(&a, &str_arg(rt, args, 1)?, false),
+        None => rush_css::supports_text(&a),
+    }))
+}
+
 fn match_media(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let q = str_arg(rt, args, 0)?;
     Ok(Value::Bool(with(|s| media_matches(s, &q))))
@@ -1369,6 +1384,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("storageLen", storage_len, 1),
         ("matchMedia", match_media, 1),
         ("mediaText", media_text, 1),
+        ("cssSelectors", css_selectors, 1),
+        ("cssSupports", css_supports, 2),
         ("device", device, 0),
         ("fetch", fetch, 6),
         ("fetchAbort", fetch_abort, 1),

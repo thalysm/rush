@@ -83,7 +83,7 @@ pub use rush_js::set_stack_budget;
 
 /// Nomes das propriedades CSS conhecidas (autocompletar das ferramentas).
 pub fn css_properties() -> &'static [&'static str] {
-    style_decl::PROPERTIES
+    rush_css::property_names()
 }
 pub use state::{
     BoxRect, DomMutation, HistoryOp, LogFn, MediaCmd, MseSample, MseTrack, NavRequest,

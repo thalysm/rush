@@ -66,6 +66,9 @@ pub(crate) struct Cssom {
     pub adopted: rush_dom::NodeMap<Vec<NodeId>>,
     /// Elementos que fazem o papel de `rule.style` (ver `cssom.js`).
     pub rule_nodes: rush_dom::NodeSet,
+    /// Entre eles, os de `@font-face`, `@page`...: guardam descritores, que
+    /// não passam pela tabela de propriedades.
+    pub raw_nodes: rush_dom::NodeSet,
     /// Quantas vezes o texto de cada `<style>` mudou.
     pub revs: rush_dom::NodeMap<u32>,
     /// `<link>` e `<style>` de shadow roots a conferir em [`rebuild`]: o que
@@ -80,6 +83,7 @@ impl Cssom {
         self.disabled.remove(&id);
         self.adopted.remove(&id);
         self.rule_nodes.remove(&id);
+        self.raw_nodes.remove(&id);
         self.revs.remove(&id);
     }
 }
@@ -843,6 +847,13 @@ fn watch_style(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
+/// `N.rawStyle(el)`: o `style` de `el` guarda descritores, sem conferir.
+fn raw_style(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    with(|s| s.cssom.raw_nodes.insert(id));
+    Ok(Value::Undefined)
+}
+
 pub(crate) fn install(rt: &mut Runtime, n: Value) {
     for (name, f, len) in [
         ("sheetRules", sheet_rules as rush_js::NativeFn, 1),
@@ -852,6 +863,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("sheetDisable", sheet_disable, 2),
         ("adoptSheets", adopt_sheets, 2),
         ("watchStyle", watch_style, 1),
+        ("rawStyle", raw_style, 1),
     ] {
         rt.define_function(n, name, f, len);
     }

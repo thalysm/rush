@@ -1674,39 +1674,6 @@ fn border_radius(vals: &[Value], c: &LenCtx) -> Option<[(Len, Len); 4]> {
     Some([(h[0], v[0]), (h[1], v[1]), (h[2], v[2]), (h[3], v[3])])
 }
 
-/// Nome físico de uma propriedade lógica (modo de escrita horizontal, da
-/// esquerda para a direita).
-/// Propriedades que só aceitam número com unidade (menos o zero) fora do
-/// modo de compatibilidade.
-fn needs_unit(name: &str) -> bool {
-    matches!(
-        name,
-        "font-size"
-            | "width"
-            | "height"
-            | "min-width"
-            | "min-height"
-            | "max-width"
-            | "max-height"
-            | "margin"
-            | "padding"
-            | "top"
-            | "right"
-            | "bottom"
-            | "left"
-            | "inset"
-            | "letter-spacing"
-            | "word-spacing"
-            | "text-indent"
-            | "border-width"
-            | "border-top-width"
-            | "border-right-width"
-            | "border-bottom-width"
-            | "border-left-width"
-    ) || name.starts_with("margin-")
-        || name.starts_with("padding-")
-}
-
 /// Propriedade física de uma lógica. Os lados do eixo inline trocam com
 /// `direction: rtl` (resolvida antes das demais na cascata).
 pub(crate) fn physical(name: &str, rtl: bool) -> &str {
@@ -1804,15 +1771,6 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 None => false,
             }
         };
-    }
-    // `font-size: .8` é inválida: a declaração não vale nada.
-    if !c.quirks
-        && vals
-            .iter()
-            .any(|v| matches!(v, Value::Number(n) if *n != 0.0))
-        && needs_unit(name)
-    {
-        return false;
     }
     if name.contains("mask") {
         return apply_mask(s, name, vals, c);
@@ -2589,7 +2547,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             None => false,
         },
         // `grid-template: <linhas e áreas> / <colunas>` (ou `none`).
-        "grid-template" => {
+        "grid-template" | "grid" => {
             if vals.len() == 1 && vals[0].is_ident("none") {
                 s.grid_cols = None;
                 s.grid_rows = None;

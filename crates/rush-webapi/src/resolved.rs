@@ -148,11 +148,12 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
     // `!important`, origem, camada, especificidade, ordem.
     type Rank = (bool, u8, i64, u32, u64, usize);
     let mut best: Option<(Rank, String, Vec<Css>)> = None;
+    let ok = |d: &Declaration| !d.quirk || s.doc.quirks;
     let last = |decls: &[Declaration]| -> Option<usize> {
         let find = |imp: bool| {
             decls
                 .iter()
-                .rposition(|d| d.important == imp && names.contains(&&*d.name))
+                .rposition(|d| d.important == imp && names.contains(&&*d.name) && ok(d))
         };
         find(true).or_else(|| find(false))
     };
