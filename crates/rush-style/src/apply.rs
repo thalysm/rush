@@ -3,6 +3,9 @@
 use std::sync::Arc;
 
 use crate::computed::*;
+use rush_css::math::{
+    eval_as, is_math, known, op_kind, op_value, unit_kind, walk, Algebra, Kind, Op,
+};
 use rush_css::{parse_color, Value};
 use rush_gfx::{Color, Line};
 
@@ -61,13 +64,6 @@ impl LenCtx {
     }
 }
 
-/// Combinação linear px + % usada para avaliar `calc()`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Lin {
-    px: f32,
-    pct: f32,
-}
-
 fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
     Some(match unit {
         "px" => n,
@@ -109,221 +105,54 @@ fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
         "q" => n * 96.0 / 101.6,
         "vw" => n * c.vw / 100.0,
         "vh" => n * c.vh / 100.0,
-        "vmin" => n * c.vw.min(c.vh) / 100.0,
-        "vmax" => n * c.vw.max(c.vh) / 100.0,
-        "dvh" | "svh" | "lvh" => n * c.vh / 100.0,
-        "dvw" | "svw" | "lvw" => n * c.vw / 100.0,
+        // A barra do Rush não encolhe a página: grande, pequena e dinâmica
+        // são a mesma janela.
+        "dvh" | "svh" | "lvh" | "vb" | "dvb" | "svb" | "lvb" => n * c.vh / 100.0,
+        "dvw" | "svw" | "lvw" | "vi" | "dvi" | "svi" | "lvi" => n * c.vw / 100.0,
+        "vmin" | "dvmin" | "svmin" | "lvmin" => n * c.vw.min(c.vh) / 100.0,
+        "vmax" | "dvmax" | "svmax" | "lvmax" => n * c.vw.max(c.vh) / 100.0,
         _ => return None,
     })
 }
 
-fn lin(v: &Value, c: &LenCtx) -> Option<Lin> {
-    match v {
-        Value::Number(n) => Some(Lin { px: *n, pct: 0.0 }),
-        Value::Dim(n, u) => Some(Lin {
-            px: unit_px(*n, u, c)?,
-            pct: 0.0,
-        }),
-        Value::Percent(p) => Some(Lin { px: 0.0, pct: *p }),
-        // Constantes de `calc()`; `infinity` aparece em `rounded-full`.
-        Value::Ident(i) => {
-            let px = match i.to_ascii_lowercase().as_str() {
-                "infinity" => 1e7,
-                "-infinity" => -1e7,
-                "pi" => std::f32::consts::PI,
-                "e" => std::f32::consts::E,
-                _ => return None,
-            };
-            Some(Lin { px, pct: 0.0 })
-        }
-        Value::Func(name, args) => match &**name {
-            "calc" | "" => calc(args, c),
-            "min" | "max" | "clamp" => minmax(name, args, c),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+/// Contas com comprimentos: o que é só px (e `em`, `vw`...) se resolve já;
+/// a porcentagem depende da caixa e fica para o layout, numa árvore.
+struct Lengths<'a>(&'a LenCtx);
 
-/// Avalia `a + b - c * 2 / 4` respeitando precedência de `*` e `/`.
-fn calc(args: &[Value], c: &LenCtx) -> Option<Lin> {
-    calc_by(args, &|v| lin(v, c))
-}
+impl Algebra for Lengths<'_> {
+    type T = (LenExpr, Kind);
 
-/// `calc()` com folhas interpretadas por `leaf` (comprimentos, ângulos).
-fn calc_by(args: &[Value], leaf: &dyn Fn(&Value) -> Option<Lin>) -> Option<Lin> {
-    let mut total = Lin { px: 0.0, pct: 0.0 };
-    let mut sign = 1.0;
-    let mut i = 0;
-    while i < args.len() {
-        let mut term = leaf(&args[i])?;
-        i += 1;
-        while i + 1 < args.len() {
-            match &args[i] {
-                Value::Delim('*') => {
-                    let k = match unitless(&args[i + 1]) {
-                        Some(n) => n,
-                        None => {
-                            // `2 * 10px`: o termo atual é o escalar.
-                            let l = leaf(&args[i + 1])?;
-                            let k = term.px;
-                            term = l;
-                            k
-                        }
-                    };
-                    term.px *= k;
-                    term.pct *= k;
-                }
-                Value::Slash => {
-                    // Inclusive entre parênteses: `1rem / (0.9 * 16)`.
-                    let n = unitless(&args[i + 1]).filter(|n| *n != 0.0)?;
-                    term.px /= n;
-                    term.pct /= n;
-                }
-                _ => break,
+    fn leaf(&self, v: &Value) -> Option<Self::T> {
+        Some(match v {
+            Value::Percent(p) => (LenExpr::Lin(0.0, *p), Kind::Length),
+            Value::Dim(n, u) if unit_kind(u) == Some(Kind::Length) => {
+                (LenExpr::Lin(unit_px(*n, u, self.0)?, 0.0), Kind::Length)
             }
-            i += 2;
-        }
-        total.px += sign * term.px;
-        total.pct += sign * term.pct;
-        match args.get(i) {
-            Some(Value::Delim('+')) => sign = 1.0,
-            Some(Value::Delim('-')) => sign = -1.0,
-            // `- 10px` pode ter sido lido como número negativo colado.
-            Some(Value::Number(_) | Value::Dim(..) | Value::Percent(_)) => {
-                sign = 1.0;
-                continue;
-            }
-            None => break,
-            _ => return None,
-        }
-        i += 1;
-    }
-    Some(total)
-}
-
-/// `min()`, `max()`, `clamp()`. Com unidades mistas, prefere o termo em px
-/// (aproximação: `min(100%, 1200px)` vira 1200px).
-fn minmax(name: &str, args: &[Value], c: &LenCtx) -> Option<Lin> {
-    let parts: Vec<Lin> = args
-        .split(|v| *v == Value::Comma)
-        .map(|p| {
-            if p.len() == 1 {
-                lin(&p[0], c)
-            } else {
-                calc(p, c)
+            _ => {
+                let (n, k) = known(v)?;
+                (LenExpr::Lin(n, 0.0), k)
             }
         })
-        .collect::<Option<_>>()?;
-    if parts.is_empty() {
-        return None;
     }
-    if parts.iter().all(|l| l.pct == 0.0) {
-        let px = parts.iter().map(|l| l.px);
-        let v = match name {
-            "min" => px.fold(f32::INFINITY, f32::min),
-            "max" => px.fold(f32::NEG_INFINITY, f32::max),
-            _ => {
-                let v: Vec<f32> = px.collect();
-                if v.len() != 3 {
-                    return None;
-                }
-                v[1].clamp(v[0], v[2].max(v[0]))
-            }
+
+    fn op(&self, op: Op, args: Vec<Self::T>) -> Option<Self::T> {
+        let (args, kinds): (Vec<LenExpr>, Vec<Kind>) = args.into_iter().unzip();
+        let kind = op_kind(op, &kinds)?;
+        if !args.iter().any(LenExpr::has_pct) {
+            let vals: Vec<f32> = args.iter().map(|e| e.eval(0.0)).collect();
+            let v = op_value(op, &vals, kinds[0] == Kind::Number);
+            return Some((LenExpr::Lin(v, 0.0), kind));
+        }
+        let e = match (op, &args[..]) {
+            (Op::Add, [a, b]) => a.plus(1.0, b),
+            (Op::Sub, [a, b]) => a.plus(-1.0, b),
+            (Op::Mul, [a, b]) if !b.has_pct() => a.times(b.eval(0.0)),
+            (Op::Mul, [a, b]) if !a.has_pct() => b.times(a.eval(0.0)),
+            (Op::Div, [a, b]) if !b.has_pct() => a.times(1.0 / b.eval(0.0)),
+            _ => LenExpr::Op(op, args),
         };
-        return Some(Lin { px: v, pct: 0.0 });
+        Some((e, kind))
     }
-    if name == "clamp" && parts.len() == 3 {
-        return Some(parts[1]);
-    }
-    parts
-        .iter()
-        .copied()
-        .find(|l| l.pct == 0.0)
-        .or(parts.first().copied())
-}
-
-/// Há `min()`, `max()` ou `clamp()` em algum nível?
-fn has_minmax(v: &Value) -> bool {
-    match v {
-        Value::Func(n, a) => matches!(&**n, "min" | "max" | "clamp") || a.iter().any(has_minmax),
-        _ => false,
-    }
-}
-
-/// Comprimento como árvore: ao contrário de [`lin`], `min()`/`max()` com
-/// unidades mistas ficam exatos e só se resolvem no layout.
-fn expr(v: &Value, c: &LenCtx) -> Option<LenExpr> {
-    if !has_minmax(v) {
-        return lin(v, c).map(|l| LenExpr::Lin(l.px, l.pct));
-    }
-    let Value::Func(name, args) = v else {
-        return None;
-    };
-    let list = || -> Option<Vec<LenExpr>> {
-        args.split(|v| *v == Value::Comma)
-            .map(|p| expr_sum(p, c))
-            .collect()
-    };
-    match &**name {
-        "calc" | "" => expr_sum(args, c),
-        "min" => Some(LenExpr::Min(list()?)),
-        "max" => Some(LenExpr::Max(list()?)),
-        "clamp" => {
-            let [lo, mid, hi]: [LenExpr; 3] = list()?.try_into().ok()?;
-            Some(LenExpr::Max(vec![lo, LenExpr::Min(vec![mid, hi])]))
-        }
-        _ => None,
-    }
-}
-
-/// `a + b * 2 - c` com termos que podem ser `min()`/`max()`.
-fn expr_sum(args: &[Value], c: &LenCtx) -> Option<LenExpr> {
-    if !args.iter().any(has_minmax) {
-        return calc(args, c).map(|l| LenExpr::Lin(l.px, l.pct));
-    }
-    let mut out = Vec::new();
-    let mut sign = 1.0;
-    let mut i = 0;
-    while i < args.len() {
-        let mut k = sign;
-        // Fator escalar antes ou depois do termo: `2 * min(...)`.
-        let mut term = match &args[i] {
-            v if args.get(i + 1) == Some(&Value::Delim('*')) && unitless(v).is_some() => {
-                k *= unitless(v)?;
-                i += 2;
-                expr(args.get(i)?, c)?
-            }
-            v => expr(v, c)?,
-        };
-        i += 1;
-        while let Some(op) = args.get(i) {
-            let by = match op {
-                Value::Delim('*') => args.get(i + 1).and_then(unitless)?,
-                Value::Slash => 1.0 / args.get(i + 1).and_then(unitless).filter(|n| *n != 0.0)?,
-                _ => break,
-            };
-            k *= by;
-            i += 2;
-        }
-        if let LenExpr::Lin(px, p) = &mut term {
-            *px *= k;
-            *p *= k;
-            k = 1.0;
-        }
-        out.push((k, term));
-        match args.get(i) {
-            Some(Value::Delim('+')) => sign = 1.0,
-            Some(Value::Delim('-')) => sign = -1.0,
-            None => break,
-            _ => return None,
-        }
-        i += 1;
-    }
-    Some(match out.as_slice() {
-        [(k, e)] if *k == 1.0 => e.clone(),
-        _ => LenExpr::Sum(out),
-    })
 }
 
 pub fn length(v: &Value, c: &LenCtx) -> Option<Len> {
@@ -339,17 +168,16 @@ pub fn length(v: &Value, c: &LenCtx) -> Option<Len> {
             _ => {}
         }
     }
-    if has_minmax(v) {
-        return Some(expr(v, c)?.into_len());
+    match v {
+        Value::Number(n) => Some(Len::Px(*n)),
+        Value::Percent(p) => Some(Len::Pct(*p)),
+        Value::Dim(n, u) => unit_px(*n, u, c).map(Len::Px),
+        Value::Func(name, _) if is_math(name) => match walk(v, &Lengths(c))? {
+            (e, Kind::Length | Kind::Number) => Some(e.into_len()),
+            _ => None,
+        },
+        _ => None,
     }
-    let l = lin(v, c)?;
-    Some(if l.pct == 0.0 {
-        Len::Px(l.px)
-    } else if l.px == 0.0 {
-        Len::Pct(l.pct)
-    } else {
-        Len::Calc(l.px, l.pct)
-    })
 }
 
 fn px(v: &Value, c: &LenCtx) -> Option<f32> {
@@ -441,15 +269,15 @@ fn font_size(v: &Value, c: &LenCtx) -> Option<f32> {
     }
     match length(v, c)? {
         Len::Px(p) if p >= 0.0 => Some(p),
-        Len::Pct(p) => Some(c.font_size * p / 100.0),
-        Len::Calc(px, p) => Some(px + c.font_size * p / 100.0),
-        _ => None,
+        // A porcentagem é da fonte do pai.
+        l => l.resolve(c.font_size).map(|p| p.max(0.0)),
     }
 }
 
 fn font_weight(v: &Value, parent: u16) -> Option<u16> {
     match v {
-        Value::Number(n) if (1.0..=1000.0).contains(n) => Some(*n as u16),
+        // O resultado de uma conta cabe na faixa da propriedade.
+        Value::Number(n) => Some(n.clamp(1.0, 1000.0) as u16),
         Value::Ident(i) => Some(match i.to_ascii_lowercase().as_str() {
             "normal" => 400,
             "bold" => 700,
@@ -504,36 +332,18 @@ fn apply_family(s: &mut ComputedStyle, vals: &[Value]) -> bool {
     true
 }
 
-/// Número puro, inclusive `calc(1.75 / 1.25)` e `(0.9 * 16)` (sem unidades).
+/// Número puro, inclusive `calc(1.75 / 1.25)`.
 fn unitless(v: &Value) -> Option<f32> {
-    fn pure(vals: &[Value]) -> bool {
-        vals.iter().all(|v| match v {
-            Value::Number(_) | Value::Slash | Value::Delim(_) => true,
-            Value::Func(n, a) => matches!(&**n, "calc" | "") && pure(a),
-            _ => false,
-        })
-    }
-    match v {
-        Value::Number(n) => Some(*n),
-        Value::Func(n, a) if matches!(&**n, "calc" | "") && pure(a) => {
-            let c = LenCtx::new(0.0, 0.0, 0.0, 0.0);
-            calc(a, &c).map(|l| l.px)
-        }
-        _ => None,
-    }
+    eval_as(v, Kind::Number)
 }
 
 fn line_height(v: &Value, c: &LenCtx) -> Option<LineHeight> {
     if let Some(n) = unitless(v) {
-        return Some(LineHeight::Factor(n));
+        return Some(LineHeight::Factor(n.max(0.0)));
     }
     Some(match v {
         Value::Ident(i) if i.eq_ignore_ascii_case("normal") => LineHeight::Normal,
-        Value::Percent(p) => LineHeight::Px(c.font_size * p / 100.0),
-        other => match length(other, c)? {
-            Len::Px(p) => LineHeight::Px(p),
-            _ => return None,
-        },
+        other => LineHeight::Px(length(other, c)?.resolve(c.font_size)?),
     })
 }
 
@@ -610,20 +420,6 @@ fn last_kw(vals: &[Value]) -> Option<String> {
         .map(|k| k.to_ascii_lowercase())
 }
 
-fn angle_deg(v: &Value) -> Option<f32> {
-    match v {
-        Value::Dim(n, u) => Some(match &**u {
-            "deg" => *n,
-            "turn" => n * 360.0,
-            "rad" => n.to_degrees(),
-            "grad" => n * 0.9,
-            _ => return None,
-        }),
-        Value::Number(n) if *n == 0.0 => Some(0.0),
-        _ => None,
-    }
-}
-
 /// Posição (`at top left`, `50% 0%`) em frações da caixa.
 fn position_frac(vals: &[&Value]) -> (f32, f32) {
     let mut x = None;
@@ -683,7 +479,7 @@ fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option
             let mut positions = part[1..].iter().filter_map(|v| match v {
                 Value::Percent(p) => Some(Some(Len::Pct(*p))),
                 Value::Number(n) if *n == 0.0 => Some(Some(Len::Px(0.0))),
-                Value::Dim(..) if conic => angle_deg(v).map(|deg| Some(Len::Pct(deg / 3.6))),
+                Value::Dim(..) if conic => angle(v).map(|deg| Some(Len::Pct(deg / 3.6))),
                 Value::Dim(..) | Value::Func(..) => Some(length(v, c)),
                 _ => None,
             });
@@ -705,7 +501,7 @@ fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option
             let head = &part[..at.unwrap_or(part.len())];
             for (j, v) in head.iter().enumerate() {
                 if v.is_ident("from") {
-                    if let Some(ang) = head.get(j + 1).and_then(|x| angle_deg(x)) {
+                    if let Some(ang) = head.get(j + 1).and_then(|v| angle(v)) {
                         spec.angle = ang;
                     }
                 }
@@ -741,7 +537,7 @@ fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option
                 [rx, ry, ..] => spec.extent = RadialExtent::Explicit(rx, ry),
                 _ => {}
             }
-        } else if let Some(a) = angle_deg(first) {
+        } else if let Some(a) = angle(first) {
             spec.angle = a;
         } else if first.is_ident("to") {
             let (mut dx, mut dy) = (0.0f32, 0.0f32);
@@ -1347,7 +1143,7 @@ fn grid_line(vals: &[Value]) -> Option<(i16, u16)> {
         match v {
             Value::Ident(k) if k.eq_ignore_ascii_case("span") => span = true,
             Value::Ident(k) if k.eq_ignore_ascii_case("auto") => {}
-            Value::Number(x) => n = Some(*x as i32),
+            Value::Number(x) => n = Some(x.round() as i32),
             _ => return None,
         }
     }
@@ -1362,30 +1158,15 @@ fn grid_line(vals: &[Value]) -> Option<(i16, u16)> {
 
 /// Ângulo em graus, inclusive `calc(45deg * -1)` (Tailwind v4).
 fn angle(v: &Value) -> Option<f32> {
-    fn leaf(v: &Value) -> Option<Lin> {
-        match v {
-            Value::Number(n) => Some(Lin { px: *n, pct: 0.0 }),
-            Value::Func(f, a) if &**f == "calc" || f.is_empty() => calc_by(a, &leaf),
-            other => angle_deg(other).map(|d| Lin { px: d, pct: 0.0 }),
-        }
-    }
     match v {
-        Value::Func(f, a) if &**f == "calc" => calc_by(a, &leaf).map(|l| l.px),
-        other => angle_deg(other),
+        Value::Number(n) if *n == 0.0 => Some(0.0),
+        _ => eval_as(v, Kind::Angle),
     }
 }
 
 /// Fator (`1.5`, `150%`, `calc(105% * -1)`).
-fn factor(v: &Value, c: &LenCtx) -> Option<f32> {
-    match v {
-        Value::Number(n) => Some(*n),
-        Value::Percent(p) => Some(p / 100.0),
-        Value::Func(..) => {
-            let l = lin(v, c)?;
-            Some(if l.pct != 0.0 { l.pct / 100.0 } else { l.px })
-        }
-        _ => None,
-    }
+fn factor(v: &Value) -> Option<f32> {
+    eval_as(v, Kind::Number).or_else(|| eval_as(v, Kind::Percent).map(|p| p / 100.0))
 }
 
 /// Uma sombra (`inset? <x> <y> <blur>? <spread>? <cor>?`, em qualquer ordem
@@ -1459,7 +1240,7 @@ fn filter_list(vals: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option<Option<A
         let amount = |def: f32| -> Option<f32> {
             match args.first() {
                 None => Some(def),
-                Some(a) => factor(a, c).filter(|v| *v >= 0.0),
+                Some(a) => factor(a).filter(|v| *v >= 0.0),
             }
         };
         let f = match name.as_str() {
@@ -1538,7 +1319,7 @@ fn transform_list(vals: &[Value], c: &LenCtx) -> Option<Option<Arc<[TransformFn]
                 Some(v) => length(v, c).filter(|l| !matches!(l, Len::Auto | Len::Fit(_))),
             }
         };
-        let num = |i: usize| a.get(i).and_then(|v| factor(v, c));
+        let num = |i: usize| a.get(i).and_then(|v| factor(v));
         let ang = |i: usize| a.get(i).map_or(Some(0.0), |v| angle(v));
         let t = match f.to_ascii_lowercase().as_str() {
             "translate" => TransformFn::Translate(len(0)?, len(1)?),
@@ -1864,7 +1645,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         "z-index" => set!(
             s.z_index,
             match v0 {
-                Value::Number(n) => Some(Some(*n as i32)),
+                Value::Number(n) => Some(Some(n.round() as i32)),
                 _ if kw == "auto" => Some(None),
                 _ => None,
             }
@@ -1945,7 +1726,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 s.scale = [1.0; 2];
                 return true;
             }
-            let f: Option<Vec<f32>> = vals.iter().map(|v| factor(v, c)).collect();
+            let f: Option<Vec<f32>> = vals.iter().map(factor).collect();
             set!(
                 s.scale,
                 match f.as_deref() {
@@ -1968,7 +1749,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                         0.0
                     }
                 }),
-                [x, y, z, a] => match (factor(x, c), factor(y, c), factor(z, c), angle(a)) {
+                [x, y, z, a] => match (factor(x), factor(y), factor(z), angle(a)) {
                     (Some(x), Some(y), Some(z), Some(d)) if x == 0.0 && y == 0.0 => {
                         Some(d * z.signum())
                     }
@@ -2480,8 +2261,8 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             s.col_gap_normal &= !ok;
             ok
         }
-        "flex-grow" => set!(s.flex_grow, unitless(v0)),
-        "flex-shrink" => set!(s.flex_shrink, unitless(v0)),
+        "flex-grow" => set!(s.flex_grow, unitless(v0).map(|n| n.max(0.0))),
+        "flex-shrink" => set!(s.flex_shrink, unitless(v0).map(|n| n.max(0.0))),
         "flex-basis" => set!(
             s.flex_basis,
             if kw == "content" {
@@ -2490,7 +2271,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 length(v0, c)
             }
         ),
-        "order" => set!(s.order, unitless(v0).map(|n| n as i32)),
+        "order" => set!(s.order, unitless(v0).map(|n| n.round() as i32)),
         "flex" => {
             // none | auto | <grow> [<shrink>] [<basis>]
             let (g, sh, b) = match kw {
@@ -2502,7 +2283,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                     let mut basis = None;
                     for v in vals {
                         match v {
-                            Value::Number(n) if nums.len() < 2 => nums.push(*n),
+                            Value::Number(n) if nums.len() < 2 => nums.push(n.max(0.0)),
                             other => basis = length(other, c),
                         }
                     }

@@ -1460,6 +1460,7 @@ fn property(t: &[Token]) -> Option<Declaration> {
         Validity::Invalid => return None,
         v => d.quirk = v == Validity::Quirk,
     }
+    math::fold(&mut d.value);
     let now = canonical_name(&d.name);
     if *now != *d.name {
         d.name = now.into();

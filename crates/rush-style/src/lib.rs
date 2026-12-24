@@ -2086,7 +2086,9 @@ impl<'a> Cascade<'a> {
         if s.animation.is_some() {
             let resolve = |v: &[Value]| {
                 if has_var(v) {
-                    substitute(v, &vars, 0)
+                    let mut v = substitute(v, &vars, 0)?;
+                    rush_css::math::fold(&mut v);
+                    Some(v)
                 } else {
                     Some(v.to_vec())
                 }
@@ -2189,7 +2191,8 @@ impl<'a> Cascade<'a> {
                         Validity::Invalid => false,
                     };
                     match substitute(&d.value, vars, 0).filter(ok) {
-                        Some(v) => {
+                        Some(mut v) => {
+                            rush_css::math::fold(&mut v);
                             resolved = v;
                             &resolved
                         }
@@ -3665,6 +3668,36 @@ mod tests {
             Color::rgb(255, 0, 0)
         );
         assert_eq!(st.get(by_id(&doc, "one")).unwrap().font_weight, 700);
+    }
+
+    #[test]
+    fn math_everywhere() {
+        let (doc, st) = styles_for(
+            "<div id=a></div><div id=b></div>",
+            "div { --n: 3; --l: 4 }
+             #a { z-index: calc(10 * -1); order: calc(2 + 1); opacity: calc(1 / 2); flex-grow: calc(-1);
+                  font-weight: calc(500 + 9000); line-height: calc(1.5 * 1); scale: calc(1 + .5);
+                  width: round(up, 101px, 25px); height: calc(10px * pow(2, 3)); margin: hypot(3px, 4px);
+                  padding: calc(sin(30deg) * 10px); aspect-ratio: calc(16 / 9); top: mod(18px, 5px);
+                  left: abs(-2em); right: calc(sign(-3px) * 7px); min-width: 50svw; max-height: 50dvh }
+             #b { z-index: calc(var(--n) * -1); width: max(100% - 10px, round(33.4%, 5px));
+                  transform: rotate(calc(var(--l) * 45deg)); order: max(1, var(--n));
+                  grid-row: calc(1 + 1) / span calc(1 + 2); font-size: calc(1em + 4px) }",
+        );
+        let a = st.get(by_id(&doc, "a")).unwrap();
+        assert_eq!((a.z_index, a.order, a.opacity), (Some(-10), 3, 0.5));
+        assert_eq!((a.flex_grow, a.font_weight), (0.0, 1000));
+        assert_eq!(a.line_height, LineHeight::Factor(1.5));
+        assert_eq!((a.width, a.height), (Len::Px(125.0), Len::Px(80.0)));
+        assert_eq!(a.margin[TOP], Len::Px(5.0));
+        assert!((a.padding[TOP].resolve(0.0).unwrap() - 5.0).abs() < 1e-3);
+        assert_eq!(a.min_width, Len::Px(CTX.viewport_w / 2.0));
+        assert_eq!(a.max_height, Len::Px(CTX.viewport_h / 2.0));
+        let b = st.get(by_id(&doc, "b")).unwrap();
+        assert_eq!((b.z_index, b.order), (Some(-3), 3));
+        assert_eq!(b.width.resolve(200.0), Some(190.0));
+        assert_eq!(b.width.resolve(10.0), Some(5.0), "33,4% de 10px, de 5 em 5");
+        assert_eq!(b.font_size, 20.0);
     }
 
     #[test]

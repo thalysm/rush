@@ -367,3 +367,41 @@ fn valor_invalido_e_recusado() {
         ],
     );
 }
+
+#[test]
+fn contas_em_qualquer_propriedade() {
+    let cases = [
+        ("z-index", "calc(-10)", "-10"),
+        ("z-index", "calc(10 * -1)", "-10"),
+        ("z-index", "var(--z)", "-3"),
+        ("z-index", "max(1, 3)", "3"),
+        ("order", "calc(2 + 1)", "3"),
+        ("opacity", "calc(1 / 2)", "0.5"),
+        ("opacity", "calc(25% * 2)", "0.5"),
+        ("flex-grow", "calc(1 + 1)", "2"),
+        ("flex-shrink", "calc(0 + 0)", "0"),
+        ("font-weight", "calc(500 + 200)", "700"),
+        ("column-count", "calc(1 + 1)", "2"),
+        ("grid-column-start", "calc(1 + 1)", "2"),
+        ("scale", "calc(1 + .5)", "1.5"),
+        ("animation-iteration-count", "calc(1 + 1)", "2"),
+        ("tab-size", "calc(2*2)", "4"),
+        ("width", "round(up, 101px, 25px)", "125px"),
+        ("width", "calc(100px * cos(60deg))", "50px"),
+        ("width", "mod(18px, 5px)", "3px"),
+        ("width", "rem(18px, -5px)", "3px"),
+        ("width", "calc(1px * sqrt(pow(3, 2) + pow(4, 2)))", "5px"),
+        ("width", "calc(1px * round(exp(log(8))))", "8px"),
+        ("margin-top", "calc(sign(-3px) * abs(-7px))", "-7px"),
+    ];
+    let expr = |(p, v, _): &(&str, &str, &str)| {
+        format!(
+            "(() => {{ const e = document.createElement('div'); \
+             e.style.cssText = '--z:calc(3 * -1);position:relative;{p}:{v}'; document.body.append(e); \
+             return getComputedStyle(e).getPropertyValue('{p}') }})()"
+        )
+    };
+    let exprs: Vec<String> = cases.iter().map(expr).collect();
+    let pairs: Vec<(&str, &str)> = exprs.iter().zip(&cases).map(|(e, c)| (&**e, c.2)).collect();
+    check("<!DOCTYPE html><body>", "", &pairs);
+}

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use rush_css::math::{finite, op_value, Op};
 use rush_gfx::{feature, Color, FontFeatures, FontSpec, Line};
 pub use rush_gfx::{Affine, Blend, Filter, Mat4, Radii, Shadow};
 
@@ -87,8 +88,8 @@ pub enum LenExpr {
     Lin(f32, f32),
     /// Soma de termos com peso.
     Sum(Vec<(f32, LenExpr)>),
-    Min(Vec<LenExpr>),
-    Max(Vec<LenExpr>),
+    /// As demais contas (`min()`, `round()`...).
+    Op(Op, Vec<LenExpr>),
 }
 
 static EXPRS: std::sync::RwLock<Vec<LenExpr>> = std::sync::RwLock::new(Vec::new());
@@ -98,29 +99,44 @@ impl LenExpr {
         match self {
             LenExpr::Lin(px, p) => px + base * p / 100.0,
             LenExpr::Sum(v) => v.iter().map(|(k, e)| k * e.eval(base)).sum(),
-            LenExpr::Min(v) => v.iter().map(|e| e.eval(base)).fold(f32::INFINITY, f32::min),
-            LenExpr::Max(v) => v
-                .iter()
-                .map(|e| e.eval(base))
-                .fold(f32::NEG_INFINITY, f32::max),
+            LenExpr::Op(op, v) => {
+                let v: Vec<f32> = v.iter().map(|e| e.eval(base)).collect();
+                finite(op_value(*op, &v, false))
+            }
+        }
+    }
+
+    /// `self + k * other`.
+    pub(crate) fn plus(&self, k: f32, other: &LenExpr) -> LenExpr {
+        match (self, other) {
+            (LenExpr::Lin(a, p), LenExpr::Lin(b, q)) => LenExpr::Lin(a + k * b, p + k * q),
+            _ => LenExpr::Sum(vec![(1.0, self.clone()), (k, other.clone())]),
+        }
+    }
+
+    pub(crate) fn times(&self, k: f32) -> LenExpr {
+        match self {
+            LenExpr::Lin(a, p) => LenExpr::Lin(a * k, p * k),
+            _ => LenExpr::Sum(vec![(k, self.clone())]),
         }
     }
 
     /// Depende do bloco contêiner?
-    fn has_pct(&self) -> bool {
+    pub(crate) fn has_pct(&self) -> bool {
         match self {
             LenExpr::Lin(_, p) => *p != 0.0,
             LenExpr::Sum(v) => v.iter().any(|(_, e)| e.has_pct()),
-            LenExpr::Min(v) | LenExpr::Max(v) => v.iter().any(LenExpr::has_pct),
+            LenExpr::Op(_, v) => v.iter().any(LenExpr::has_pct),
         }
     }
 
     /// O comprimento equivalente; só o que não é linear vai para a tabela.
     pub fn into_len(self) -> Len {
         if !self.has_pct() {
-            return Len::Px(self.eval(0.0));
+            return Len::Px(finite(self.eval(0.0)));
         }
         if let LenExpr::Lin(px, p) = self {
+            let (px, p) = (finite(px), finite(p));
             return if px == 0.0 {
                 Len::Pct(p)
             } else {

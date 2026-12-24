@@ -383,6 +383,43 @@ pub fn math_kind(v: &Value, percent: Option<Kind>) -> Option<Kind> {
     }
 }
 
+/// O valor de uma folha que não depende do contexto.
+pub fn known(v: &Value) -> Option<(f32, Kind)> {
+    match v {
+        Value::Number(n) => Some((*n, Kind::Number)),
+        Value::Percent(p) => Some((*p, Kind::Percent)),
+        Value::Dim(n, u) => canonical(*n, u),
+        Value::Ident(k) => constant(k).map(|n| (n, Kind::Number)),
+        _ => None,
+    }
+}
+
+/// Faz as contas que não dependem do contexto (`calc(10 * -1)`, `sin(45deg)`
+/// dentro de um comprimento), em qualquer nível: quem lê os valores encontra
+/// o número pronto.
+pub fn fold(vals: &mut [Value]) {
+    for v in vals {
+        let done = match v {
+            Value::Func(name, _) if is_math(name) => eval(v, &|_| None),
+            _ => None,
+        };
+        *v = match (done, &mut *v) {
+            (Some((n, Kind::Number)), _) => Value::Number(n),
+            (Some((n, Kind::Percent)), _) => Value::Percent(n),
+            (Some((n, Kind::Angle)), _) => Value::Dim(n, "deg".into()),
+            (Some((n, Kind::Time)), _) => Value::Dim(n, "ms".into()),
+            (Some((n, Kind::Frequency)), _) => Value::Dim(n, "hz".into()),
+            (Some((n, Kind::Resolution)), _) => Value::Dim(n, "dppx".into()),
+            // Só `var()` guarda o texto como veio.
+            (_, Value::Func(name, args)) if &**name != "var" => {
+                fold(args);
+                continue;
+            }
+            _ => continue,
+        };
+    }
+}
+
 struct Eval<'a> {
     leaf: &'a dyn Fn(&Value) -> Option<(f32, Kind)>,
 }
@@ -391,12 +428,7 @@ impl Algebra for Eval<'_> {
     type T = (f32, Kind);
 
     fn leaf(&self, v: &Value) -> Option<(f32, Kind)> {
-        (self.leaf)(v).or_else(|| match v {
-            Value::Number(n) => Some((*n, Kind::Number)),
-            Value::Dim(n, u) => canonical(*n, u),
-            Value::Ident(k) => constant(k).map(|n| (n, Kind::Number)),
-            _ => None,
-        })
+        (self.leaf)(v).or_else(|| known(v))
     }
 
     fn op(&self, op: Op, args: Vec<(f32, Kind)>) -> Option<(f32, Kind)> {
