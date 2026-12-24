@@ -66,6 +66,9 @@ impl App {
 
     /// Lê o estado do navegador para a HUD e avança as animações.
     pub(super) fn sync_hud(&mut self, now: Instant) {
+        if !self.tabs.is_empty() {
+            self.settle_lists();
+        }
         let g = self.geom();
         let infos: Vec<TabInfo> = self
             .tabs
@@ -205,6 +208,10 @@ impl App {
                 favicon: t.content.as_ref().and_then(|c| c.favicon.as_ref()),
                 loading: t.loading,
                 pinned: t.pinned,
+                asleep: t
+                    .content
+                    .as_ref()
+                    .is_some_and(|c| c.discarded && c.host.is_none()),
             })
             .collect();
         self.ui_anim

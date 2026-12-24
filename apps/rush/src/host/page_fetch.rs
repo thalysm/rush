@@ -1,0 +1,251 @@
+//! O que uma página alcança, visto do processo principal: todo pedido que
+//! nasce num renderer passa por aqui antes de tocar a rede ou o disco. O
+//! renderer não é confiável: endereço, origem e referenciador que ele diz só
+//! valem depois de conferidos com o documento da trava.
+
+use std::sync::{Arc, Weak};
+
+use rush_engine::{origin_of, Destination, Request, RequestMode, Resource, ResourceLoader};
+
+use super::{FrameLock, Shared};
+use crate::internal::AppLoader;
+
+/// Ajusta um pedido do renderer às regras do processo, ou recusa.
+pub fn police(lock: Option<&str>, mut req: Request) -> Result<Request, String> {
+    let lock = lock.ok_or("nenhum documento neste processo")?;
+    if req.destination == Destination::Document || req.mode == RequestMode::Navigate {
+        return Err("navegações são feitas pelo navegador".into());
+    }
+    if !method_ok(&req.method) {
+        return Err("método recusado para a página".into());
+    }
+    // Daqui em diante só a forma normalizada: a que se confere é a mesma que
+    // a rede abre.
+    req.url = rush_net::normal_url(&req.url).ok_or("endereço inválido")?;
+    let scheme = req.url.split(':').next().unwrap_or_default();
+    match scheme {
+        "http" | "https" => {}
+        // `fetch` não lê arquivos nem de uma página que é um arquivo (como
+        // nos outros navegadores): um HTML baixado leria o disco.
+        "file" if req.destination == Destination::Fetch => {
+            return Err("fetch não lê arquivos do computador".into())
+        }
+        "file" if lock.starts_with("file:") && same_machine(lock, &req.url) => {}
+        _ => return Err(format!("esquema recusado para a página: {scheme}")),
+    }
+    // A origem e o referenciador são os do documento, não os que o
+    // renderer diz. Um documento sem origem (arquivo, página interna) é de
+    // origem opaca, e não "do próprio navegador" (`None`), que teria os
+    // cookies e a leitura de qualquer site.
+    let origin = document_origin(lock);
+    let referrer_ok = req
+        .referrer
+        .as_deref()
+        .map_or(true, |r| document_origin(r) == origin);
+    if !referrer_ok {
+        req.referrer = Some(lock.to_string());
+    }
+    req.origin = Some(origin);
+    Ok(req)
+}
+
+/// [`police`] num processo de `<iframe>`: a origem é a que o navegador deu
+/// (talvez opaca) e o pedido leva o contexto de fora.
+pub fn police_frame(
+    lock: Option<&str>,
+    frame: &FrameLock,
+    req: Request,
+) -> Result<Request, String> {
+    let lock = lock.ok_or("nenhum documento neste processo")?;
+    let mut req = police(Some(lock), req)?;
+    if !req.url.starts_with("http:") && !req.url.starts_with("https:") {
+        return Err("esquema recusado para um quadro".into());
+    }
+    req.origin = Some(frame.origin.clone().unwrap_or_else(|| "null".into()));
+    if !lock.starts_with("http") {
+        req.referrer = None;
+    }
+    req.top_site = Some(frame.context.clone());
+    Ok(req)
+}
+
+/// Origem do documento `url` para a rede: `null` se ele não tem uma.
+pub fn document_origin(url: &str) -> String {
+    origin_of(url).unwrap_or_else(|| "null".into())
+}
+
+/// O documento da trava pode dizer que agora está em `url` (`pushState`)?
+/// Mesma origem ou, sem origem, o mesmo endereço fora a consulta e o
+/// fragmento.
+pub fn same_document(lock: &str, url: &str) -> bool {
+    match (origin_of(lock), origin_of(url)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => {
+            let base = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_string();
+            base(lock) == base(url)
+        }
+        _ => false,
+    }
+}
+
+/// Método que uma página pode pedir (Fetch: um token, fora os proibidos).
+fn method_ok(m: &str) -> bool {
+    token(m) && !["CONNECT", "TRACE", "TRACK"].contains(&m.to_ascii_uppercase().as_str())
+}
+
+/// Um token do HTTP (método, subprotocolo de WebSocket).
+pub fn token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Um arquivo só alcança os da mesma máquina: abrir `file://outra/x` manda o
+/// login do Windows para ela.
+fn same_machine(a: &str, b: &str) -> bool {
+    let host = |u: &str| {
+        let rest = u.get(5..).unwrap_or_default();
+        let rest = rest.strip_prefix("//").unwrap_or_default();
+        rest.split('/').next().unwrap_or_default().to_string()
+    };
+    let b = host(b);
+    b.is_empty() || b == host(a)
+}
+
+impl Shared {
+    /// [`police`] com o documento deste processo.
+    pub(super) fn police(&self, req: Request) -> Result<Request, String> {
+        let lock = self.lock.lock().ok().and_then(|l| l.clone());
+        match self.frame() {
+            Some(f) => police_frame(lock.as_deref(), &f, req),
+            None => police(lock.as_deref(), req),
+        }
+        .and_then(crate::policy::content_filter)
+    }
+}
+
+/// Quem busca o arquivo de um `<audio>`/`<video>`: o player roda aqui no
+/// navegador, mas o pedido é da página e segue as regras dela.
+pub struct MediaLoader {
+    pub(super) shared: Weak<Shared>,
+    pub(super) loader: Arc<AppLoader>,
+}
+
+impl ResourceLoader for MediaLoader {
+    fn fetch(&self, url: &str) -> Result<Resource, String> {
+        self.fetch_subresource(url)
+    }
+
+    fn fetch_subresource(&self, url: &str) -> Result<Resource, String> {
+        let shared = self.shared.upgrade().ok_or("a página já saiu")?;
+        // Só acha algo quando o renderer divide o processo com o navegador.
+        if url.starts_with("blob:") {
+            return self.loader.fetch_subresource(url);
+        }
+        let page = shared.lock.lock().ok().and_then(|l| l.clone());
+        let req = Request::subresource(url, Destination::Other, page.as_deref());
+        let req = shared.police(req)?;
+        self.loader.request(&req).map(|r| r.into_resource())
+    }
+
+    fn resolve(&self, base: &str, href: &str) -> Option<String> {
+        self.loader.resolve(base, href)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [Destination; 6] = [
+        Destination::Style,
+        Destination::Script,
+        Destination::Font,
+        Destination::Image,
+        Destination::Fetch,
+        Destination::Other,
+    ];
+
+    fn ask(lock: &str, url: &str, d: Destination) -> Result<Request, String> {
+        police(Some(lock), Request::subresource(url, d, None))
+    }
+
+    /// Imagem, fonte, folha, script (também de worker e módulo), `fetch`
+    /// (`EventSource`, WASM, legendas) e mídia: ninguém sai da web.
+    #[test]
+    fn no_kind_of_request_reaches_the_disk_or_internal_pages() {
+        let frame = FrameLock {
+            origin: Some("https://a.com".into()),
+            context: "https://b.com/".into(),
+        };
+        for d in ALL {
+            for u in [
+                "file:///C:/Windows/win.ini",
+                "FILE:///C:/x",
+                " file:///C:/x",
+                "fi\tle:///C:/x",
+                "file://servidor/pasta/x",
+                "about:settings",
+                "about:blank",
+                "view-source:https://a.com/",
+                "data:text/plain,x",
+                "blob:https://a.com/1",
+                "ftp://a.com/x",
+                "javascript:1",
+                "",
+            ] {
+                assert!(ask("https://a.com/", u, d).is_err(), "{u:?} {d:?}");
+                let r = Request::subresource(u, d, None);
+                let r = police_frame(Some("https://a.com/"), &frame, r);
+                assert!(r.is_err(), "quadro {u:?} {d:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_local_page_is_nobody_on_the_web() {
+        let lock = "file:///C:/pagina.html";
+        for lock in [lock, "about:reader", "about:blank"] {
+            let r = ask(lock, "https://banco.test/conta", Destination::Fetch).unwrap();
+            assert_eq!(r.origin.as_deref(), Some("null"), "{lock}");
+        }
+        assert!(ask(lock, "file:///C:/estilo.css", Destination::Style).is_ok());
+        assert!(ask(lock, "file:///C:/segredo.txt", Destination::Fetch).is_err());
+        assert!(ask(lock, "file://outra/x.png", Destination::Image).is_err());
+        assert!(ask("file://srv/a.html", "file://srv/x.png", Destination::Image).is_ok());
+    }
+
+    /// O endereço conferido é o que a rede vai abrir.
+    #[test]
+    fn addresses_cannot_pretend_another_origin() {
+        let r = ask(
+            "https://a.com/",
+            r"https://b.com\@a.com/x",
+            Destination::Fetch,
+        )
+        .unwrap();
+        assert_eq!(r.url, "https://b.com/@a.com/x");
+        assert!(!rush_engine::same_origin("https://a.com/", &r.url));
+        assert_eq!(
+            origin_of(r"https://b.com\@a.com/x").as_deref(),
+            Some("https://b.com")
+        );
+        let mut r = Request::subresource("https://a.com/", Destination::Fetch, None);
+        r.method = "GET / HTTP/1.1\r\nX: 1\r\n\r\nGET".into();
+        assert!(police(Some("https://a.com/"), r.clone()).is_err());
+        r.method = "TRACE".into();
+        assert!(police(Some("https://a.com/"), r).is_err());
+    }
+
+    #[test]
+    fn a_document_only_moves_inside_itself() {
+        assert!(same_document("https://a.com/x", "https://a.com/y?z"));
+        assert!(!same_document("https://a.com/x", "https://b.a.com/x"));
+        assert!(!same_document("https://a.com/x", "file:///C:/x"));
+        assert!(!same_document("https://a.com/x", "about:settings"));
+        assert!(same_document("file:///C:/a.html", "file:///C:/a.html#b"));
+        assert!(!same_document("file:///C:/a.html", "file:///C:/b.html"));
+        assert!(same_document("about:history", "about:history?q=a"));
+        assert!(!same_document("about:blank", "about:settings"));
+    }
+}

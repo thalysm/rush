@@ -74,8 +74,6 @@ pub(crate) fn parse(vals: &[Value]) -> Option<Option<&'static str>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn keywords_images_and_inheritance() {
         let html = "<style id=css>

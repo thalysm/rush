@@ -973,6 +973,7 @@ pub(crate) fn command(
     let done = !matches!(dom::call_hook(rt, "edit", &args), Value::Bool(false));
     with(|s| {
         s.edit.goal = None;
+        crate::typed::note(s, root);
         reveal(s);
     });
     done

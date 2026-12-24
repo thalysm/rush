@@ -29,50 +29,12 @@ pub fn logo_svg(px: u32) -> String {
     )
 }
 
-fn home_html() -> &'static str {
+fn home_html() -> String {
     if crate::profile::is_private() {
-        static PRIVATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        return PRIVATE.get_or_init(|| PRIVATE_HTML.replacen("<!--LOGO-->", &logo_svg(56), 1));
+        return PRIVATE_HTML.replacen("<!--LOGO-->", &logo_svg(56), 1);
     }
-    static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HTML.get_or_init(|| HOME_HTML.replacen("<!--LOGO-->", &logo_svg(48), 1))
+    crate::newtab::page_html()
 }
-
-const HOME_HTML: &str = r#"<!doctype html>
-<title>Nova aba</title>
-<style>
-body { margin: 0; background: #f5f3fa; color: #2a2737; font-family: "Segoe UI", system-ui, sans-serif; }
-.wrap { max-width: 640px; margin: 0 auto; padding: 96px 28px 40px; }
-.brand { display: flex; align-items: center; gap: 14px; }
-.brand svg { width: 48px; height: 48px; flex-shrink: 0; }
-h1 { font-size: 48px; margin: 0; letter-spacing: -1px; color: #2a2737; }
-.sub { color: #77738a; margin: 6px 0 34px; font-size: 15px; }
-.grid { display: flex; flex-wrap: wrap; gap: 12px; }
-.card { display: block; width: 178px; padding: 14px 16px; background: #ffffff; border-radius: 12px;
-        border: 1px solid #e7e3f1; color: #2a2737; text-decoration: none; }
-.card b { display: block; margin-bottom: 3px; }
-.card span { color: #8b87a1; font-size: 13px; }
-.keys { margin-top: 44px; color: #77738a; font-size: 13px; line-height: 2; }
-kbd { font-family: monospace; font-size: 12px; background: #ebe7f5; color: #4a4660; border-radius: 4px; margin-right: 4px; }
-</style>
-<div class="wrap">
-  <div class="brand"><!--LOGO--><h1>rush</h1></div>
-  <p class="sub">Navegador leve com motor próprio, escrito do zero em Rust.</p>
-  <div class="grid">
-    <a class="card" href="https://en.wikipedia.org/wiki/Web_browser"><b>Wikipedia</b><span>en.wikipedia.org</span></a>
-    <a class="card" href="https://news.ycombinator.com/"><b>Hacker News</b><span>news.ycombinator.com</span></a>
-    <a class="card" href="https://html.duckduckgo.com/html/"><b>DuckDuckGo</b><span>busca sem JavaScript</span></a>
-    <a class="card" href="https://doc.rust-lang.org/book/"><b>The Rust Book</b><span>doc.rust-lang.org</span></a>
-    <a class="card" href="https://lite.cnn.com/"><b>CNN Lite</b><span>lite.cnn.com</span></a>
-    <a class="card" href="https://text.npr.org/"><b>NPR Text</b><span>text.npr.org</span></a>
-  </div>
-  <div class="keys">
-    <kbd>&nbsp;Ctrl L&nbsp;</kbd> endereço &nbsp; <kbd>&nbsp;Ctrl T&nbsp;</kbd> nova aba &nbsp; <kbd>&nbsp;Ctrl W&nbsp;</kbd> fechar aba<br>
-    <kbd>&nbsp;Ctrl B&nbsp;</kbd> modo compacto &nbsp; <kbd>&nbsp;Alt ←&nbsp;</kbd> <kbd>&nbsp;Alt →&nbsp;</kbd> voltar e avançar<br>
-    <kbd>&nbsp;F5&nbsp;</kbd> recarregar &nbsp; <kbd>&nbsp;Ctrl Tab&nbsp;</kbd> próxima aba
-  </div>
-</div>
-"#;
 
 /// Nova aba da janela privada: o que ela faz e o que não faz.
 const PRIVATE_HTML: &str = r##"<!doctype html>
@@ -183,8 +145,8 @@ impl ResourceLoader for AppLoader {
             });
         }
         let html = match url {
-            "about:home" | "about:newtab" => home_html(),
-            "about:blank" => "",
+            u if crate::newtab::is_home(u) => home_html(),
+            "about:blank" => String::new(),
             u if u.starts_with("about:") => {
                 return Err(format!("página interna desconhecida: {u}"))
             }
@@ -193,8 +155,8 @@ impl ResourceLoader for AppLoader {
         Ok(Resource {
             url: url.into(),
             status: 200,
-            content_type: "text/html".into(),
-            body: html.as_bytes().to_vec(),
+            content_type: "text/html; charset=utf-8".into(),
+            body: html.into_bytes(),
         })
     }
 

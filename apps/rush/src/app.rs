@@ -51,6 +51,7 @@ mod ime;
 mod links;
 mod login;
 mod menu;
+mod naps;
 mod pagefile;
 mod panels;
 mod picker;
@@ -215,8 +216,10 @@ pub struct TabContent {
     hung: bool,
     /// Aba descartada em segundo plano (recarrega ao ser ativada).
     discarded: bool,
-    /// Relógio lógico do último uso (para eviction LRU de abas em segundo plano).
+    /// Relógio lógico do último uso (ordena a busca de abas).
     last_active: u64,
+    /// Hora em que a aba esteve na tela pela última vez.
+    used: Instant,
     /// Fator de zoom por aba (1.0 = 100%).
     zoom: f32,
     /// Favicon decodificado (até 32x32) da página atual.
@@ -260,6 +263,7 @@ impl TabContent {
             hung: false,
             discarded: false,
             last_active,
+            used: Instant::now(),
             zoom,
             favicon: None,
             opener: None,
@@ -295,55 +299,6 @@ struct ShownVideo {
 
 /// Contador das camadas sobre vídeos recebidas.
 static OVERLAY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-const DEFAULT_MAX_BG_TABS: usize = 3;
-const DEFAULT_MAX_MB: usize = 512;
-
-/// Abas vivas em segundo plano: `RUSH_MAX_BG_TABS`, senão as configurações.
-fn max_bg_tabs(configured: usize) -> usize {
-    std::env::var("RUSH_MAX_BG_TABS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(if configured == 0 {
-            DEFAULT_MAX_BG_TABS
-        } else {
-            configured
-        })
-}
-
-/// Teto de memória (MiB): `RUSH_MAX_MB`, senão as configurações.
-fn max_total_mb(configured: usize) -> usize {
-    std::env::var("RUSH_MAX_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(if configured == 0 {
-            DEFAULT_MAX_MB
-        } else {
-            configured
-        })
-}
-
-/// Escolhe o índice da aba em segundo plano a descartar (LRU) quando há mais
-/// de `max_bg` renderers vivos em segundo plano ou o uso total ultrapassa
-/// `max_mb` MiB.
-fn pick_discard_victim(
-    bg_live: &[(usize, u64, u64)],
-    total_bytes: u64,
-    max_bg: usize,
-    max_mb: usize,
-) -> Option<usize> {
-    if bg_live.is_empty() {
-        return None;
-    }
-    let total_mb = (total_bytes / (1024 * 1024)) as usize;
-    if bg_live.len() <= max_bg && total_mb <= max_mb {
-        return None;
-    }
-    bg_live
-        .iter()
-        .min_by_key(|&&(_, last, _)| last)
-        .map(|&(idx, _, _)| idx)
-}
 
 /// Px CSS por "dente" da roda do mouse (o mesmo do Chrome).
 const WHEEL_STEP: f32 = 100.0;
@@ -749,6 +704,9 @@ impl App {
             let Some(c) = t.content.as_mut() else {
                 continue;
             };
+            if i == active || c.shown {
+                c.used = Instant::now();
+            }
             if i == active {
                 c.last_active = self.shared.tick();
             }
@@ -1132,15 +1090,14 @@ impl App {
         let doc_url = result
             .as_ref()
             .map_or_else(|_| url.clone(), |r| r.url.clone());
-        let content = self.tabs.get_mut(id).and_then(|t| t.content.as_mut());
+        let mut content = self.tabs.get_mut(id).and_then(|t| t.content.as_mut());
         let fresh = content.as_ref().is_some_and(|c| c.fresh_nav == Some(seq));
-        let content = content.map(|c| {
+        if let Some(c) = &mut content {
             c.raw = doc_raw;
             if fresh {
                 c.frames.load_fresh();
             }
-            c
-        });
+        }
         if let Some(h) = content.and_then(|c| c.host.as_mut()) {
             h.send(&entry);
             h.set_fresh(fresh);
@@ -1260,6 +1217,7 @@ impl App {
         self.close_shot();
         self.close_fill_menu();
         self.close_picker();
+        self.x.reveal = true;
         self.find_again();
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
@@ -1645,6 +1603,8 @@ impl App {
                 if let Some(h) = self.host_of_tab(id) {
                     h.set_fresh(false);
                 }
+                // Carregou: já pode dormir se houver abas demais.
+                self.enforce_tab_budget();
                 // Depuração: `RUSH_PRINT_PREVIEW=1` abre a pré-visualização
                 // de impressão quando a primeira página termina de carregar.
                 static ONCE: std::sync::atomic::AtomicBool =
@@ -1838,6 +1798,7 @@ impl App {
             | ToBrowser::Panic(_)
             | ToBrowser::Captured { .. }
             | ToBrowser::MediaCommand { .. }
+            | ToBrowser::Typed(_)
             | ToBrowser::Cdm(_) => {}
             ToBrowser::Privileged(text) => self.on_privileged(id, text),
             ToBrowser::Printed { id: rid, result } => self.on_printed(id, rid, result),
@@ -3205,8 +3166,9 @@ impl App {
         self.paint_tab_drag(p, g);
         self.paint_side(p, g, now);
 
-        // Rodapé com diagnóstico (medir é parte do projeto).
-        if let Some(c) = tab.and_then(|t| t.content.as_ref()) {
+        // Medições da página (Configurações > Desempenho).
+        let stats = tab.filter(|_| g.m.show_stats);
+        if let Some(c) = stats.and_then(|t| t.content.as_ref()) {
             let st = &c.stats;
             let mem = c
                 .host
@@ -3440,6 +3402,7 @@ impl App {
                 self.note_bounds();
                 self.close_fill_menu();
                 self.close_picker();
+                self.x.reveal = true;
                 self.redraw();
             }
             WindowEvent::Moved(_) => self.note_bounds(),
@@ -3533,6 +3496,9 @@ impl App {
             return;
         }
         if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
+            return;
+        }
+        if self.sidebar_wheel(dy, smooth) {
             return;
         }
         if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
@@ -3753,31 +3719,7 @@ mod tests {
     }
 
     #[test]
-    fn discard_policy_evicts_lru_over_3_background_tabs_and_preserves_history() {
-        // 4 abas em segundo plano (excede o teto de 3): escolhe a de menor last_active.
-        let bg = vec![
-            (0, 10, 20 << 20),
-            (1, 5, 20 << 20),
-            (2, 30, 20 << 20),
-            (4, 20, 20 << 20),
-        ];
-        assert_eq!(
-            pick_discard_victim(&bg, 100 << 20, DEFAULT_MAX_BG_TABS, DEFAULT_MAX_MB),
-            Some(1)
-        );
-        // Com 3 abas em segundo plano e dentro do orçamento de 512 MB: não descarta.
-        let ok = vec![(0, 10, 20 << 20), (2, 30, 20 << 20), (4, 20, 20 << 20)];
-        assert_eq!(
-            pick_discard_victim(&ok, 100 << 20, DEFAULT_MAX_BG_TABS, DEFAULT_MAX_MB),
-            None
-        );
-        // Com 3 abas em segundo plano mas acima de 512 MB: descarta a LRU (índice 0).
-        assert_eq!(
-            pick_discard_victim(&ok, 600 << 20, DEFAULT_MAX_BG_TABS, DEFAULT_MAX_MB),
-            Some(0)
-        );
-
-        // Verifica que Tab<TabContent> preserva URL, histórico e scroll_y ao descartar.
+    fn sleeping_tab_keeps_history_and_scroll() {
         let mut tabs = Tabs::<TabContent>::new();
         let id = tabs.open();
         {

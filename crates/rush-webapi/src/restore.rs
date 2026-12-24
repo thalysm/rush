@@ -82,7 +82,7 @@ fn controls(s: &State) -> Vec<(String, NodeId)> {
     out
 }
 
-fn is_check(s: &State, id: NodeId) -> bool {
+pub(crate) fn is_check(s: &State, id: NodeId) -> bool {
     s.doc.is_tag(id, "input") && matches!(&*dom::input_type(s, id), "checkbox" | "radio")
 }
 
@@ -96,7 +96,7 @@ fn chosen(s: &State, id: NodeId, on: &dyn Fn(NodeId) -> bool) -> String {
 }
 
 /// O valor do campo, se não é o de fábrica.
-fn changed(s: &State, id: NodeId) -> Option<String> {
+pub(crate) fn changed(s: &State, id: NodeId) -> Option<String> {
     let has = |id: NodeId, a: &str| s.doc.element(id).is_some_and(|e| e.attr(a).is_some());
     if is_check(s, id) {
         let on = s.doc.is_on(id);
