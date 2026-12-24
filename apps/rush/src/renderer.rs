@@ -34,8 +34,9 @@ use rush_engine::{
 };
 use rush_gfx::{Color, DisplayItem, Rect};
 use rush_ipc::{
-    read_message, write_message, Button, Commit, Cursor, Disposition, FetchResponse, Frame, IRect,
-    InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport, WsEventMsg,
+    read_message, write_message, Button, Commit, Cursor, Disposition, FetchResponse, FormState,
+    Frame, IRect, InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
+    WsEventMsg,
 };
 use rush_paint::Canvas;
 use rush_text::{DocFonts, Fonts};
@@ -514,6 +515,8 @@ mod breathe;
 mod debug;
 mod devtools;
 mod filter;
+mod find;
+mod forms;
 mod frames;
 mod history;
 mod inspect;
@@ -563,9 +566,7 @@ struct PageState {
     last_rebuild: Instant,
     rebuild_cost: Duration,
     /// Busca na página (`Ctrl+F`).
-    find_query: String,
-    find_matches: Vec<Rect>,
-    find_current: Option<usize>,
+    find: find::Find,
     /// Seleção de texto na página.
     text_runs: Vec<TextRun>,
     text_runs_gen: u64,
@@ -654,6 +655,7 @@ struct Renderer {
     /// `<iframe>` em outros processos (`renderer/frames.rs`).
     frames: frames::Side,
     fill: autofill::Autofill,
+    forms: forms::Forms,
     /// Imagens animadas (`renderer/anim.rs`).
     anims: anim::Anims,
     out: Arc<Out>,
@@ -886,6 +888,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         shot: shot::Shot::default(),
         frames: frames::Side::default(),
         fill: autofill::Autofill::default(),
+        forms: forms::Forms::default(),
         anims: anim::Anims::default(),
         epoch: Instant::now(),
         clock: FrameClock::new(120.0),
@@ -1213,6 +1216,8 @@ impl Renderer {
             self.apply_dom_changes();
             self.maybe_frame();
             self.fill_tick();
+            self.forms_tick();
+            self.find_refresh();
             self.queue_dynamic_images();
             if let Some(pr) = self.profile.as_mut() {
                 pr.js += t1 - t_js;
@@ -1298,6 +1303,9 @@ impl Renderer {
             }
         };
         if let Some(t) = self.shot.wake() {
+            sooner(t);
+        }
+        if let Some(t) = self.forms.wake() {
             sooner(t);
         }
         let running = self
@@ -1477,6 +1485,7 @@ impl Renderer {
                     if let Some(a) = self.page.as_mut().and_then(|p| p.aim.as_mut()) {
                         a.loaded();
                     }
+                    self.forms_loaded();
                     self.perf.loaded();
                     self.out.send(&ToBrowser::Loaded { nav });
                     self.frames_loaded();
@@ -1507,8 +1516,14 @@ impl Renderer {
             }
             ToRenderer::Devtools(msg) => self.devtools_message(&msg),
             ToRenderer::Frames(m) => self.frames_message(m),
-            ToRenderer::Fill(c) => self.fill_command(&c),
-            ToRenderer::Picked(a) => self.picked(&a),
+            ToRenderer::Fill(c) => {
+                self.forms.touched();
+                self.fill_command(&c)
+            }
+            ToRenderer::Picked(a) => {
+                self.forms.touched();
+                self.picked(&a)
+            }
             ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Expect { nav, url } => self.expect(nav, url),
@@ -1516,11 +1531,13 @@ impl Renderer {
                 before,
                 after,
                 scroll,
+                form,
             } => {
                 self.entry = Some(history::Entry {
                     before,
                     after,
                     scroll,
+                    form,
                 })
             }
             ToRenderer::Resize { view, surface } => {
@@ -1596,6 +1613,7 @@ impl Renderer {
                         | InputEvent::Compose { .. }
                 ) {
                     self.last_gesture = Some(Instant::now());
+                    self.forms.touched();
                 }
                 if !self.frame_input(seq, &event) {
                     self.input(event);
@@ -1641,11 +1659,7 @@ impl Renderer {
                 self.nav = self.nav.saturating_add(1);
                 self.loader.set_nav(self.nav);
             }
-            ToRenderer::Find {
-                query,
-                forward,
-                step,
-            } => self.find_in_page(&query, forward, step),
+            ToRenderer::Find(c) => self.find_command(c),
             ToRenderer::ContextQuery { id, x, y } => {
                 let link = self.link_at(x, y);
                 self.out.send(&ToBrowser::ContextMenu { id, x, y, link });
@@ -2096,7 +2110,7 @@ impl Renderer {
             }
             j
         });
-        let entry = self.entry.take().unwrap_or_default();
+        let mut entry = self.entry.take().unwrap_or_default();
         let (prepared, seed) = prepared.map(|b| (Box::new(b.0), b.1)).unzip();
         let js = js.map(|mut j| {
             // O ambiente foi montado no pedido; os quadros da aba podem ter
@@ -2107,6 +2121,13 @@ impl Renderer {
             }
             if !self.frames.inner() {
                 j.web().set_history_around(entry.before, entry.after);
+                let form = std::mem::take(&mut entry.form);
+                let rest = if form.0.is_empty() {
+                    FormState::default()
+                } else {
+                    j.web().restore_form(&mut page, form.clone())
+                };
+                self.forms = forms::Forms::start(form, rest);
             }
             let (w, h) = (self.view.width, self.view.height);
             if let Some(seed) =
@@ -2158,9 +2179,7 @@ impl Renderer {
             restoring_images: HashSet::new(),
             last_rebuild: Instant::now(),
             rebuild_cost: Duration::ZERO,
-            find_query: String::new(),
-            find_matches: Vec::new(),
-            find_current: None,
+            find: find::Find::default(),
             text_runs: Vec::new(),
             text_runs_gen: u64::MAX,
             sel_anchor: None,
@@ -2562,6 +2581,7 @@ impl Renderer {
         self.send_media_cmds(out.media_commands);
         self.history_ops(out.history);
         if let Some((url, replace)) = out.navigate {
+            self.forms_flush();
             match out.post {
                 Some(post) => {
                     self.out.send(&ToBrowser::NavigatePost { url, post });
@@ -2996,125 +3016,6 @@ impl Renderer {
                 // A página pode ter mudado no `afterprint`: quadro novo.
                 let _ = self.tx.send(Event::Js);
             }
-        }
-    }
-
-    fn find_in_page(&mut self, query: &str, forward: bool, step: bool) {
-        if self.pdf.is_some() {
-            self.pdf_find(query, forward, step);
-            return;
-        }
-        let Some(p) = self.page.as_mut() else {
-            self.out.send(&ToBrowser::FindResult {
-                current: 0,
-                total: 0,
-            });
-            return;
-        };
-        if query.is_empty() {
-            let had = !p.find_matches.is_empty();
-            p.find_query.clear();
-            p.find_matches.clear();
-            p.find_current = None;
-            self.out.send(&ToBrowser::FindResult {
-                current: 0,
-                total: 0,
-            });
-            if had {
-                self.full = true;
-            }
-            return;
-        }
-        let recompute = !step || p.find_query != query;
-        if recompute {
-            p.find_query = query.to_string();
-            p.find_matches.clear();
-            if let Some(live) = p.live.as_ref() {
-                let q_chars: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
-                if !q_chars.is_empty() {
-                    self.fonts.set_scope(Some(p.font_owner));
-                    let fonts: &dyn rush_gfx::TextMeasurer = &*self.fonts;
-                    for item in &live.tree.items {
-                        let DisplayItem::Text {
-                            x,
-                            baseline,
-                            text,
-                            font,
-                            ..
-                        } = item
-                        else {
-                            continue;
-                        };
-                        let t_chars: Vec<(usize, char)> = text
-                            .char_indices()
-                            .flat_map(|(bi, c)| c.to_lowercase().map(move |lc| (bi, lc)))
-                            .collect();
-                        if t_chars.len() < q_chars.len() {
-                            continue;
-                        }
-                        let lm = fonts.line_metrics(font);
-                        let h = (lm.ascent + lm.descent).max(font.size);
-                        let mut i = 0;
-                        while i + q_chars.len() <= t_chars.len() {
-                            let matched =
-                                (0..q_chars.len()).all(|j| t_chars[i + j].1 == q_chars[j]);
-                            if matched {
-                                let start_b = t_chars[i].0;
-                                let end_b = if i + q_chars.len() < t_chars.len() {
-                                    t_chars[i + q_chars.len()].0
-                                } else {
-                                    text.len()
-                                };
-                                let prefix_w = fonts.advance(&text[..start_b], font);
-                                let match_w = fonts.advance(&text[start_b..end_b], font).max(4.0);
-                                p.find_matches.push(Rect::new(
-                                    x + prefix_w,
-                                    baseline - lm.ascent,
-                                    match_w,
-                                    h,
-                                ));
-                                i += q_chars.len();
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            p.find_current = if p.find_matches.is_empty() {
-                None
-            } else {
-                let sy = p.scroll_y;
-                Some(
-                    p.find_matches
-                        .iter()
-                        .position(|r| r.bottom() >= sy)
-                        .unwrap_or(0),
-                )
-            };
-        } else if !p.find_matches.is_empty() {
-            let n = p.find_matches.len();
-            let cur = p.find_current.unwrap_or(0);
-            p.find_current = Some(if forward {
-                (cur + 1) % n
-            } else {
-                (cur + n - 1) % n
-            });
-        }
-        let current = p.find_current.map_or(0, |i| i as u32 + 1);
-        let total = p.find_matches.len() as u32;
-        let scroll_target = p.find_current.and_then(|idx| {
-            let r = p.find_matches[idx];
-            if r.y < p.scroll_y + 16.0 || r.bottom() > p.scroll_y + self.view.height - 16.0 {
-                Some((r.y - self.view.height * 0.35).max(0.0))
-            } else {
-                None
-            }
-        });
-        self.out.send(&ToBrowser::FindResult { current, total });
-        self.full = true;
-        if let Some(target) = scroll_target {
-            self.scroll_to(target);
         }
     }
 
@@ -4112,7 +4013,7 @@ impl Renderer {
             .flatten()
             .map(|old| scroll - old)
             .filter(|&d| d != 0 && d.unsigned_abs() < ph);
-        let rects_to_paint: Vec<Rect> = if let Some(d) = scroll_delta {
+        let mut rects_to_paint: Vec<Rect> = if let Some(d) = scroll_delta {
             let n = d.unsigned_abs();
             let mut dirty_rects = Vec::new();
             let strip = if d > 0 {
@@ -4183,6 +4084,7 @@ impl Renderer {
             };
             vec![r]
         };
+        find::whole_boxes(p, &mut rects_to_paint, whole, s, scroll as f32);
         // Compõe na superfície: desloca em-lugar na rolagem e repinta só as faixas/fixed/danos.
         let px = surface.pixels();
         if let Some(d) = scroll_delta {
@@ -4206,23 +4108,17 @@ impl Renderer {
                     c.fill_rect(sr, Color::rgba(76, 132, 255, 95));
                 }
             }
-            for (i, m) in p.find_matches.iter().enumerate() {
-                let sr = Rect::new(m.x * s, m.y * s - scroll as f32, m.w * s, m.h * s);
-                let hit = sr.intersect(&r);
-                if hit.w > 0.0 && hit.h > 0.0 {
-                    let col = if p.find_current == Some(i) {
-                        Color::rgba(255, 145, 50, 155)
-                    } else {
-                        Color::rgba(255, 235, 59, 115)
-                    };
-                    c.fill_rect(sr, col);
-                }
-            }
+            find::paint(p, px, pw as usize, r, s, scroll as f32, false);
+            let mut c = raster::canvas(px, pw, ph, clear);
+            c.set_clip(r);
             if r.w * r.h > 256.0 * 256.0 {
                 c.draw_list_parallel(&live.tree.fixed, 0.0, 0.0, s, &*self.fonts);
             } else {
                 c.draw_list(&live.tree.fixed, 0.0, 0.0, s, &*self.fonts);
             }
+            find::paint(p, px, pw as usize, r, s, scroll as f32, true);
+            let mut c = raster::canvas(px, pw, ph, clear);
+            c.set_clip(r);
             devtools::paint(
                 &self.devtools,
                 p,
@@ -4979,6 +4875,7 @@ mod tests {
             shot: shot::Shot::default(),
             frames: frames::Side::default(),
             fill: autofill::Autofill::default(),
+            forms: forms::Forms::default(),
             anims: anim::Anims::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),
@@ -5052,9 +4949,7 @@ mod tests {
             restoring_images: HashSet::new(),
             last_rebuild: Instant::now(),
             rebuild_cost: Duration::ZERO,
-            find_query: String::new(),
-            find_matches: Vec::new(),
-            find_current: None,
+            find: find::Find::default(),
             text_runs: Vec::new(),
             text_runs_gen: u64::MAX,
             sel_anchor: None,

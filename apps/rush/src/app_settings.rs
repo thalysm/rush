@@ -543,17 +543,6 @@ impl App {
         crate::omnibox::ascii_host(&url).unwrap_or(url)
     }
 
-    pub(super) fn open_find(&mut self) {
-        self.find_open = true;
-        self.ctx_menu = None;
-        self.blur_url();
-        self.find_cursor = self.find_query.len();
-        if !self.find_query.is_empty() {
-            self.send_find(true, false);
-        }
-        self.redraw();
-    }
-
     pub(super) fn go_home(&mut self) {
         let home = self.cfg.s.startup.home_page.clone();
         if self.tabs.is_empty() {
@@ -659,18 +648,13 @@ impl App {
         let mut tabs = Vec::new();
         let mut active = 0;
         for (i, t) in self.tabs.iter().enumerate() {
-            let (entries, index) = t.history.entries();
-            if entries.is_empty() {
+            if t.history.is_empty() {
                 continue;
             }
             if i == self.tabs.active_index() {
                 active = tabs.len();
             }
-            let mut saved = SavedTab::new(&t.title, entries, index);
-            saved.pinned = t.pinned;
-            saved.muted = t.muted;
-            saved.group = t.group;
-            tabs.push(saved);
+            tabs.push(saved_tab(t));
         }
         let mut workspaces = self.x.ws.clone();
         workspaces.active = self.tabs.group();
@@ -716,26 +700,35 @@ impl App {
         }
     }
 
+    /// Uma aba guardada, com o histórico e a rolagem dela, ainda dormindo.
+    pub(super) fn restore_tab(&mut self, t: &SavedTab) -> rush_core::TabId {
+        let id = self.tabs.open();
+        let clock = self.shared.tick();
+        let zoom = self.cfg.default_zoom();
+        if let Some(tab) = self.tabs.get_mut(id) {
+            tab.history = rush_core::History::from_entries(t.history.clone(), t.index)
+                .with_scrolls(&t.scrolls);
+            tab.muted = t.muted;
+            tab.title = if t.title.is_empty() {
+                rush_core::display_host(t.url().unwrap_or("")).to_string()
+            } else {
+                t.title.clone()
+            };
+            let mut c = TabContent::fresh(clock, zoom);
+            c.discarded = true;
+            tab.content = Some(c);
+        }
+        id
+    }
+
     /// Põe nesta janela (vazia) as abas de uma janela salva: só a ativa
     /// carrega já; as outras ficam "dormindo" e carregam quando escolhidas.
     pub(super) fn restore_window(&mut self, saved: &Session) {
-        let zoom = self.cfg.default_zoom();
         for t in &saved.tabs {
-            let id = self.tabs.open();
-            let clock = self.shared.tick();
+            let id = self.restore_tab(t);
             if let Some(tab) = self.tabs.get_mut(id) {
-                tab.history = rush_core::History::from_entries(t.history.clone(), t.index);
                 tab.pinned = t.pinned;
-                tab.muted = t.muted;
                 tab.group = t.group;
-                tab.title = if t.title.is_empty() {
-                    rush_core::display_host(t.url().unwrap_or("")).to_string()
-                } else {
-                    t.title.clone()
-                };
-                let mut c = TabContent::fresh(clock, zoom);
-                c.discarded = true;
-                tab.content = Some(c);
             }
         }
         // Espaços de trabalho: só as abas do espaço salvo (e as fixadas)
@@ -762,24 +755,29 @@ impl App {
             return;
         };
         self.x.ws = front.workspaces.clone();
-        let zoom = self.cfg.default_zoom();
         let pinned = saved.windows.iter().flat_map(|w| &w.tabs);
         for t in pinned.filter(|t| t.pinned) {
-            let id = self.tabs.open();
-            let clock = self.shared.tick();
+            let id = self.restore_tab(t);
             if let Some(tab) = self.tabs.get_mut(id) {
-                tab.history = rush_core::History::from_entries(t.history.clone(), t.index);
-                tab.title = t.title.clone();
                 tab.pinned = true;
-                tab.muted = t.muted;
-                let mut c = TabContent::fresh(clock, zoom);
-                c.discarded = true;
-                tab.content = Some(c);
             }
         }
         self.tabs.switch_group(self.x.ws.active);
         self.sync_all_tab_audio();
     }
+}
+
+/// A aba como ela volta depois (sessão, `Ctrl+Shift+T`).
+pub(super) fn saved_tab(t: &rush_core::Tab<TabContent>) -> SavedTab {
+    let (entries, index) = t.history.entries();
+    // Dormindo, a rolagem que vale é a do histórico.
+    let loaded = t.content.as_ref().is_some_and(|c| c.host.is_some());
+    let shown = (loaded && !t.history.shown_url().is_empty()).then_some(t.scroll_y);
+    let mut saved = SavedTab::new(&t.title, entries, &t.history.scrolls(shown), index);
+    saved.pinned = t.pinned;
+    saved.muted = t.muted;
+    saved.group = t.group;
+    saved
 }
 
 /// O que os renderers aplicam de uma versão das configurações.

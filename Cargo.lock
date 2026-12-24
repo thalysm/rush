@@ -1818,6 +1818,7 @@ dependencies = [
  "rush-canvas",
  "rush-font",
  "rush-gfx",
+ "rush-unicode",
 ]
 
 [[package]]

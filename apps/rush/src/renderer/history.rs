@@ -16,11 +16,13 @@ use super::{same_document, PageState, Renderer};
 const GROW: Duration = Duration::from_secs(2);
 
 /// Entrada do histórico em que o próximo documento vai (`ToRenderer::Entry`).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct Entry {
     pub before: u32,
     pub after: u32,
     pub scroll: f32,
+    /// O que estava preenchido.
+    pub form: rush_ipc::FormState,
 }
 
 /// Onde a página que abriu deve aparecer. Vale a cada layout até ela
@@ -232,6 +234,7 @@ impl Renderer {
     }
 
     pub(super) fn open_here(&mut self, url: String, replace: bool) {
+        self.forms_flush();
         self.out.send(&ToBrowser::Open {
             url,
             disposition: if replace {

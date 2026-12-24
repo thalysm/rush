@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rush_canvas::{Context2D, Paint};
 use rush_gfx::{Affine, Color, Image};
+use rush_unicode::search::Options;
 
 use crate::crypt::Crypto;
 use crate::file::{File, OpenError};
@@ -407,9 +408,9 @@ impl Document {
 
     /// Ocorrências de `query` na página: os retângulos (x, y, largura e
     /// altura em pontos) de cada uma, um por trecho de linha.
-    pub fn search(&self, i: usize, query: &str, extra: i32) -> Vec<Vec<[f32; 4]>> {
+    pub fn search(&self, i: usize, query: &str, o: Options, extra: i32) -> Vec<Vec<[f32; 4]>> {
         let runs = self.text(i, extra);
-        lines::search(&runs, query)
+        lines::search(&runs, query, o)
             .into_iter()
             .map(|((r0, u0), (r1, u1))| {
                 (r0..=r1)
