@@ -35,6 +35,10 @@ use crate::convert;
 use crate::internal::AppLoader;
 use crate::platform::{self, Route};
 
+mod page_fetch;
+pub use page_fetch::police;
+use page_fetch::{document_origin, same_document, token, MediaLoader};
+
 /// Como isolar as páginas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isolation {
@@ -179,6 +183,12 @@ impl Shared {
             Some(f) => f.storage_key(),
             None => origin_of(url),
         }
+    }
+
+    /// `url` é um endereço do documento da trava?
+    fn at_home(&self, url: &str) -> bool {
+        let lock = self.lock.lock().ok().and_then(|l| l.clone());
+        lock.is_some_and(|l| same_document(&l, url))
     }
 
     fn send(&self, m: &ToRenderer) -> bool {
@@ -909,8 +919,10 @@ fn spawn_reader(
                             }
                         }
                         let sh = Arc::clone(&shared);
-                        let l: Arc<dyn rush_engine::ResourceLoader> =
-                            Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
+                        let l: Arc<dyn rush_engine::ResourceLoader> = Arc::new(MediaLoader {
+                            shared: Arc::downgrade(&shared),
+                            loader: Arc::clone(&loader),
+                        });
                         let fwd = Arc::new(Mutex::new(FrameForward::default()));
                         let dispose = matches!(cmd, rush_ipc::MediaCommandKind::Dispose);
                         // Reprodução automática bloqueada para o site: sem
@@ -997,6 +1009,29 @@ fn spawn_reader(
                                 }
                             });
                     }
+                    // O endereço que a página diz ter decide contexto, cookies
+                    // e o que os quadros dela alcançam: só dentro do
+                    // documento da trava.
+                    ToBrowser::Url(u) | ToBrowser::HistoryPush(u) if !shared.at_home(&u) => {}
+                    ToBrowser::PostMessage {
+                        target_origin,
+                        data,
+                        source_url,
+                        to_opener,
+                    } => {
+                        let at = shared.lock.lock().ok().and_then(|l| l.clone());
+                        let source_url = match at {
+                            Some(at) if !same_document(&at, &source_url) => at,
+                            _ => source_url,
+                        };
+                        let m = ToBrowser::PostMessage {
+                            target_origin,
+                            data,
+                            source_url,
+                            to_opener,
+                        };
+                        (shared.sink)(shared.id, HostEvent::Msg(m));
+                    }
                     m => (shared.sink)(shared.id, HostEvent::Msg(m)),
                 }
             }
@@ -1054,52 +1089,6 @@ fn fill_origin(shared: &Shared, nav: u64) -> Option<String> {
 }
 
 // --------------------------------------------------------- serviço de rede
-
-/// Ajusta um pedido do renderer às regras do processo, ou recusa.
-pub fn police(lock: Option<&str>, mut req: Request) -> Result<Request, String> {
-    let lock = lock.ok_or("nenhum documento neste processo")?;
-    if req.destination == Destination::Document || req.mode == RequestMode::Navigate {
-        return Err("navegações são feitas pelo navegador".into());
-    }
-    let scheme = req
-        .url
-        .split_once(':')
-        .map(|(s, _)| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match scheme.as_str() {
-        "http" | "https" => {}
-        "file" if lock.starts_with("file:") => {}
-        _ => return Err(format!("esquema recusado para a página: {scheme}")),
-    }
-    // A origem e o referenciador são os do documento, não os que o
-    // renderer diz.
-    let origin = origin_of(lock);
-    let referrer_ok = req
-        .referrer
-        .as_deref()
-        .map_or(true, |r| origin_of(r) == origin);
-    if !referrer_ok {
-        req.referrer = Some(lock.to_string());
-    }
-    req.origin = origin;
-    Ok(req)
-}
-
-/// [`police`] num processo de `<iframe>`: a origem é a que o navegador deu
-/// (talvez opaca) e o pedido leva o contexto de fora.
-fn police_frame(lock: Option<&str>, frame: &FrameLock, req: Request) -> Result<Request, String> {
-    let lock = lock.ok_or("nenhum documento neste processo")?;
-    if !req.url.starts_with("http:") && !req.url.starts_with("https:") {
-        return Err("esquema recusado para um quadro".into());
-    }
-    let mut req = police(Some(lock), req)?;
-    req.origin = Some(frame.origin.clone().unwrap_or_else(|| "null".into()));
-    if !lock.starts_with("http") {
-        req.referrer = None;
-    }
-    req.top_site = Some(frame.context.clone());
-    Ok(req)
-}
 
 /// ORB pequeno: o que um documento de outra origem não pode ler em modo
 /// `no-cors` não chega ao processo da página.
@@ -1286,6 +1275,13 @@ fn open_ws(
         });
         return;
     }
+    if !protocols.iter().all(|p| token(p)) {
+        shared.send(&ToRenderer::WsEvent {
+            id,
+            event: WsEventMsg::Error("subprotocolo inválido".into()),
+        });
+        return;
+    }
     let frame = shared.frame();
     if let Err(e) =
         crate::adblock::check(shared.id, Some(&lock), &url, rush_filter::Kind::Websocket)
@@ -1301,7 +1297,7 @@ fn open_ws(
         protocols,
         origin: match &frame {
             Some(f) => Some(f.origin.clone().unwrap_or_else(|| "null".into())),
-            None => origin_of(&lock),
+            None => Some(document_origin(&lock)),
         },
         top_site: frame.map(|f| f.context),
     };
@@ -1399,26 +1395,23 @@ fn net_worker() {
         }
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
         let req = convert::request_from_ipc(job.req);
-        let req = match shared.frame() {
-            Some(f) => police_frame(lock.as_deref(), &f, req),
-            None => police(lock.as_deref(), req),
-        }
-        .and_then(crate::policy::content_filter)
-        .and_then(|r| {
-            crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
-                // Aparece na aba Rede das ferramentas, como bloqueado.
-                let id = shared.netlog.begin(&r, lock.as_deref());
-                shared.netlog.finish(id, Some(&e));
-                e
+        let req = shared
+            .police(req)
+            .and_then(|r| {
+                crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
+                    // Aparece na aba Rede das ferramentas, como bloqueado.
+                    let id = shared.netlog.begin(&r, lock.as_deref());
+                    shared.netlog.finish(id, Some(&e));
+                    e
+                })
             })
-        })
-        .map(|mut r| {
-            // "Desativar cache" das ferramentas de desenvolvedor.
-            if shared.netlog.no_cache.load(Ordering::Relaxed) {
-                r.cache = rush_engine::CacheMode::NoStore;
-            }
-            r
-        });
+            .map(|mut r| {
+                // "Desativar cache" das ferramentas de desenvolvedor.
+                if shared.netlog.no_cache.load(Ordering::Relaxed) {
+                    r.cache = rush_engine::CacheMode::NoStore;
+                }
+                r
+            });
         let log = match &req {
             Ok(r) => shared.netlog.begin(r, lock.as_deref()),
             Err(_) => 0,
@@ -1938,6 +1931,10 @@ mod tests {
 
     impl Hostile {
         fn at(lock: &str, nav: u64) -> Hostile {
+            Hostile::with(lock, nav, AppLoader::shared())
+        }
+
+        fn with(lock: &str, nav: u64, loader: AppLoader) -> Hostile {
             let (r_in, w_in) = rush_ipc::mem_pipe();
             let (r_out, w_out) = rush_ipc::mem_pipe();
             let (tx, got) = std::sync::mpsc::channel();
@@ -1968,8 +1965,7 @@ mod tests {
                 gone_sent: AtomicBool::new(false),
                 audio: Arc::default(),
             });
-            let loader = Arc::new(AppLoader::shared());
-            spawn_reader(shared.clone(), Box::new(r_out), loader).unwrap();
+            spawn_reader(shared.clone(), Box::new(r_out), Arc::new(loader)).unwrap();
             Hostile {
                 shared,
                 to_host: w_out,
@@ -2138,6 +2134,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// O arquivo de um `<audio>`/`<video>` é um pedido da página: não lê o
+    /// disco e leva só os cookies que outro site pode receber.
+    #[test]
+    fn media_follows_the_rules_of_the_page() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (tx, heads) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for c in server.incoming() {
+                let mut c = c.unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut b) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&head).to_lowercase());
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                );
+            }
+        });
+        let song = format!("http://127.0.0.1:{port}/a.wav");
+        let net = AppLoader {
+            net: rush_net::NetLoader::new(),
+        };
+        net.set_document_cookie(&song, "sessao=1; SameSite=Strict");
+        let load = |lock: &str, url: &str| {
+            let mut h = Hostile::with(lock, 1, net.clone());
+            h.say(&ToBrowser::MediaCommand {
+                id: 1,
+                cmd: rush_ipc::MediaCommandKind::Load { url: url.into() },
+            });
+            loop {
+                let m = read_message(&mut h.from_host).unwrap().unwrap();
+                if let ToRenderer::MediaState(s) = ToRenderer::decode(&m).unwrap() {
+                    return s.error;
+                }
+            }
+        };
+        let page = format!("http://127.0.0.1:{port}/");
+        load(&page, &song);
+        let head = heads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(head.contains("cookie: sessao=1"), "{head}");
+        load("http://outro.test/", &song);
+        let head = heads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!head.contains("sessao"), "{head}");
+        assert!(head.contains("referer: http://outro.test/"), "{head}");
+
+        // Um arquivo que toca: da web é erro, de outra página local não.
+        let wav = std::env::temp_dir().join(format!("rush-midia-{}.wav", std::process::id()));
+        let mut b = b"RIFF\x34\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        b.extend_from_slice(&8000u32.to_le_bytes());
+        b.extend_from_slice(&16000u32.to_le_bytes());
+        b.extend_from_slice(b"\x02\0\x10\0data\x10\0\0\0");
+        b.extend_from_slice(&[0; 16]);
+        std::fs::write(&wav, b).unwrap();
+        let url = format!("file:///{}", wav.display().to_string().replace('\\', "/"));
+        assert!(load(&page, &url));
+        assert!(!load("file:///C:/pagina.html", &url));
+        assert!(load(&page, "about:settings"));
+        let _ = std::fs::remove_file(wav);
+    }
+
+    /// O renderer diz em que endereço está; só vale dentro do documento.
+    #[test]
+    fn a_page_cannot_claim_another_address() {
+        let mut h = Hostile::at("https://a.com/x", 1);
+        h.say(&ToBrowser::Url("file:///C:/x".into()));
+        h.say(&ToBrowser::HistoryPush("https://banco.test/".into()));
+        h.say(&ToBrowser::PostMessage {
+            target_origin: "*".into(),
+            data: String::new(),
+            source_url: "https://banco.test/".into(),
+            to_opener: true,
+        });
+        match h.next() {
+            HostEvent::Msg(ToBrowser::PostMessage { source_url, .. }) => {
+                assert_eq!(source_url, "https://a.com/x");
+            }
+            _ => panic!("o endereço de fora passou"),
+        }
+        h.say(&ToBrowser::Url("https://a.com/y".into()));
+        assert!(matches!(h.next(), HostEvent::Msg(ToBrowser::Url(u)) if u == "https://a.com/y"));
     }
 
     #[test]

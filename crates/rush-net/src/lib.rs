@@ -1009,6 +1009,9 @@ impl Inner {
         let origin = req.origin.clone();
         let cross_now = |u: &str| origin.as_deref().is_some_and(|o| !same_origin(o, u));
         let mut cur = req.clone();
+        // Origem e cookies são decididos pelo texto: que seja o mesmo que a
+        // conexão usa.
+        cur.url = normal_url(&cur.url).ok_or("URL inválida")?;
         if let Some(up) = self.hsts_upgrade(&cur.url) {
             cur.url = up;
         }
@@ -1779,6 +1782,12 @@ fn directory_listing(path: &std::path::Path) -> String {
     }
     html.push_str("</ul>");
     html
+}
+
+/// `url` na forma que a rede abre (esquema e nome em minúsculas, sem tabs nem
+/// barras invertidas). `None`: não é uma URL absoluta.
+pub fn normal_url(url: &str) -> Option<String> {
+    Url::parse(url).ok().map(String::from)
 }
 
 /// Resolve `href` relativo a `base` sem rede nem estado: o mesmo que
