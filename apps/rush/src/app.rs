@@ -63,6 +63,7 @@ mod shot;
 mod sidebar;
 mod tips;
 mod urlbar;
+mod urledit;
 mod wheel;
 mod windows;
 mod zoom;
@@ -374,6 +375,7 @@ pub struct App {
     url_cursor: usize,
     url_anchor: usize,
     url_drag: bool,
+    url_ed: urledit::Edit,
     /// HUD animada: ícones, abas e modo compacto (custo zero quando parada).
     ui_anim: hud::Hud,
     omni: urlbar::Omni,
@@ -475,6 +477,7 @@ impl App {
             url_cursor: 0,
             url_anchor: 0,
             url_drag: false,
+            url_ed: urledit::Edit::default(),
             ui_anim: hud::Hud::new(),
             omni: urlbar::Omni::default(),
             ime: ime::ImeState::default(),
@@ -1872,6 +1875,7 @@ impl App {
 
     fn focus_url(&mut self) {
         self.url_focus = true;
+        self.url_ed.start();
         self.x.menu = None;
         let url = (!self.tabs.is_empty()).then(|| self.tabs.active().url());
         // Aba nova, com qualquer das páginas: nada a apagar antes de digitar.
@@ -1954,120 +1958,6 @@ impl App {
             return;
         }
         crate::history::lock().record(url, title);
-    }
-
-    fn url_key(&mut self, ev: &KeyEvent) -> bool {
-        let ctrl = self.mods.control_key() || self.mods.super_key();
-        let shift = self.mods.shift_key();
-        // `Some(true)`: entrou texto; `Some(false)`: só saiu.
-        let mut changed: Option<bool> = None;
-        match &ev.logical_key {
-            Key::Named(NamedKey::Enter) => {
-                // Alt+Enter abre numa aba nova, como nos outros navegadores.
-                self.url_go(self.omni.sel, self.mods.alt_key());
-            }
-            Key::Named(NamedKey::Escape) => {
-                self.blur_url();
-                return false;
-            }
-            Key::Named(NamedKey::ArrowDown) => {
-                self.omni_move(true);
-            }
-            Key::Named(NamedKey::ArrowUp) => {
-                self.omni_move(false);
-            }
-            Key::Named(NamedKey::Backspace) => {
-                if !self.url_delete_selection() {
-                    if let Some((i, _)) =
-                        self.url_text[..self.url_cursor].char_indices().next_back()
-                    {
-                        self.url_text.replace_range(i..self.url_cursor, "");
-                        self.url_cursor = i;
-                        self.url_anchor = i;
-                    }
-                }
-                changed = Some(false);
-            }
-            Key::Named(NamedKey::Delete) => {
-                if !self.url_delete_selection() {
-                    if let Some(ch) = self.url_text[self.url_cursor..].chars().next() {
-                        let end = self.url_cursor + ch.len_utf8();
-                        self.url_text.replace_range(self.url_cursor..end, "");
-                    }
-                }
-                changed = Some(false);
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if shift {
-                    if let Some((i, _)) =
-                        self.url_text[..self.url_cursor].char_indices().next_back()
-                    {
-                        self.url_cursor = i;
-                    }
-                } else if let Some((a, _)) = self.url_sel_range() {
-                    self.url_cursor = a;
-                    self.url_anchor = a;
-                } else if let Some((i, _)) =
-                    self.url_text[..self.url_cursor].char_indices().next_back()
-                {
-                    self.url_cursor = i;
-                    self.url_anchor = i;
-                }
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if shift {
-                    if let Some(ch) = self.url_text[self.url_cursor..].chars().next() {
-                        self.url_cursor += ch.len_utf8();
-                    }
-                } else if let Some((_, b)) = self.url_sel_range() {
-                    self.url_cursor = b;
-                    self.url_anchor = b;
-                } else if let Some(ch) = self.url_text[self.url_cursor..].chars().next() {
-                    self.url_cursor += ch.len_utf8();
-                    self.url_anchor = self.url_cursor;
-                }
-            }
-            Key::Named(NamedKey::Home) => {
-                self.url_cursor = 0;
-                if !shift {
-                    self.url_anchor = 0;
-                }
-            }
-            Key::Named(NamedKey::End) => {
-                self.url_cursor = self.url_text.len();
-                if !shift {
-                    self.url_anchor = self.url_cursor;
-                }
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
-                self.url_anchor = 0;
-                self.url_cursor = self.url_text.len();
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => {
-                self.url_copy(false);
-                return false;
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => self.url_copy(true),
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => self.url_paste(),
-            _ => {
-                let Some(text) = ev.text.as_ref().filter(|_| !ctrl) else {
-                    return false;
-                };
-                let insert: String = text.chars().filter(|c| !c.is_control()).collect();
-                if insert.is_empty() {
-                    return false;
-                }
-                self.url_delete_selection();
-                self.url_text.insert_str(self.url_cursor, &insert);
-                self.url_cursor += insert.len();
-                self.url_anchor = self.url_cursor;
-                changed = Some(true);
-            }
-        }
-        if let Some(typing) = changed {
-            self.update_autocomplete(typing);
-        }
-        true
     }
 
     // ------------------------------------------------------------- input
@@ -2166,18 +2056,11 @@ impl App {
             return;
         }
         if self.url_drag && self.url_focus {
-            self.url_cursor = self.url_index_at_x(x);
-            self.redraw();
-            return;
+            return self.url_drag_to(x);
         }
         if let Some(ac_r) = self.autocomplete_rect() {
             if ac_r.contains(x, y) {
-                let sel = self.omni_row_at(y, ac_r);
-                if sel != self.omni.sel {
-                    self.omni.sel = sel;
-                    self.redraw();
-                }
-                return;
+                return self.omni_hover(x, y, ac_r);
             }
         }
         if self.bar_move(x) {
@@ -2272,10 +2155,7 @@ impl App {
         if button == MouseButton::Left {
             if let Some(ac_r) = self.autocomplete_rect() {
                 if ac_r.contains(x, y) {
-                    if let Some(i) = self.omni_row_at(y, ac_r) {
-                        self.url_go(Some(i), self.mods.control_key());
-                    }
-                    return;
+                    return self.omni_click(x, y, ac_r);
                 }
             }
             if self.find_click(x, y) {
@@ -2391,17 +2271,7 @@ impl App {
                 self.peek = false;
                 self.redraw();
             }
-            Hit::Url => {
-                if !self.url_focus {
-                    self.focus_url();
-                } else {
-                    let idx = self.url_index_at_x(x);
-                    self.url_cursor = idx;
-                    self.url_anchor = idx;
-                    self.url_drag = true;
-                    self.redraw();
-                }
-            }
+            Hit::Url => self.url_press_mouse(x, self.mods.shift_key()),
             Hit::Tab(i) => {
                 self.tabs.activate(i);
                 self.after_switch();
@@ -2572,7 +2442,7 @@ impl App {
         }
 
         if self.url_focus {
-            if self.url_key(&ev) {
+            if self.url_press(&ev.logical_key, ev.text.as_deref()) {
                 self.redraw();
             }
             return;

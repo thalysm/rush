@@ -256,6 +256,10 @@ impl App {
             let action = self.cfg.keymap.lookup(c);
             if let Some(a) = action.filter(|a| !self.offer_shortcut(*a)) {
                 self.run_action(a);
+            } else if self.url_focus {
+                let text = key.to_text().filter(|_| !c.ctrl);
+                self.url_press(&key, text);
+                self.redraw();
             } else if let Some(k) = key_name(&key) {
                 let text = if k.chars().count() == 1 && !c.ctrl {
                     k.clone()

@@ -10,6 +10,7 @@ use rush_ipc::{MediaOp, MenuAsk, MenuCmd, MenuData, MenuFile, MenuOrder};
 
 use super::panels::{web_to_disk, MenuAction, MenuItem};
 use super::sheet::clean;
+use super::urledit::Step;
 use super::*;
 use crate::downloads;
 use crate::shortcuts::Action;
@@ -498,8 +499,7 @@ impl App {
                 }
             }
             CtxAction::UrlSelectAll => {
-                self.url_anchor = 0;
-                self.url_cursor = self.url_text.len();
+                self.url_select_all();
                 self.redraw();
             }
         }
@@ -512,6 +512,7 @@ impl App {
         };
         rush_sys::clipboard_set(&t);
         if cut {
+            self.url_note(Step::Other);
             self.url_delete_selection();
             self.update_autocomplete(false);
             self.redraw();
@@ -524,6 +525,7 @@ impl App {
             return;
         };
         let clip = url_clip(&clip);
+        self.url_note(Step::Other);
         self.url_delete_selection();
         self.url_text.insert_str(self.url_cursor, &clip);
         self.url_cursor += clip.len();

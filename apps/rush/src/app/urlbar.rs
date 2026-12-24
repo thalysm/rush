@@ -23,6 +23,8 @@ pub(super) struct Omni {
     /// Endereço inteiro do que foi completado no campo. O pedaço completado
     /// é a seleção, do cursor até o fim.
     pub inline: Option<String>,
+    /// O ponteiro está no × da linha escolhida.
+    over_x: bool,
 }
 
 impl Omni {
@@ -147,6 +149,54 @@ impl App {
         self.omni.sel = Some(if down { (i + 1) % n } else { (i + n - 1) % n });
     }
 
+    /// Tira do histórico a linha `i` (só as que vieram dele).
+    pub(super) fn omni_forget(&mut self, i: usize) -> bool {
+        let Some(s) = self.omni.items.get(i) else {
+            return false;
+        };
+        if s.source != Source::History {
+            return false;
+        }
+        crate::history::lock().remove_url(&s.url);
+        crate::notify::send(crate::notify::Notice::History);
+        self.update_autocomplete(false);
+        let n = self.omni.items.len();
+        self.omni.sel = (n > 0).then(|| i.min(n - 1));
+        self.redraw();
+        true
+    }
+
+    /// O × que esquece a linha `i`, na lista em `r`.
+    fn omni_x(&self, i: usize, r: Rect) -> Option<Rect> {
+        let mine = self.omni.items.get(i)?.source == Source::History;
+        let y = r.y + 4.0 + i as f32 * ROW + (ROW - 2.0) / 2.0 - 11.0;
+        mine.then(|| Rect::new(r.right() - 34.0, y, 22.0, 22.0))
+    }
+
+    /// O ponteiro anda sobre a lista em `r`.
+    pub(super) fn omni_hover(&mut self, x: f32, y: f32, r: Rect) {
+        let sel = self.omni_row_at(y, r);
+        let over_x = sel
+            .and_then(|i| self.omni_x(i, r))
+            .is_some_and(|b| b.contains(x, y));
+        if (sel, over_x) != (self.omni.sel, self.omni.over_x) {
+            (self.omni.sel, self.omni.over_x) = (sel, over_x);
+            self.redraw();
+        }
+    }
+
+    /// Clique em (`x`, `y`) sobre a lista em `r`.
+    pub(super) fn omni_click(&mut self, x: f32, y: f32, r: Rect) {
+        let Some(i) = self.omni_row_at(y, r) else {
+            return;
+        };
+        if self.omni_x(i, r).is_some_and(|b| b.contains(x, y)) {
+            self.omni_forget(i);
+        } else {
+            self.url_go(Some(i), self.mods.control_key());
+        }
+    }
+
     pub(super) fn omni_row_at(&self, y: f32, r: Rect) -> Option<usize> {
         let i = ((y - (r.y + 4.0)) / ROW).max(0.0) as usize;
         (i < self.omni.items.len()).then_some(i)
@@ -206,6 +256,16 @@ impl App {
                 p.rrect(chip, 10.0, th.accent.with_alpha(46));
                 p.text_in(chip, chip.x + 8.0, label, uf, th.text);
                 right = chip.x - 8.0;
+            }
+            if let Some(b) = self.omni_x(i, r).filter(|_| on) {
+                let over = self.omni.over_x;
+                if over {
+                    p.rrect(b, 6.0, th.hover);
+                }
+                let c = if over { th.text } else { th.dim };
+                let at = Rect::new(b.x + 4.0, b.y + 4.0, 14.0, 14.0);
+                icons::draw(p, Icon::Close, at, c, &icons::IconState::IDLE, now);
+                right = b.x - 6.0;
             }
             let url = self.readable(&s.url);
             // Um endereço digitado é uma linha só, sem título.
