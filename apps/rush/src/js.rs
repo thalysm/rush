@@ -535,6 +535,7 @@ impl PageJs {
             web.scrolled(page, 0.0, scroll_y);
         }
         web.fire_box_scrolls(page);
+        web.open_lazy_frames();
         let t1 = Instant::now();
         web.run_tasks_while(page, || share.more(t1.elapsed()));
         let t2 = Instant::now();
