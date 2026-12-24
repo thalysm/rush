@@ -46,6 +46,10 @@ impl Stretch {
     pub fn push(&mut self, pcm: &[i16]) -> Vec<i16> {
         self.taken += (pcm.len() / self.ch) as u64;
         self.input.extend(pcm.iter().map(|&s| f32::from(s)));
+        self.run()
+    }
+
+    fn run(&mut self) -> Vec<i16> {
         let mut out = Vec::new();
         let step = self.sequence - self.overlap;
         loop {
@@ -79,16 +83,14 @@ impl Stretch {
     pub fn finish(&mut self) -> Vec<i16> {
         let total = (self.taken as f64 / self.rate) as u64;
         let left = total.saturating_sub(self.given) as usize * self.ch;
-        let rest = self.input.iter().copied().skip(self.tail.len());
-        let mut out: Vec<i16> = self
-            .tail
-            .iter()
-            .copied()
-            .chain(rest)
-            .take(left)
-            .map(|s| s as i16)
-            .collect();
-        out.resize(left, 0);
+        // O fim também é esticado: silêncio atrás dele empurra o que ficou.
+        let mut out = Vec::new();
+        while out.len() < left {
+            let more = self.input.len() + 2 * self.sequence * self.ch;
+            self.input.resize(more, 0.0);
+            out.extend(self.run());
+        }
+        out.truncate(left);
         *self = Stretch {
             input: Vec::new(),
             tail: Vec::new(),
@@ -159,6 +161,11 @@ mod tests {
             let ups = left.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
             let hz = ups as f64 * 48_000.0 / frames as f64;
             assert!((hz - 440.0).abs() < 8.0, "{rate}: {hz} Hz");
+            // O último trecho pode chegar ao fim até 29 ms antes (15 do
+            // avanço, 14 da busca): dos 40 finais, 11 têm de soar.
+            let end = &left[frames - 1920..];
+            let loud = end.iter().filter(|s| s.abs() > 4000).count();
+            assert!(loud > 400, "{rate}: o fim sumiu ({loud})");
             // Emendas sem degrau: a onda mais íngreme sobe uns 700 por quadro.
             let jump = left[..frames * 9 / 10]
                 .windows(2)
