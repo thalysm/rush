@@ -592,7 +592,9 @@ pub fn layout_with_cache(
     if let Some(html) = doc.document_element() {
         if let Some(s) = l.style(html) {
             // O papel por baixo da página, no `color-scheme` da raiz.
-            let base = if s.inh().dark {
+            let base = if let Some(c) = rush_css::forced_canvas() {
+                c
+            } else if s.inh().dark {
                 Color::rgb(0x12, 0x12, 0x12)
             } else {
                 Color::WHITE
@@ -3264,7 +3266,8 @@ impl<'a> Lay<'a> {
             return;
         }
         let bar = if sb.scrollbar_width == 1 { 6.0 } else { 8.0 };
-        let (thumb_col, track_col) = sb.scrollbar_color.unwrap_or(if s.inh().dark {
+        let forced = rush_css::forced_colors().map(|c| (Color::hex(c[1]), Color::hex(c[0])));
+        let (thumb_col, track_col) = sb.scrollbar_color.or(forced).unwrap_or(if s.inh().dark {
             (
                 Color::rgba(255, 255, 255, 120),
                 Color::rgba(255, 255, 255, 28),

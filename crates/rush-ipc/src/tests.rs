@@ -104,6 +104,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             font_mono: "Consolas".into(),
             min_font_size: 12.0,
             spellcheck: true,
+            contrast: Some([0, 0xffffff, 0xffff00, 0, 0xffffff, 0x1aebff, 0, 0x3ff23f]),
         }),
         ToRenderer::Commit(Commit {
             nav: 3,

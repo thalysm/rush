@@ -2104,8 +2104,9 @@ impl Renderer {
         self.cfg.js = p.js;
         self.cfg.spell = p.spellcheck;
         rush_engine::set_prefers_reduced_motion(p.reduced_motion);
-        if rush_engine::prefers_dark() != p.dark {
+        if rush_engine::prefers_dark() != p.dark || rush_engine::forced_colors() != p.contrast {
             rush_engine::set_prefers_dark(p.dark);
+            rush_engine::set_forced_colors(p.contrast);
             self.warm = None;
             self.full = true;
             if let Some(page) = self.page.as_mut() {

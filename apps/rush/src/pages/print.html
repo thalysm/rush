@@ -86,9 +86,9 @@ svg.ic { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor
 <div class="preview">
   <div class="stage" id="stage"><div class="sheet" id="sheet"><div class="spin"></div></div></div>
   <div class="pager">
-    <div class="btn small" id="prev" title="Página anterior">‹</div>
+    <button type="button" class="btn small" id="prev" title="Página anterior">‹</button>
     <span id="pageno">Página 1 de 1</span>
-    <div class="btn small" id="next" title="Próxima página">›</div>
+    <button type="button" class="btn small" id="next" title="Próxima página">›</button>
   </div>
   <div class="strip" id="strip"></div>
 </div>
@@ -103,7 +103,7 @@ svg.ic { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor
     </div>
     <div class="row" id="copiesRow">
       <div class="line"><label style="margin:0">Cópias</label>
-        <div class="num"><div class="btn small" id="cminus">−</div><input class="text" id="copies" value="1"><div class="btn small" id="cplus">+</div></div>
+        <div class="num"><button type="button" class="btn small" id="cminus">−</button><input class="text" id="copies" value="1"><button type="button" class="btn small" id="cplus">+</button></div>
       </div>
     </div>
     <div class="row"><label>Layout</label><div class="seg" id="layoutSeg"></div></div>
@@ -120,7 +120,7 @@ svg.ic { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor
     </div>
     <div class="row">
       <div class="line"><label style="margin:0">Escala (%)</label>
-        <div class="num"><div class="btn small" id="sminus">−</div><input class="text" id="scale" value="100"><div class="btn small" id="splus">+</div></div>
+        <div class="num"><button type="button" class="btn small" id="sminus">−</button><input class="text" id="scale" value="100"><button type="button" class="btn small" id="splus">+</button></div>
       </div>
     </div>
     <div class="row"><div class="line"><span>Cabeçalhos e rodapés</span><div class="sw on" id="headers"><i></i></div></div></div>
@@ -128,8 +128,8 @@ svg.ic { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor
   </div>
   <div class="foot">
     <div class="status" id="status"><span id="statusText"></span><div class="bar" id="bar"><i id="barFill"></i></div></div>
-    <div class="btn" id="cancel">Cancelar</div>
-    <div class="btn primary" id="go">Salvar</div>
+    <button type="button" class="btn" id="cancel">Cancelar</button>
+    <button type="button" class="btn primary" id="go">Salvar</button>
   </div>
 </div>
 <script>

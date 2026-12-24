@@ -187,6 +187,11 @@ pub fn set_dark(on: bool) {
     DARK.with(|d| d.set(on));
 }
 
+/// `Canvas`, `LinkText`... e não uma cor de nome fixo.
+pub fn is_system_color(name: &str) -> bool {
+    SYSTEM.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name))
+}
+
 pub fn named_color(name: &str) -> Option<Color> {
     let lower = name.to_ascii_lowercase();
     if lower == "transparent" {
@@ -196,6 +201,9 @@ pub fn named_color(name: &str) -> Option<Color> {
     named
         .or_else(|| {
             let (_, light, dark) = SYSTEM.iter().find(|(n, ..)| *n == lower)?;
+            if let Some(c) = crate::forced::forced_colors() {
+                return Some(crate::forced::system(&c, &lower));
+            }
             Some(if DARK.with(|d| d.get()) {
                 *dark
             } else {

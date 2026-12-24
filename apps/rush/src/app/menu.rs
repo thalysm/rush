@@ -5,7 +5,6 @@
 use std::time::Instant;
 
 use rush_gfx::{FontSpec, Rect, TextMeasurer};
-use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 
 use super::panels::{panel_bg, MenuAction, MenuItem};
@@ -162,12 +161,12 @@ impl App {
     }
 
     /// Setas, Enter e Tab num menu aberto.
-    pub(super) fn menu_key(&mut self, ev: &KeyEvent) -> bool {
+    pub(super) fn menu_key(&mut self, key: &Key) -> bool {
         let shift = self.mods.shift_key();
         let Some(m) = self.x.menu.as_mut() else {
             return false;
         };
-        match &ev.logical_key {
+        match key {
             Key::Named(NamedKey::ArrowDown) => m.step(true),
             Key::Named(NamedKey::ArrowUp) => m.step(false),
             Key::Named(NamedKey::Tab) => m.step(!shift),

@@ -1050,6 +1050,9 @@ impl Settings {
     /// `true` se o tema efetivo é escuro (com "seguir o sistema", pergunta
     /// ao sistema).
     pub fn dark(&self) -> bool {
+        if let Some(d) = crate::theme::contrast_dark() {
+            return d;
+        }
         match self.appearance.theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
@@ -1064,6 +1067,15 @@ impl Settings {
             SiteTheme::Light => false,
             SiteTheme::Dark => true,
         }
+    }
+
+    /// Menos movimento: pedido aqui, no Windows (efeitos de animação
+    /// desligados) ou por `RUSH_REDUCED_MOTION`.
+    pub fn still(&self) -> bool {
+        let env = || std::env::var_os("RUSH_REDUCED_MOTION").is_some_and(|v| v != "0");
+        self.appearance.reduced_motion
+            || env()
+            || (!cfg!(test) && rush_sys::system_animations_off())
     }
 
     /// URL de busca para os termos digitados.

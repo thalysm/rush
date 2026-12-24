@@ -2,6 +2,7 @@
 //! media queries e cores. Só sintaxe; a semântica (cascata) fica em `rush-style`.
 
 mod color;
+mod forced;
 mod selector;
 mod text;
 mod tokenizer;
@@ -10,7 +11,8 @@ use std::sync::Arc;
 
 pub use text::{absolute_urls, imports, with_media, Import};
 
-pub use color::{named_color, parse_color, parse_hex, set_dark};
+pub use color::{is_system_color, named_color, parse_color, parse_hex, set_dark};
+pub use forced::{forced_canvas, forced_colors, set_forced_colors, Contrast};
 pub use selector::{
     parse_selector, parse_selector_list, AttrOp, AttrSelector, Combinator, Compound, Nth, Pseudo,
     PseudoElement, Selector,
@@ -218,7 +220,17 @@ impl MediaFeature {
                     kw("no-preference")
                 }
             }
-            "prefers-contrast" => kw("no-preference"),
+            "prefers-contrast" => match forced_colors() {
+                Some(c) => self.value.is_none() || kw(forced::preference(&c)),
+                None => kw("no-preference"),
+            },
+            "forced-colors" => {
+                if forced_colors().is_some() {
+                    self.value.is_none() || kw("active")
+                } else {
+                    kw("none")
+                }
+            }
             "hover" | "any-hover" => {
                 if device().is_some_and(|d| d.touch) {
                     kw("none")

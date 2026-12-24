@@ -12,6 +12,18 @@ pub fn system_prefers_light() -> Option<bool> {
     imp::system_prefers_light()
 }
 
+/// As cores do alto contraste do Windows, se ele está ligado (0xRRGGBB):
+/// janela, texto, link, botão, texto do botão, realce, texto do realce e
+/// desligado.
+pub fn high_contrast() -> Option<[u32; 8]> {
+    imp::high_contrast()
+}
+
+/// A pessoa desligou os efeitos de animação do Windows?
+pub fn system_animations_off() -> bool {
+    imp::system_animations_off()
+}
+
 /// Diálogo "Salvar como" com o nome sugerido, começando em `dir`.
 /// `None` se o usuário cancelar.
 pub fn save_file_dialog(suggested: &str, dir: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -68,6 +80,64 @@ mod imp {
             )
         };
         (r == 0).then_some(v != 0)
+    }
+
+    #[repr(C)]
+    struct HighContrastW {
+        cb_size: u32,
+        flags: u32,
+        scheme: *mut u16,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, win_ini: u32) -> i32;
+        fn GetSysColor(index: i32) -> u32;
+    }
+
+    const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    const HCF_HIGHCONTRASTON: u32 = 1;
+    /// `COLOR_WINDOW`, `WINDOWTEXT`, `HOTLIGHT`, `BTNFACE`, `BTNTEXT`,
+    /// `HIGHLIGHT`, `HIGHLIGHTTEXT` e `GRAYTEXT`.
+    const SYS_COLORS: [i32; 8] = [5, 8, 26, 15, 18, 13, 14, 17];
+
+    pub fn high_contrast() -> Option<[u32; 8]> {
+        let size = std::mem::size_of::<HighContrastW>() as u32;
+        let mut hc = HighContrastW {
+            cb_size: size,
+            flags: 0,
+            scheme: null_mut(),
+        };
+        // SAFETY: a estrutura tem o tamanho informado; o texto do esquema é
+        // do sistema e não é lido.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                size,
+                (&mut hc as *mut HighContrastW).cast(),
+                0,
+            )
+        };
+        if ok == 0 || hc.flags & HCF_HIGHCONTRASTON == 0 {
+            return None;
+        }
+        // SAFETY: sem ponteiros. `COLORREF` é 0x00BBGGRR.
+        Some(SYS_COLORS.map(|i| unsafe { GetSysColor(i) }.swap_bytes() >> 8))
+    }
+
+    pub fn system_animations_off() -> bool {
+        let mut on: i32 = 1;
+        // SAFETY: a chamada escreve um BOOL em `on`.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut on as *mut i32).cast(),
+                0,
+            )
+        };
+        ok != 0 && on == 0
     }
 
     #[repr(C)]
@@ -232,6 +302,14 @@ mod imp {
         }
     }
 
+    pub fn high_contrast() -> Option<[u32; 8]> {
+        None
+    }
+
+    pub fn system_animations_off() -> bool {
+        false
+    }
+
     pub fn save_file_dialog(_suggested: &str, _dir: Option<&Path>) -> Option<PathBuf> {
         None
     }
@@ -247,5 +325,13 @@ mod tests {
     fn system_theme_query_does_not_panic() {
         // Só confere que a leitura do registro (ou a falta dela) não falha.
         let _ = super::system_prefers_light();
+    }
+
+    #[test]
+    fn contrast_colors_are_plain_rgb() {
+        let _ = super::system_animations_off();
+        for c in super::high_contrast().iter().flatten() {
+            assert!(*c <= 0xff_ffff);
+        }
     }
 }

@@ -212,6 +212,8 @@ pub(super) struct Extras {
     pub scroll_group: u64,
     /// A aba ativa mudou: a lista rola até ela no próximo quadro.
     pub reveal: bool,
+    /// Botão da interface com o foco do teclado (ver `focus`).
+    pub ring: Option<Hit>,
     /// A lista pulou debaixo do ponteiro (trackpad): refaz o destaque.
     pub rehover: bool,
     /// Pop-ups bloqueados por aba.
@@ -254,6 +256,7 @@ impl Extras {
             scrolls: HashMap::new(),
             scroll_group: 0,
             reveal: true,
+            ring: None,
             rehover: false,
             popups: HashMap::new(),
             cert_errors: HashMap::new(),
@@ -1691,7 +1694,7 @@ impl App {
             return self.finder_key(ev);
         }
         if self.x.menu.is_some() {
-            if self.menu_key(ev) {
+            if self.menu_key(&ev.logical_key) {
                 return true;
             }
             // O teclado é do menu; um atalho o fecha e segue.

@@ -100,10 +100,6 @@ impl Prefs {
     }
 }
 
-fn env_reduced_motion() -> bool {
-    std::env::var_os("RUSH_REDUCED_MOTION").is_some_and(|v| v != "0")
-}
-
 impl App {
     // ---------------------------------------------------------- aplicar
 
@@ -181,15 +177,20 @@ impl App {
         crate::spell::configure(&s.privacy.languages, &s.spell.words);
         crate::policy::set_images(s.content.images);
         crate::policy::set_autoplay_blocked(s.content.autoplay == Autoplay::Block);
-        let reduced = s.appearance.reduced_motion || env_reduced_motion();
+        let reduced = s.still();
         rush_engine::set_prefers_reduced_motion(reduced);
         crate::icons::set_reduced_motion(reduced);
         self.ui_anim.reduced_motion = reduced;
     }
 
-    /// O tema do sistema mudou (com "seguir o sistema").
+    /// O Windows mudou: tema claro ou escuro (com "seguir o sistema"), alto
+    /// contraste, animações. A janela pergunta também ao voltar a ser usada,
+    /// porque nem toda mudança avisa.
     pub(super) fn on_system_theme(&mut self) {
-        if self.cfg.s.appearance.theme == ThemeMode::System {
+        let s = &self.cfg.s;
+        if self.cfg.theme != Theme::from_settings(s, s.dark())
+            || self.cfg.sent != self.cfg.renderer_prefs()
+        {
             let s = self.cfg.s.clone();
             self.apply_settings(s);
         }
@@ -512,8 +513,13 @@ impl App {
         }
         // O botão da HUD equivalente afunda (e o recarregar gira).
         self.tap_for_action(a);
+        if !matches!(a, Action::NextArea | Action::PrevArea) {
+            self.x.ring = None;
+        }
         match a {
             Action::FocusAddress => self.focus_url(),
+            Action::NextArea => self.cycle_area(false),
+            Action::PrevArea => self.cycle_area(true),
             Action::NewTab => {
                 let u = self.cfg.new_tab_url();
                 self.new_tab(&u, true);
@@ -842,7 +848,7 @@ fn renderer_prefs_of(s: &Settings) -> RendererPrefs {
     let c = &s.content;
     RendererPrefs {
         js: c.javascript && crate::js::env_choice().unwrap_or(true),
-        reduced_motion: s.appearance.reduced_motion || env_reduced_motion(),
+        reduced_motion: s.still(),
         dark: s.sites_dark(),
         frame_rate: s.performance.frame_rate,
         font_serif: c.font_serif.clone(),
@@ -850,5 +856,6 @@ fn renderer_prefs_of(s: &Settings) -> RendererPrefs {
         font_mono: c.font_mono.clone(),
         min_font_size: c.min_font_size as f32,
         spellcheck: s.spell.on,
+        contrast: theme::contrast_colors(),
     }
 }

@@ -338,6 +338,9 @@ pub struct RendererPrefs {
     pub min_font_size: f32,
     /// Conferir a ortografia dos campos de texto.
     pub spellcheck: bool,
+    /// Alto contraste do Windows: janela, texto, link, botão, texto do botão,
+    /// realce, texto do realce e desligado (0xRRGGBB).
+    pub contrast: Option<[u32; 8]>,
 }
 
 /// Teto de uma mensagem do canal privilegiado (páginas `about:`).
@@ -1512,6 +1515,10 @@ impl ToRenderer {
                 e.str(&p.font_mono);
                 e.f32(p.min_font_size);
                 e.bool(p.spellcheck);
+                e.bool(p.contrast.is_some());
+                for c in p.contrast.iter().flatten() {
+                    e.u32(*c);
+                }
                 e.finish()
             }
             ToRenderer::PlatformReply { id, result } => {
@@ -1855,6 +1862,15 @@ impl ToRenderer {
                     font_mono: d.str(MAX_FONT_NAME)?,
                     min_font_size: d.f32_in(0.0, 72.0)?,
                     spellcheck: d.bool()?,
+                    contrast: if d.bool()? {
+                        let mut c = [0; 8];
+                        for c in &mut c {
+                            *c = d.u32()? & 0xff_ffff;
+                        }
+                        Some(c)
+                    } else {
+                        None
+                    },
                 })
             }
             27 => {

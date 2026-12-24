@@ -1132,6 +1132,13 @@ impl App {
 
     /// Teclas com o painel em foco (os atalhos do navegador já passaram).
     /// O teclado é do painel?
+    /// O teclado foi para a interface da janela.
+    pub(super) fn devtools_blur(&mut self) {
+        if let Some(p) = self.active_pane_mut() {
+            p.focus = false;
+        }
+    }
+
     pub(super) fn devtools_focused(&self) -> bool {
         self.active_pane().is_some_and(|p| p.focus)
     }

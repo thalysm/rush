@@ -25,6 +25,17 @@ fn either(dark: bool, on: u32, off: u32) -> Color {
     Color::hex(if dark { on } else { off })
 }
 
+/// Papel e contorno dos controles que o Rush desenha.
+fn paper_and_edge(dark: bool) -> (Color, Color) {
+    match rush_css::forced_colors() {
+        Some(c) => (Color::hex(c[0]), Color::hex(c[1])),
+        None => (
+            either(dark, 0x3b3b3b, 0xffffff),
+            either(dark, 0x858585, 0x767676),
+        ),
+    }
+}
+
 /// O que um controle de formulário mostra.
 pub(crate) struct Control {
     node: NodeId,
@@ -897,7 +908,10 @@ impl Lay<'_> {
     /// content box `content`.
     pub(crate) fn control_paint(&mut self, c: &Control, s: &ComputedStyle, content: Rect) {
         let dark = s.inh().dark;
-        let accent = s.inh().accent_color.unwrap_or(if dark {
+        let forced = rush_css::forced_colors();
+        let accent = s.inh().accent_color.unwrap_or(if let Some(c) = forced {
+            Color::hex(c[5])
+        } else if dark {
             Color::rgb(0x99, 0xc8, 0xff)
         } else {
             Color::rgb(0x00, 0x75, 0xff)
@@ -913,12 +927,12 @@ impl Lay<'_> {
                 self.push(DisplayItem::RoundRect {
                     rect: track,
                     radii: Radii::uniform(2.0),
-                    color: either(dark, 0x858585, 0xb2b2b2),
+                    color: forced.map_or(either(dark, 0x858585, 0xb2b2b2), |c| Color::hex(c[1])),
                 });
                 self.push(DisplayItem::RoundRect {
                     rect: track.inset(1.0),
                     radii: Radii::uniform(1.0),
-                    color: either(dark, 0x3b3b3b, 0xefefef),
+                    color: forced.map_or(either(dark, 0x3b3b3b, 0xefefef), |c| Color::hex(c[0])),
                 });
                 let tx = content.x + (content.w - th) * frac;
                 self.push(DisplayItem::RoundRect {
@@ -1035,6 +1049,7 @@ impl Lay<'_> {
             Color::rgb(0xe9, 0x83, 0x5e),
         ];
         let dark = s.inh().dark;
+        let forced = rush_css::forced_colors();
         // Sem valor, um pedaço cheio.
         let w = content.w * g.frac.unwrap_or(0.2);
         let part = |r: Rect| {
@@ -1058,7 +1073,7 @@ impl Lay<'_> {
             self.push(DisplayItem::RoundRect {
                 rect: bar,
                 radii,
-                color: either(dark, 0x3b3b3b, 0xefefef),
+                color: forced.map_or(either(dark, 0x3b3b3b, 0xefefef), |c| Color::hex(c[0])),
             });
             let mark = self.mark();
             if w > 0.0 {
@@ -1078,7 +1093,10 @@ impl Lay<'_> {
                 rect: bar,
                 radii,
                 width: 1.0,
-                color: Color::rgba(edge, edge, edge, if h > 2.0 { 255 } else { 0 }),
+                color: match forced {
+                    Some(c) => Color::hex(c[1]),
+                    None => Color::rgba(edge, edge, edge, if h > 2.0 { 255 } else { 0 }),
+                },
             });
             return;
         }
@@ -1111,7 +1129,7 @@ impl Lay<'_> {
         accent: Color,
         dark: bool,
     ) {
-        let paper = either(dark, 0x3b3b3b, 0xffffff);
+        let (paper, edge) = paper_and_edge(dark);
         let size = content.w.min(content.h).max(0.0);
         let r = Rect::new(
             content.x + (content.w - size) / 2.0,
@@ -1123,11 +1141,7 @@ impl Lay<'_> {
         self.push(DisplayItem::RoundRect {
             rect: r,
             radii: Radii::uniform(radius),
-            color: if checked {
-                accent
-            } else {
-                either(dark, 0x858585, 0x767676)
-            },
+            color: if checked { accent } else { edge },
         });
         self.push(DisplayItem::RoundRect {
             rect: r.inset(1.0),
@@ -1236,8 +1250,13 @@ impl Lay<'_> {
             }
         }
         let color = if c.placeholder {
-            s.pseudo(PseudoElement::Placeholder)
-                .map_or(either(s.inh().dark, 0x8a8a8a, 0x757575), |p| p.color)
+            s.pseudo(PseudoElement::Placeholder).map_or_else(
+                || match rush_css::forced_colors() {
+                    Some(c) => Color::hex(c[7]),
+                    None => either(s.inh().dark, 0x8a8a8a, 0x757575),
+                },
+                |p| p.color,
+            )
         } else {
             s.color
         };

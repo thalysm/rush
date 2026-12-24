@@ -168,3 +168,19 @@ legend { padding-left: 2px; padding-right: 2px; }
 @media print {
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
 }
+
+/* Alto contraste: só as cores que a pessoa escolheu no Windows. */
+svg { forced-color-adjust: none; }
+@media (forced-colors: active) {
+  a:link { color: linktext; }
+  mark { background-color: mark; color: marktext; }
+  hr { border-color: canvastext; color: canvastext; }
+  iframe, input, textarea, select, button, input::file-selector-button { border-color: buttonborder; }
+  input:disabled, textarea:disabled, button:disabled, select:disabled, option:disabled, optgroup:disabled,
+  input[type=file]:disabled::file-selector-button { color: graytext; border-color: graytext; background-color: canvas; }
+  select:disabled { opacity: 1; }
+  option:checked, select:focus > option:checked, select:focus > optgroup > option:checked {
+    background-color: highlight; color: highlighttext; }
+  progress::-webkit-progress-bar, meter::-webkit-meter-bar { background-color: canvas; }
+  progress::-webkit-progress-value { background-color: highlight; }
+}

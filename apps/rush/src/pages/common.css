@@ -9,6 +9,17 @@
   --ui: "Segoe UI", system-ui, sans-serif;
 }
 * { box-sizing: border-box; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* No alto contraste do Windows o tema já vem com as cores dele. */
+@media (forced-colors: active) {
+  :root {
+    forced-color-adjust: none; --card: transparent !important; --card-line: var(--outline) !important;
+    --soft: var(--popup) !important;
+  }
+  .sw { border: 1px solid var(--text); }
+  .sw i { top: 2px; left: 2px; background: var(--text); }
+  .sw.on i { background: var(--on-accent); }
+}
 html, body { margin: 0; padding: 0; }
 body {
   background: var(--bottom);

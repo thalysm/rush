@@ -230,15 +230,29 @@ impl App {
         None
     }
 
+    /// Cadeado (ou aviso de "não seguro") no campo de endereço.
+    pub(super) fn lock_rect(&self, g: &Geom) -> Option<Rect> {
+        if self.url_focus || self.tabs.is_empty() {
+            return None;
+        }
+        let u = self.tabs.active().url();
+        (u.starts_with("https://") || u.starts_with("http://"))
+            .then(|| Rect::new(g.url.x + 4.0, g.url.y + 6.0, 24.0, g.url.h - 12.0))
+    }
+
+    /// Põe a aba `i` à vista na lista, já no lugar.
+    pub(super) fn reveal_tab(&mut self, i: usize) {
+        let g = self.geom();
+        let pinned = self.tabs.at(i).is_some_and(|t| t.pinned);
+        if let (Some(s), Some(r), Some(_)) = (g.strip, g.tabs.get(i), g.tab_view(pinned)) {
+            self.ui_anim.tabs_scroll.snap(s.reveal(*r));
+        }
+    }
+
     /// Alvos da barra lateral fora das abas.
     pub(super) fn side_hit(&self, g: &Geom, x: f32, y: f32) -> Option<XHit> {
-        // Cadeado (ou aviso de "não seguro") no campo de endereço.
-        if !self.url_focus && !self.tabs.is_empty() {
-            let u = self.tabs.active().url();
-            let lock = Rect::new(g.url.x + 4.0, g.url.y + 6.0, 24.0, g.url.h - 12.0);
-            if (u.starts_with("https://") || u.starts_with("http://")) && lock.contains(x, y) {
-                return Some(XHit::SiteInfo);
-            }
+        if self.lock_rect(g).is_some_and(|r| r.contains(x, y)) {
+            return Some(XHit::SiteInfo);
         }
         let side = self.side(g);
         if let Some(m) = &side.bm {

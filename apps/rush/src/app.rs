@@ -44,6 +44,7 @@ mod field;
 mod fill;
 mod findbar;
 mod finder;
+mod focus;
 mod forms;
 mod frames;
 mod fsnote;
@@ -567,7 +568,7 @@ impl App {
     /// A barra lateral flutuante está à mostra: pelo mouse na borda ou
     /// porque o campo de endereço (que mora nela) está em uso.
     fn peeking(&self) -> bool {
-        self.compact && (self.peek || self.url_focus)
+        self.compact && (self.peek || self.url_focus || self.x.ring.is_some())
     }
 
     /// Entra ou sai da tela cheia da janela.
@@ -1882,6 +1883,7 @@ impl App {
 
     fn focus_url(&mut self) {
         self.url_focus = true;
+        self.x.ring = None;
         self.url_ed.start();
         self.x.menu = None;
         let url = (!self.tabs.is_empty()).then(|| self.tabs.active().url());
@@ -2143,6 +2145,7 @@ impl App {
 
     fn on_click(&mut self, button: MouseButton) {
         let (x, y) = self.mouse;
+        self.x.ring = None;
         if self.stop_autoscroll() {
             return;
         }
@@ -2387,6 +2390,9 @@ impl App {
         // gravação de atalho pedida por about:settings. O botão da HUD que
         // equivale ao atalho "afunda" (`run_action`).
         if self.shortcut_key(&ev) {
+            return;
+        }
+        if self.ring_key(&ev.logical_key) {
             return;
         }
         // Painel das ferramentas de desenvolvedor em foco: o teclado é dele.
@@ -2717,6 +2723,7 @@ impl App {
                     p.rrect(panel, 12.0, bg);
                 }
                 self.paint_sidebar(&mut p, &sg);
+                self.paint_ring(&mut p, &sg);
             }
         }
         if region.is_none() {
@@ -3337,6 +3344,7 @@ impl App {
                 if let Some(h) = self.win.as_ref().and_then(|w| window_hwnd(&w.window)) {
                     crate::passwords::note_window(h);
                 }
+                self.on_system_theme();
             }
             WindowEvent::Focused(false) => {
                 self.stop_autoscroll();

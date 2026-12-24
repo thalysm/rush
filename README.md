@@ -45,7 +45,13 @@ Situação em 22 de dezembro de 2026.
   que não grava nada, e uma instância só por perfil: um link clicado em outro
   programa abre na janela que já existe.
 - Barra de endereço com abas, favoritos, histórico e busca juntos, completar
-  no campo e aviso de endereço que imita outro site.
+  no campo e aviso de endereço que imita outro site. Faz contas e conversões,
+  busca por atalhos seus (`yt` e `Tab`) e, só se você ligar, mostra sugestões
+  do buscador.
+- Corretor ortográfico do Windows nos campos de texto: o que você escreve não
+  sai do computador.
+- A interface inteira pelo teclado (`F6` anda entre as áreas), com o alto
+  contraste e o movimento reduzido do Windows valendo nela e nas páginas.
 - Registro como navegador do Windows (Configurações → "Tornar padrão") e
   instalador por usuário, sem administrador.
 - Se o Rush cair, ele oferece as abas de volta; se uma página travar, você
@@ -123,7 +129,7 @@ Situação em 22 de dezembro de 2026.
 
 **Na fila**
 
-- Acessibilidade, corretor e tradução. Cartões no preenchimento automático.
+- Leitores de tela (UI Automation) e tradução. Cartões no preenchimento automático.
 - WebRTC, Web Audio, composição por GPU, HTTP/3, extensões e atualização
   automática.
 
@@ -240,6 +246,8 @@ Variáveis de ambiente úteis:
 | `RUSH_JS=0` | desliga o JavaScript |
 | `RUSH_PROFILE=` (vazio) | perfil limpo, sem cookies nem cache |
 | `RUSH_DARK=1` | nos comandos sem janela, a página vê a preferência pelo tema escuro |
+| `RUSH_CONTRAST=1` | finge o alto contraste do Windows, sem mudar o sistema |
+| `RUSH_REDUCED_MOTION=1` | finge o movimento reduzido |
 | `RUSH_NET_LOG=1` | lista cada requisição com o tempo gasto |
 | `RUSH_SINGLE_PROCESS=1` | roda a página na mesma thread, sem isolamento |
 | `RUSH_UI_SCRIPT=<arquivo>` | conduz a janela por um roteiro, sem tomar o mouse (`apps/rush/src/app/script.rs`) |
@@ -261,7 +269,9 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 
 | Atalho | Ação |
 |---|---|
-| `Ctrl L` / `F6` | barra de endereço |
+| `Ctrl L` | barra de endereço |
+| `F6` / `Shift F6` | próxima área da janela / anterior: endereço, abas, favoritos, espaços, rodapé e página |
+| setas, `Tab`, `Enter`, `Delete`, tecla Menu | nessas áreas: andar, abrir, fechar a aba, menu do botão direito |
 | `Ctrl N` / `Ctrl Shift N` | nova janela / nova janela privada |
 | `Ctrl T` / `Ctrl Shift T` | nova aba / reabrir a última fechada |
 | `Ctrl W` | fechar aba |
