@@ -2702,3 +2702,60 @@ fn aspect_ratio_grows_with_content_and_fills_items() {
         (40.0, 90.0)
     );
 }
+
+/// Quantas ocorrências de `q`, e em quantos trechos está a primeira.
+fn found(html: &str, css: &str, w: f32, q: &str) -> (usize, usize) {
+    let f = crate::find::find(&lay(html, css, w), &Fixed, q, Default::default());
+    (f.len(), f.first().map_or(0, |f| f.rects.len()))
+}
+
+#[test]
+fn find_crosses_elements_and_lines_but_not_blocks() {
+    let css = "body, p { margin: 0 } .off { visibility: hidden } .none { display: none }";
+    let html = "<p>uma frase <b>partida</b> no meio</p><p>Coração</p>";
+    assert_eq!(found(html, css, 800.0, "frase partida no"), (1, 3));
+    assert_eq!(found(html, css, 800.0, "CORACAO"), (1, 1));
+    assert_eq!(found(html, css, 800.0, "meio coração"), (0, 0));
+    // A linha quebra em qualquer lugar da frase.
+    for w in [70.0, 100.0, 140.0] {
+        assert_eq!(found(html, css, w, "uma frase partida").0, 1, "{w}");
+    }
+    assert_eq!(found("<p>a<br>b</p>", css, 800.0, "a b"), (0, 0));
+    // Expoente e hífen na quebra não ganham espaço.
+    assert_eq!(found("<p>x<sup>2</sup></p>", css, 800.0, "x2"), (1, 2));
+    assert_eq!(
+        found("<p>guarda-<b>chuva</b></p>", css, 70.0, "a-chuva"),
+        (1, 2)
+    );
+    // Palavra dividida entre elementos, e texto que não aparece.
+    assert_eq!(
+        found("<p>im<i>poss</i>ível</p>", css, 800.0, "impossivel"),
+        (1, 3)
+    );
+    let hidden = "<p>x <span class=off>segredo</span><span class=none>segredo</span></p>\
+        <div style='position:absolute;width:1px;height:1px;overflow:hidden'>segredo</div>";
+    assert_eq!(found(hidden, css, 800.0, "segredo"), (0, 0));
+    assert_eq!(
+        found("<input value='meu valor'>", css, 800.0, "valor"),
+        (1, 1)
+    );
+}
+
+#[test]
+fn find_boxes_are_on_the_words() {
+    let t = lay("<p>um dois um</p>", "body, p { margin: 0 }", 800.0);
+    let f = crate::find::find(&t, &Fixed, "um", Default::default());
+    let xs: Vec<(f32, f32)> = f.iter().map(|f| (f.rects[0].x, f.rects[0].w)).collect();
+    assert_eq!(xs, [(0.0, 16.0), (64.0, 16.0)]);
+}
+
+#[test]
+fn find_handles_ten_thousand_matches_in_one_line() {
+    let html = format!("<pre>{}</pre>", "ovo ".repeat(10_000));
+    let t = lay(&html, "body, pre { margin: 0 }", 800.0);
+    let at = std::time::Instant::now();
+    let f = crate::find::find(&t, &Fixed, "ovo", Default::default());
+    assert_eq!(f.len(), 10_000);
+    assert!((f[9_999].rects[0].x - 9_999.0 * 32.0).abs() < 1.0);
+    assert!(at.elapsed().as_secs() < 3, "{:?}", at.elapsed());
+}

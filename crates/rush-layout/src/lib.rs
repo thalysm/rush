@@ -21,6 +21,7 @@
 //! próprios.
 
 mod control;
+pub mod find;
 mod flex;
 mod grid;
 mod inline;
