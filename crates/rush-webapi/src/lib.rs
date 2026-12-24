@@ -91,6 +91,7 @@ pub use rush_js::set_stack_budget;
 pub fn css_properties() -> &'static [&'static str] {
     style_decl::PROPERTIES
 }
+pub use sheets::SheetTexts;
 pub use state::{
     BoxRect, DomMutation, HistoryOp, LogFn, MediaCmd, MseSample, MseTrack, NavRequest,
     PickedFileData, Stats, WindowOp,
@@ -414,6 +415,11 @@ impl WebRuntime {
             }
         }
         self.state = Some(s);
+    }
+
+    /// O que os scripts mudaram nas folhas (ver [`SheetTexts`]).
+    pub fn sheet_texts(&mut self, page: &mut Page) -> SheetTexts {
+        self.inside(page, |_| with(|s| sheets::texts(s)))
     }
 
     /// Roda `f` com o documento da página emprestado ao JS.

@@ -14,6 +14,7 @@ use crate::find::{FindCmd, FindNote};
 use crate::forms::FormState;
 use crate::picker::{PickerAnswer, PickerAsk};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
+use crate::savepage::{SavePage, SavedPage};
 use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
@@ -518,6 +519,8 @@ pub enum ToRenderer {
     BeforeUnload(u64),
     /// O que a pessoa escolheu no menu de contexto.
     Menu(MenuOrder),
+    /// Montar uma cópia do documento para gravar (ver [`crate::savepage`]).
+    SavePage(SavePage),
     /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
     /// vem no `Viewport`; aqui, px físicos por px CSS e toque.
     Device(Option<(f32, bool)>),
@@ -927,6 +930,11 @@ pub enum ToBrowser {
     Menu(Box<MenuAsk>),
     /// A imagem pedida com `MenuCmd::Image`.
     MenuFile(MenuFile),
+    /// Um arquivo da cópia pedida com `ToRenderer::SavePage`.
+    SavedPage(SavedPage),
+    /// A página não cancelou a tecla com `Ctrl` do `Input` desse número: um
+    /// atalho que espera por ela (`Ctrl+S`) pode agir.
+    KeyFree(u64),
     /// Formulário enviado por `POST` no documento principal. O navegador
     /// confere o endereço e navega levando o corpo.
     NavigatePost {
@@ -1436,6 +1444,11 @@ impl ToRenderer {
                 crate::ctxmenu::put_order(&mut e, o);
                 e.finish()
             }
+            ToRenderer::SavePage(o) => {
+                let mut e = Enc::new(141);
+                crate::savepage::put_order(&mut e, o);
+                e.finish()
+            }
             ToRenderer::Fill(c) => {
                 let mut e = Enc::new(120);
                 crate::fill::put_cmd(&mut e, c);
@@ -1798,6 +1811,7 @@ impl ToRenderer {
             130 => ToRenderer::DialogDone(crate::dialog::get_answer(&mut d)?),
             131 => ToRenderer::BeforeUnload(d.u64()?),
             140 => ToRenderer::Menu(crate::ctxmenu::get_order(&mut d)?),
+            141 => ToRenderer::SavePage(crate::savepage::get_order(&mut d)?),
             120 => ToRenderer::Fill(crate::fill::get_cmd(&mut d)?),
             82 => {
                 let (dpr, touch) = (d.f32()?, d.bool()?);
@@ -2370,6 +2384,16 @@ impl ToBrowser {
                 crate::ctxmenu::put_file(&mut e, f);
                 e.finish()
             }
+            ToBrowser::SavedPage(f) => {
+                let mut e = Enc::new(142);
+                crate::savepage::put_file(&mut e, f);
+                e.finish()
+            }
+            ToBrowser::KeyFree(seq) => {
+                let mut e = Enc::new(143);
+                e.u64(*seq);
+                e.finish()
+            }
             ToBrowser::UnloadGuard { nav, on } => {
                 let mut e = Enc::new(131);
                 e.u64(*nav);
@@ -2870,6 +2894,8 @@ impl ToBrowser {
             130 => ToBrowser::Dialog(crate::dialog::get_ask(&mut d)?),
             140 => ToBrowser::Menu(Box::new(crate::ctxmenu::get_ask(&mut d)?)),
             141 => ToBrowser::MenuFile(crate::ctxmenu::get_file(&mut d)?),
+            142 => ToBrowser::SavedPage(crate::savepage::get_file(&mut d)?),
+            143 => ToBrowser::KeyFree(d.u64()?),
             131 => ToBrowser::UnloadGuard {
                 nav: d.u64()?,
                 on: d.bool()?,

@@ -152,7 +152,9 @@ impl MenuAction {
                 Action::Passwords => Icon::Key,
                 Action::Back => Icon::Back,
                 Action::Forward => Icon::Forward,
-                Action::Reload => Icon::Reload,
+                Action::Reload | Action::ReloadFresh => Icon::Reload,
+                Action::SavePage => Icon::Download,
+                Action::OpenFile => Icon::Folder,
                 _ => Icon::Settings,
             },
         })
@@ -205,6 +207,8 @@ pub(super) struct Extras {
     pub cert_errors: HashMap<TabId, String>,
     pub toasts: Vec<Toast>,
     pub fs_note: Option<super::fsnote::FsNote>,
+    /// Páginas sendo salvas (`pagefile.rs`).
+    pub files: super::pagefile::PageFiles,
     /// Busca de abas (`finder.rs`).
     pub finder: Option<super::finder::Finder>,
     /// Senhas e endereços (`fill.rs`).
@@ -232,6 +236,7 @@ impl Extras {
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
             fs_note: None,
+            files: Default::default(),
             finder: None,
             fill: Default::default(),
             picker: Default::default(),

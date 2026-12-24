@@ -238,10 +238,11 @@ mod imp {
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_EXPLORER: u32 = 0x0008_0000;
 
-    pub fn save_file_dialog_filtered(
+    pub fn save_file_dialog_typed(
         default_name: &str,
+        dir: Option<&Path>,
         filter: &[(&str, &str)],
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, usize)> {
         let mut spec = String::new();
         for (label, pat) in filter {
             spec.push_str(&format!("{label}\0{pat}\0"));
@@ -258,6 +259,7 @@ mod imp {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        let dir = dir.map(|d| wide(d.as_os_str()));
         let mut ofn = OpenFileNameW {
             l_struct_size: size_of::<OpenFileNameW>() as u32,
             hwnd_owner: null_mut(),
@@ -270,7 +272,7 @@ mod imp {
             n_max_file: buf.len() as u32,
             lpstr_file_title: null_mut(),
             n_max_file_title: 0,
-            lpstr_initial_dir: null(),
+            lpstr_initial_dir: dir.as_ref().map_or(null(), |d| d.as_ptr()),
             lpstr_title: null(),
             flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
             n_file_offset: 0,
@@ -283,13 +285,15 @@ mod imp {
             dw_reserved: 0,
             flags_ex: 0,
         };
-        // SAFETY: `ofn` aponta para `filter`, `buf` e `ext`, vivos durante a
+        // SAFETY: `ofn` aponta para `filter`, `buf`, `ext` e `dir`, vivos durante a
         // chamada síncrona.
         if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
             return None;
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        (end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+        // O índice do Windows começa em 1.
+        let kind = (ofn.n_filter_index as usize).saturating_sub(1);
+        (end > 0).then(|| (PathBuf::from(String::from_utf16_lossy(&buf[..end])), kind))
     }
 }
 
@@ -334,10 +338,11 @@ mod imp {
         open_path(dir)
     }
 
-    pub fn save_file_dialog_filtered(
+    pub fn save_file_dialog_typed(
         _default_name: &str,
+        _dir: Option<&Path>,
         _filter: &[(&str, &str)],
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, usize)> {
         None
     }
 }
@@ -385,7 +390,17 @@ pub fn reveal_path(path: &Path) -> io::Result<()> {
 
 /// Diálogo "Salvar como". `filter`: pares (descrição, padrão `*.ext`).
 pub fn save_file_dialog_filtered(default_name: &str, filter: &[(&str, &str)]) -> Option<PathBuf> {
-    imp::save_file_dialog_filtered(default_name, filter)
+    save_file_dialog_typed(default_name, None, filter).map(|(p, _)| p)
+}
+
+/// O mesmo, começando em `dir` e com o tipo escolhido: a posição em `filter`
+/// (o tamanho dela: "Todos os arquivos").
+pub fn save_file_dialog_typed(
+    default_name: &str,
+    dir: Option<&Path>,
+    filter: &[(&str, &str)],
+) -> Option<(PathBuf, usize)> {
+    imp::save_file_dialog_typed(default_name, dir, filter)
 }
 
 #[cfg(test)]

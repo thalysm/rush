@@ -94,6 +94,9 @@ Situação em 22 de dezembro de 2026.
 - Menu do botão direito para links, imagens, vídeos, texto selecionado e campos,
   também dentro de `<iframe>`, e na barra de endereço ("Colar e ir"). O site pode
   pôr o menu dele no lugar; `Shift`+botão direito mostra o do Rush.
+- Salvar a página como está na tela: o HTML e uma pasta com os estilos,
+  imagens e fontes, sem os scripts; imagens, PDFs e textos são baixados. Um
+  site com `Ctrl S` próprio continua com ele.
 - Links de e-mail, telefone e aplicativos (`mailto:`, `tel:`, `zoommtg:`)
   abrem no programa do Windows depois de um cartão que diz qual site pediu; um
   script sozinho não abre nada, e esquemas perigosos nunca saem do navegador.
@@ -258,6 +261,7 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `Alt F` | menu principal |
 | `Alt ←` / `Alt →` | voltar / avançar |
 | `F5` / `Ctrl R` | recarregar |
+| `Ctrl F5` / `Ctrl Shift R` | recarregar sem usar nada do que está guardado |
 | `Ctrl F` / `F3` | procurar na página / próxima ocorrência |
 | `Ctrl +` / `Ctrl -` / `Ctrl 0` | zoom |
 | `Ctrl Shift S` | capturar a tela |
@@ -270,6 +274,9 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `Ctrl B` | modo compacto (esconde a barra lateral) |
 | `F11` | tela cheia |
 | `Ctrl U` | ver o código-fonte |
+| `Ctrl S` | salvar a página (completa ou só o HTML) |
+| `Ctrl O` | abrir um arquivo do computador |
+| `Ctrl Shift V` | colar sem formatação |
 | `Ctrl P` | imprimir ou salvar como PDF (pré-visualização) |
 | tecla Menu / `Shift F10` | menu do botão direito no elemento com o foco |
 | `Esc` | parar o carregamento |

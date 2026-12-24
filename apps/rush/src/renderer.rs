@@ -529,6 +529,7 @@ mod history;
 mod inspect;
 mod pdf;
 mod reading;
+mod savepage;
 mod shot;
 
 struct PageState {
@@ -1673,6 +1674,7 @@ impl Renderer {
             }
             ToRenderer::Find(c) => self.find_command(c),
             ToRenderer::Menu(o) => self.menu_order(o),
+            ToRenderer::SavePage(o) => self.save_page(o.id, &o.dir),
             ToRenderer::WindowClosed(id) => {
                 if let Some(p) = self.page.as_mut() {
                     if let Some(js) = p.js.as_mut() {
@@ -3484,6 +3486,9 @@ impl Renderer {
                 }
                 text_focus = js.has_text_focus(&p.page);
             }
+        }
+        if m.ctrl {
+            self.out.send(&ToBrowser::KeyFree(self.last_input));
         }
         if key == "ContextMenu" || (key == "F10" && m.shift) {
             return self.menu_key(m);

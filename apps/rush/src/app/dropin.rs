@@ -12,7 +12,7 @@ use crate::ui::Painter;
 const MAX_TABS: usize = 20;
 
 /// Endereço `file:` de um caminho local.
-fn file_url(p: &std::path::Path) -> String {
+pub(super) fn file_url(p: &std::path::Path) -> String {
     use std::fmt::Write;
     let s = p.to_string_lossy().replace('\\', "/");
     // Compartilhamento de rede: `//servidor/pasta` leva o servidor.

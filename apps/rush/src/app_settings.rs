@@ -445,6 +445,9 @@ impl App {
         let Some(action) = self.cfg.keymap.lookup(&chord) else {
             return false;
         };
+        if self.offer_shortcut(action) {
+            return false;
+        }
         self.run_action(action);
         true
     }
@@ -476,6 +479,9 @@ impl App {
             Action::Back => self.back(),
             Action::Forward => self.forward(),
             Action::Reload => self.reload(),
+            Action::ReloadFresh => self.reload_fresh(),
+            Action::SavePage => self.save_page(),
+            Action::OpenFile => self.open_file(),
             Action::Home => self.go_home(),
             Action::Find => self.open_find(),
             Action::ZoomIn => self.set_zoom(self.active_zoom() + super::ZOOM_STEP),

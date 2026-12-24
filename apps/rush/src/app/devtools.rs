@@ -1128,8 +1128,13 @@ impl App {
     }
 
     /// Teclas com o painel em foco (os atalhos do navegador já passaram).
+    /// O teclado é do painel?
+    pub(super) fn devtools_focused(&self) -> bool {
+        self.active_pane().is_some_and(|p| p.focus)
+    }
+
     pub(super) fn devtools_key(&mut self, ev: &KeyEvent) -> bool {
-        if !self.active_pane().is_some_and(|p| p.focus) || self.url_focus {
+        if !self.devtools_focused() || self.url_focus {
             return false;
         }
         let pressed = ev.state == winit::event::ElementState::Pressed;

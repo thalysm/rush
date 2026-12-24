@@ -247,7 +247,8 @@ impl App {
         let key = key_of(c);
         let find = self.find.typing() && self.find_press(&key, None);
         if !find && !self.picker_key(&key) && !self.fill_key(&key) && !self.shot_key(&key) {
-            if let Some(a) = self.cfg.keymap.lookup(c) {
+            let action = self.cfg.keymap.lookup(c);
+            if let Some(a) = action.filter(|a| !self.offer_shortcut(*a)) {
                 self.run_action(a);
             } else if let Some(k) = key_name(&key) {
                 let text = if k.chars().count() == 1 && !c.ctrl {

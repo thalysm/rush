@@ -52,6 +52,7 @@ mod ime;
 mod links;
 mod login;
 mod menu;
+mod pagefile;
 mod panels;
 mod picker;
 mod reading;
@@ -107,6 +108,12 @@ pub enum UserEvent {
         host: Option<u64>,
         id: u32,
         files: Vec<rush_ipc::PickedFile>,
+    },
+    /// A pessoa escolheu onde salvar a página da navegação `nav`.
+    SavePage {
+        tab: TabId,
+        nav: u64,
+        path: std::path::PathBuf,
     },
     /// Resposta atrasada (diálogo do sistema) para uma página interna.
     PrivilegedReply { tab: TabId, text: String },
@@ -231,6 +238,12 @@ pub struct TabContent {
     forms: forms::Forms,
     /// Perguntas abertas sobre a página (`alert`, "sair sem salvar?").
     dialogs: dialogs::Dialogs,
+    /// O documento não é HTML (imagem, PDF, texto): salvar é baixá-lo.
+    raw: bool,
+    /// Endereço que a pessoa mandou recarregar sem usar o que está guardado.
+    fresh: Option<String>,
+    /// A navegação em que isso vale.
+    fresh_nav: Option<u64>,
 }
 
 impl TabContent {
@@ -257,6 +270,9 @@ impl TabContent {
             failed: None,
             forms: forms::Forms::default(),
             dialogs: Default::default(),
+            raw: false,
+            fresh: None,
+            fresh_nav: None,
         }
     }
 }
@@ -888,6 +904,8 @@ impl App {
             .get_or_insert_with(|| TabContent::fresh(clock, zoom));
         c.discarded = false;
         c.next = None;
+        let anew = c.fresh.take().is_some_and(|u| u == url);
+        c.fresh_nav = anew.then_some(tab.nav_seq);
         c.last_active = clock;
         c.favicon = None;
         c.article = false;
@@ -938,7 +956,7 @@ impl App {
                         wanted,
                     });
                 };
-                let result = crate::login::fetch_page(&loader, &url, post, login, &mut early);
+                let result = crate::login::fetch_page(&loader, &url, post, anew, login, &mut early);
                 if !downloading {
                     send(result);
                 }
@@ -1104,18 +1122,24 @@ impl App {
             .map(|r| (r.status, r.content_type.clone(), r.body.len()))
             .ok()
             .or((error_status > 0).then(|| (error_status, String::new(), 0)));
+        let doc_raw = result.as_ref().is_ok_and(|r| !is_html(&r.content_type));
         self.reset_frames(id, result.as_ref().map_or(&url, |r| &r.url), &headers);
         let doc_err = result.as_ref().err().filter(|_| error_status == 0).cloned();
         let doc_url = result
             .as_ref()
             .map_or_else(|_| url.clone(), |r| r.url.clone());
-        if let Some(h) = self
-            .tabs
-            .get_mut(id)
-            .and_then(|t| t.content.as_mut())
-            .and_then(|c| c.host.as_mut())
-        {
+        let content = self.tabs.get_mut(id).and_then(|t| t.content.as_mut());
+        let fresh = content.as_ref().is_some_and(|c| c.fresh_nav == Some(seq));
+        let content = content.map(|c| {
+            c.raw = doc_raw;
+            if fresh {
+                c.frames.load_fresh();
+            }
+            c
+        });
+        if let Some(h) = content.and_then(|c| c.host.as_mut()) {
             h.send(&entry);
+            h.set_fresh(fresh);
             h.commit(seq, &url, result);
         }
         self.devtools_document(id, &doc_url, doc, doc_err.as_deref(), 0.0);
@@ -1614,6 +1638,9 @@ impl App {
                 self.redraw();
             }
             ToBrowser::Loaded { .. } => {
+                if let Some(h) = self.host_of_tab(id) {
+                    h.set_fresh(false);
+                }
                 // Depuração: `RUSH_PRINT_PREVIEW=1` abre a pré-visualização
                 // de impressão quando a primeira página termina de carregar.
                 static ONCE: std::sync::atomic::AtomicBool =
@@ -1713,6 +1740,12 @@ impl App {
             ToBrowser::Menu(a) => {
                 if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
                     self.on_menu_ask(id, hid, &a);
+                }
+            }
+            ToBrowser::KeyFree(seq) => self.on_key_free(id, seq),
+            ToBrowser::SavedPage(f) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_saved_page(hid, f);
                 }
             }
             ToBrowser::MenuFile(f) => {
@@ -3211,6 +3244,14 @@ fn tab_title(title: &str, url: &str) -> String {
     }
 }
 
+/// O documento é uma página, e não um arquivo que se mostra?
+fn is_html(content_type: &str) -> bool {
+    let m = content_type.split(';').next().unwrap_or("").trim();
+    m.is_empty()
+        || m.eq_ignore_ascii_case("text/html")
+        || m.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
 /// O que uma página pode pedir para abrir: nada de `javascript:`, `data:`
 /// nem esquemas estranhos no topo.
 pub fn navigable(url: &str) -> bool {
@@ -3362,6 +3403,7 @@ impl App {
                     h.send(&ToRenderer::FilePicked { id, files });
                 }
             }
+            UserEvent::SavePage { tab, nav, path } => self.save_page_to(tab, nav, path),
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
             UserEvent::Shot(_, d) => self.on_shot_done(d),
             // Do conjunto das janelas, não de uma.

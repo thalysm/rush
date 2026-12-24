@@ -1032,6 +1032,15 @@ impl Inner {
         if prefs.dnt {
             h.push(("dnt".into(), "1".into()));
         }
+        // Quem não quer o que está guardado avisa também os caches do caminho
+        // (Fetch, "HTTP-network-or-cache fetch").
+        if matches!(cur.cache, CacheMode::NoStore | CacheMode::Reload) {
+            for name in ["pragma", "cache-control"] {
+                if !has(&h, name) {
+                    h.push((name.into(), "no-cache".into()));
+                }
+            }
+        }
         // Intervalos de bytes valem sobre o corpo sem compressão (como o
         // Chrome faz com mídia).
         let enc = if has(&h, "range") {

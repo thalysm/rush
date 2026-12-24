@@ -159,6 +159,11 @@ pub struct Frames {
     next_id: u32,
     next_nav: u64,
     seq: u64,
+    /// Última entrada do teclado que foi para um quadro: o número dela lá e
+    /// na aba.
+    typed: (u64, u64),
+    /// Ver [`Frames::load_fresh`].
+    fresh: bool,
     root: Doc,
     root_slots: Vec<FrameSlot>,
     root_capture: Vec<FrameSlot>,
@@ -181,6 +186,8 @@ impl Default for Frames {
             next_id: ROOT_FRAME + 1,
             next_nav: 1,
             seq: 1 << 48,
+            typed: (0, 0),
+            fresh: false,
             root: Doc::default(),
             root_slots: Vec::new(),
             root_capture: Vec::new(),
@@ -510,6 +517,12 @@ impl Frames {
             csp: header_all(headers, "content-security-policy"),
             live: false,
         };
+    }
+
+    /// Os quadros que o documento novo abrir vêm da rede, e não do que está
+    /// guardado, até todos carregarem.
+    pub fn load_fresh(&mut self) {
+        self.fresh = true;
     }
 
     /// O renderer da aba está com o documento novo.
@@ -909,6 +922,9 @@ impl Frames {
         req.origin = Some(asker.origin.clone().unwrap_or_else(|| "null".into()));
         req.referrer = (!no_referrer && is_http(&asker.url)).then(|| asker.url.clone());
         req.top_site = Some(context);
+        if self.fresh {
+            req.cache = rush_engine::CacheMode::Reload;
+        }
         if let Some(p) = post {
             req.method = "POST".into();
             req.headers.push(("content-type".into(), p.content_type));
@@ -1190,6 +1206,7 @@ impl Frames {
         // A árvore vai antes do documento: os scripts dele já leem `parent`.
         self.send_tree(root);
         if let Some(h) = self.nodes.get_mut(&id).and_then(|n| n.host.as_mut()) {
+            h.set_fresh(self.fresh);
             h.commit(nav, url, res);
         }
         self.send(root, parent, FrameIn::Opaque { node, opaque });
@@ -1333,8 +1350,12 @@ impl Frames {
                 if let Some(n) = self.nodes.get_mut(&from) {
                     if n.nav == nav {
                         n.loading = false;
+                        if let Some(h) = &n.host {
+                            h.set_fresh(false);
+                        }
                         let (parent, node, gen) = (n.parent, n.elem, n.gen);
                         self.send(root, parent, FrameIn::Loaded { node, gen });
+                        self.fresh &= self.nodes.values().any(|n| n.loading);
                     }
                 }
             }
@@ -1709,6 +1730,12 @@ impl Frames {
                     out.push(Effect::Ask(host.id, ToBrowser::Menu(ask)));
                 }
             }
+            // Só o quadro com o teclado recebe teclas.
+            ToBrowser::KeyFree(seq) if self.focus == id && self.typed.0 == seq => {
+                if let Some(h) = self.nodes.get(&id).and_then(|n| n.host.as_ref()) {
+                    out.push(Effect::Ask(h.id, ToBrowser::KeyFree(self.typed.1)));
+                }
+            }
             ToBrowser::MenuFile(_) => {
                 if let Some(h) = self.nodes.get(&id).and_then(|n| n.host.as_ref()) {
                     out.push(Effect::Ask(h.id, m));
@@ -2010,6 +2037,7 @@ impl Frames {
             }
             _ if self.focus != ROOT_FRAME => {
                 self.input(self.focus, event);
+                self.typed = (self.seq, seq);
                 None
             }
             _ => Some(event),

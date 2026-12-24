@@ -49,10 +49,16 @@ fn serve(pages: &'static [(&'static str, &'static str, &'static str)]) -> (Strin
                     s.replace("@A", &format!("http://127.0.0.1:{port}"))
                         .replace("@B", &format!("http://localhost:{port}"))
                 };
-                let (head, body) = (put(head), put(body));
+                let (mut head, body) = (put(head), put(body));
+                if !head.contains("Content-Type") {
+                    head.push_str("Content-Type: text/html; charset=utf-8\r\n");
+                }
+                if !head.contains("Cache-Control") {
+                    head.push_str("Cache-Control: no-store\r\n");
+                }
                 let _ = write!(
                     s,
-                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n{head}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -428,13 +434,14 @@ fn dialogs_answer_the_script_and_a_sandboxed_frame_has_none() {
             "/f",
             "",
             "<body style='margin:0;height:100px' onclick=\"\
-             parent.postMessage('quadro '+confirm('f'),'*')\">",
+             parent.postMessage('quadro '+confirm('f'),'*')\">\
+             <script>parent.postMessage('pronto','*')</script>",
         ),
     ]);
     let out = drive(
         "dialogos",
         &format!("http://{host}/"),
-        "wait 500\nleave\n\
+        "until pronto\nwait 200\nleave\n\
          click 50 50\nuntil undefined|false|null\n\
          dialog accept Bia\n\
          click 50 50\nuntil undefined|true|Bia\n\
@@ -591,4 +598,107 @@ title
     let log = log.lock().unwrap();
     assert!(log.iter().any(|l| l == "/dentro "), "{log:?}");
     assert!(log.iter().any(|l| l == "/mesma dea=1"), "{log:?}");
+}
+
+const KEEP: &str = "Content-Type: text/css\r\nCache-Control: max-age=600\r\n";
+
+#[test]
+fn a_fresh_reload_does_not_use_what_is_stored() {
+    let (host, log) = serve(&[
+        (
+            "/",
+            "",
+            "<link rel=stylesheet href='/a.css'><iframe src='/f'></iframe>\
+             <script>onmessage=function(){document.title='pronto'}</script>",
+        ),
+        (
+            "/f",
+            "Cache-Control: max-age=600\r\n",
+            "<link rel=stylesheet href='/b.css'><script>onload=function(){parent.postMessage(1,'*')}</script>",
+        ),
+        ("/a.css", KEEP, "p{color:red}"),
+        ("/b.css", KEEP, "p{color:blue}"),
+    ]);
+    let url = format!("http://{host}/");
+    let again = "until pronto\nwait 500\n";
+    drive(
+        "guardado",
+        &url,
+        &format!("{again}url {url}\n{again}fresh\n{again}url {url}\n{again}"),
+    );
+    let log = log.lock().unwrap();
+    let count = |p: &str| {
+        log.iter()
+            .filter(|l| l.split(' ').next() == Some(p))
+            .count()
+    };
+    // Quatro cargas; o que está guardado só é pedido na primeira e na nova.
+    assert_eq!(count("/"), 4, "{log:?}");
+    for p in ["/a.css", "/f", "/b.css"] {
+        assert_eq!(count(p), 2, "{p}: {log:?}");
+    }
+}
+
+#[test]
+fn a_saved_page_is_what_was_on_the_screen() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<title>x</title><link rel=stylesheet href='/a.css'><p id=p>antes</p><img src='/i.svg'>\
+             <div id=h></div><script>p.textContent='depois';\
+             h.attachShadow({mode:'open'}).innerHTML='<b>sombra</b>';\
+             var s=new CSSStyleSheet();s.replaceSync('i{color:green}');document.adoptedStyleSheets=[s];\
+             document.title='pronto'</script>",
+        ),
+        ("/a.css", KEEP, "p{background:url(i.svg)}"),
+        (
+            "/i.svg",
+            "Content-Type: image/svg+xml\r\n",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>",
+        ),
+    ]);
+    let dir = std::env::temp_dir().join(format!("rush-salva-pagina-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Minha página.html");
+    let url = format!("http://{host}/");
+    let script = format!("until pronto\nwait 500\nsave {}\n", file.display());
+    drive("salvar", &url, &script);
+    let html = std::fs::read_to_string(&file).unwrap();
+    has(
+        &html,
+        &[
+            "depois",
+            "<template shadowrootmode=\"open\"><b>sombra</b></template>",
+            "i{color:green}",
+            "src=\"Minha%20p%C3%A1gina_arquivos/",
+        ],
+    );
+    assert!(!html.contains("<script") && !html.contains(&host), "{html}");
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("Minha página_arquivos"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    let ends: Vec<&str> = files.iter().filter_map(|f| f.split('-').nth(1)).collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(
+        ends.contains(&"a.css") && ends.contains(&"i.svg"),
+        "{files:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_page_can_keep_a_browser_shortcut() {
+    let (host, _) = serve(&[(
+        "/",
+        "",
+        "<script>onkeydown=function(e){if(e.key=='s')e.preventDefault();document.title=e.key}</script>",
+    )]);
+    let url = format!("http://{host}/");
+    let script =
+        "wait 800\nkey Ctrl+s\nuntil s\nwait 200\nkey Ctrl+o\nuntil o\nwait 200\nkey o\nwait 200\n";
+    let out = drive("atalhos", &url, script);
+    assert_eq!(out.matches("tecla livre").count(), 1, "{out}");
 }

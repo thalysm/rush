@@ -314,12 +314,13 @@ fn page_items(a: &MenuAsk, w: &Around) -> Vec<MenuItem> {
         g.act("Avançar", w.can_forward, Action::Forward);
         g.act("Recarregar", true, Action::Reload);
         g.next();
+        let source = crate::view_source::available(w.url);
+        g.act("Salvar página…", source, Action::SavePage);
         g.act("Imprimir…", true, Action::Print);
         g.act("Capturar tela", w.can_shot, Action::Screenshot);
         let all = CtxAction::Edit(MenuCmd::SelectAll);
         g.add("Selecionar tudo", true, all);
         g.next();
-        let source = crate::view_source::available(w.url);
         g.act("Ver código-fonte", source, Action::ViewSource);
     }
     g.add("Inspecionar", true, CtxAction::Inspect);
@@ -348,34 +349,6 @@ fn url_items(selected: bool, empty: bool, go: Option<bool>) -> Vec<MenuItem> {
 fn url_clip(clip: &str) -> String {
     let t: String = clip.chars().filter(|c| !c.is_control()).collect();
     t.trim().to_string()
-}
-
-/// Extensão pelo começo do arquivo. O que não é imagem não se salva como
-/// uma: os bytes vieram do processo da página.
-fn image_kind(b: &[u8]) -> Option<(&'static str, &'static str)> {
-    let at = |i: usize, s: &[u8]| b.get(i..i + s.len()) == Some(s);
-    let head = String::from_utf8_lossy(&b[..b.len().min(1024)]).to_ascii_lowercase();
-    Some(if at(0, b"\x89PNG") {
-        ("png", "image/png")
-    } else if at(0, &[0xff, 0xd8, 0xff]) {
-        ("jpg", "image/jpeg")
-    } else if at(0, b"GIF8") {
-        ("gif", "image/gif")
-    } else if at(0, b"RIFF") && at(8, b"WEBP") {
-        ("webp", "image/webp")
-    } else if at(0, b"BM") {
-        ("bmp", "image/bmp")
-    } else if at(0, &[0, 0, 1, 0]) {
-        ("ico", "image/x-icon")
-    } else if at(4, b"ftypavif") || at(4, b"ftypavis") {
-        ("avif", "image/avif")
-    } else if head.trim_start().starts_with("<svg")
-        || (head.trim_start().starts_with("<?xml") && head.contains("<svg"))
-    {
-        ("svg", "image/svg+xml")
-    } else {
-        return None;
-    })
 }
 
 /// Põe a imagem na área de transferência: PNG com a transparência e, para o
@@ -559,7 +532,7 @@ impl App {
     }
 
     /// Fora da thread da janela: o "salvar como" espera a pessoa.
-    fn save_job(&mut self, f: impl FnOnce() + Send + 'static) {
+    pub(super) fn save_job(&mut self, f: impl FnOnce() + Send + 'static) {
         let _ = std::thread::Builder::new()
             .name("rush-download-start".into())
             .spawn(f);
@@ -605,7 +578,7 @@ impl App {
                     .spawn(move || copy_image(width, height, &rgba));
                 false
             }
-            (true, MenuData::File(bytes)) => match image_kind(&bytes) {
+            (true, MenuData::File(bytes)) => match crate::savepage::image_kind(&bytes) {
                 Some((ext, mime)) => {
                     self.save_job(move || {
                         // Uma falha ao gravar aparece na lista de downloads.
@@ -672,6 +645,7 @@ mod tests {
             "Avançar",
             "Recarregar",
             "-",
+            "Salvar página…",
             "Imprimir…",
             "Capturar tela",
             "Selecionar tudo",
@@ -883,16 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn only_images_are_saved_as_images() {
-        assert_eq!(image_kind(b"\x89PNG\r\n").unwrap().0, "png");
-        assert_eq!(image_kind(b"RIFF\0\0\0\0WEBPVP8 ").unwrap().0, "webp");
-        assert_eq!(
-            image_kind(b"<?xml version='1.0'?>\n<svg/>").unwrap().0,
-            "svg"
-        );
-        assert!(image_kind(b"MZ\x90\0").is_none());
-        assert!(image_kind(b"<html><svg></svg>").is_none());
-        assert!(image_kind(b"").is_none());
+    fn a_copied_image_has_a_white_background_for_the_others() {
         // Transparente vira branco; opaco fica igual.
         assert_eq!(
             over_white(&[9, 9, 9, 0, 1, 2, 3, 255]),

@@ -21,6 +21,8 @@
 //! frames               os quadros da aba (sem medidas)
 //! kill N               derruba o processo do quadro N
 //! url ENDEREÇO         navega a aba
+//! fresh                recarrega sem usar o que está guardado (`Ctrl+F5`)
+//! save ARQUIVO.html    salva a página, com a pasta dos arquivos dela
 //! title                título da página
 //! js EXPRESSÃO         avalia na página, como o console do inspetor
 //! dialog accept TEXTO  os próximos `alert`/`confirm`/`prompt` são aceitos
@@ -109,10 +111,14 @@ impl Drive {
     }
 
     fn go(&mut self, url: &str) {
+        self.go_with(url, false);
+    }
+
+    fn go_with(&mut self, url: &str, fresh: bool) {
         self.nav += 1;
         self.title.clear();
         self.url = url.to_string();
-        self.s.navigate(&self.loader, self.nav, url);
+        self.s.navigate(&self.loader, self.nav, url, fresh);
     }
 
     fn input(&mut self, event: InputEvent) {
@@ -238,6 +244,24 @@ impl Drive {
                     .output();
             }
             "url" => self.go(rest),
+            "fresh" => {
+                let url = self.url.clone();
+                self.go_with(&url, true);
+            }
+            // save ARQUIVO.html (grava também a pasta dele)
+            "save" => {
+                let mut w = crate::savepage::Writer::new(std::path::Path::new(rest));
+                let dir = w.folder();
+                let order = rush_ipc::SavePage { id: 1, dir };
+                self.s.host.send(&ToRenderer::SavePage(order));
+                let html = self.s.wait(Duration::from_secs(30), |_, m| match m {
+                    ToBrowser::SavedPage(f) if f.name.is_empty() => Some(Ok(f.data.clone())),
+                    ToBrowser::SavedPage(f) => w.file(&f.name, &f.data).err().map(Err),
+                    _ => None,
+                })?;
+                let saved = html.and_then(|h| std::fs::write(w.path(), h));
+                saved.map_err(|e| format!("{rest}: {e}"))?;
+            }
             "title" => self.out.push_str(&format!("título: {}\n", self.title)),
             "js" => {
                 let cmd = crate::json::Json::obj()
@@ -303,7 +327,7 @@ pub fn drive(args: &[String]) -> Result<String, String> {
     DIALOGS.with(|d| *d.borrow_mut() = Some(Dialogs::default()));
     let mut s = Session::open(iso, loader.clone(), js)?;
     s.resize(w, h, 1.0);
-    s.navigate(&loader, 1, &url);
+    s.navigate(&loader, 1, &url, false);
     let mut d = Drive {
         s,
         title: String::new(),

@@ -55,6 +55,7 @@ mod protected_media;
 mod raster;
 mod reader;
 mod renderer;
+mod savepage;
 mod session;
 mod settings;
 mod shortcuts;

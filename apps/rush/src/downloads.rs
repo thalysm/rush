@@ -730,13 +730,22 @@ fn spawn(id: u64) {
 
 // ------------------------------------------------------------ API pública
 
-/// "Perguntar onde salvar" (configurações): abre o diálogo na pasta de
-/// downloads. `Some(None)` = salvar na pasta padrão; `None` = o usuário
-/// desistiu.
-/// `always`: a pessoa escolheu "Salvar como", então pergunta de qualquer jeito.
-fn ask_where(name: &str, always: bool) -> Option<Option<PathBuf>> {
-    if !always && !crate::settings::get().downloads.ask {
-        return Some(None);
+/// Onde salvar um download.
+enum Place {
+    /// Na pasta de sempre, ou perguntando se a pessoa configurou assim.
+    Usual,
+    /// A pessoa escolheu "Salvar como": pergunta de qualquer jeito.
+    Ask,
+    /// Já escolhido.
+    At(PathBuf),
+}
+
+/// `Some(None)` = salvar na pasta padrão; `None` = o usuário desistiu.
+fn choose(name: &str, place: Place) -> Option<Option<PathBuf>> {
+    match place {
+        Place::At(p) => return Some(Some(p)),
+        Place::Usual if !crate::settings::get().downloads.ask => return Some(None),
+        _ => {}
     }
     let dir = lock().dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -748,16 +757,21 @@ pub fn start(url: &str, suggested: Option<&str>, referrer: Option<String>) -> Op
     let name = suggested
         .map(sanitize_filename)
         .unwrap_or_else(|| filename_from_url(url));
-    start_at(url, &name, referrer, false)
+    start_at(url, &name, referrer, Place::Usual)
 }
 
 /// "Salvar link como", "Salvar imagem como": pergunta sempre onde.
 pub fn start_as(url: &str, referrer: Option<String>) -> Option<u64> {
-    start_at(url, &filename_from_url(url), referrer, true)
+    start_at(url, &filename_from_url(url), referrer, Place::Ask)
 }
 
-fn start_at(url: &str, name: &str, referrer: Option<String>, always: bool) -> Option<u64> {
-    let chosen = ask_where(name, always)?;
+/// Baixa `url` para um arquivo já escolhido.
+pub fn start_to(url: &str, path: PathBuf) -> Option<u64> {
+    start_at(url, "", None, Place::At(path))
+}
+
+fn start_at(url: &str, name: &str, referrer: Option<String>, place: Place) -> Option<u64> {
+    let chosen = choose(name, place)?;
     let id = lock().create(url, name, referrer, "", chosen);
     spawn(id);
     Some(id)
@@ -771,14 +785,14 @@ pub fn begin_from_response(
     suggested: Option<&str>,
     referrer: Option<String>,
 ) -> Option<DownloadSink> {
-    begin(resp, suggested, referrer, false)
+    begin(resp, suggested, referrer, Place::Usual)
 }
 
 fn begin(
     resp: &Response,
     suggested: Option<&str>,
     referrer: Option<String>,
-    always: bool,
+    place: Place,
 ) -> Option<DownloadSink> {
     let mime = resp
         .header("content-type")
@@ -796,7 +810,7 @@ fn begin(
             name = format!("{name}.{ext}");
         }
     }
-    let chosen = ask_where(&name, always)?;
+    let chosen = choose(&name, place)?;
     let (id, control) = {
         let mut m = lock();
         let id = m.create(&resp.url, &name, referrer, &mime, chosen);
@@ -829,12 +843,17 @@ pub fn save_bytes(
     page: Option<&str>,
     bytes: &[u8],
 ) -> Result<bool, String> {
-    save(url, name, mime, page, bytes, false)
+    save(url, name, mime, page, bytes, Place::Usual)
 }
 
 /// Uma imagem que só existia na página, no lugar que a pessoa escolher.
 pub fn save_as(name: &str, mime: &str, bytes: &[u8]) -> Result<bool, String> {
-    save(GENERATED, name, mime, None, bytes, true)
+    save(GENERATED, name, mime, None, bytes, Place::Ask)
+}
+
+/// Um arquivo inteiro, que veio de `url`, para um lugar já escolhido.
+pub fn save_to(url: &str, path: PathBuf, mime: &str, bytes: &[u8]) -> Result<bool, String> {
+    save(url, "", mime, None, bytes, Place::At(path))
 }
 
 fn save(
@@ -843,7 +862,7 @@ fn save(
     mime: &str,
     page: Option<&str>,
     bytes: &[u8],
-    always: bool,
+    place: Place,
 ) -> Result<bool, String> {
     let resp = Response {
         url: url.into(),
@@ -854,7 +873,7 @@ fn save(
         ],
         ..Response::default()
     };
-    let Some(mut sink) = begin(&resp, Some(name), page.map(str::to_string), always) else {
+    let Some(mut sink) = begin(&resp, Some(name), page.map(str::to_string), place) else {
         return Ok(false);
     };
     let ok = sink.data(bytes);

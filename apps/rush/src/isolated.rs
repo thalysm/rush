@@ -157,14 +157,20 @@ impl Session {
     }
 
     /// Busca o documento no navegador e entrega ao renderer.
-    fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str) {
+    /// `fresh`: sem usar o que está guardado, como no `Ctrl+F5`.
+    fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str, fresh: bool) {
         // O mesmo caminho da janela (inclui o Service Worker da navegação).
-        let (headers, res) = match host::fetch_document_or_download(loader, url, &mut |_| ()) {
+        let (headers, res) = match host::fetch_document_or_download(loader, url, fresh, &mut |_| ())
+        {
             Ok(n) => (n.headers, Ok(n.resource)),
             Err(e) => (Vec::new(), Err(e)),
         };
         let at = res.as_ref().map_or(url, |r| r.url.as_str()).to_string();
         self.tree.reset(&at, &headers);
+        self.host.set_fresh(fresh);
+        if fresh {
+            self.tree.load_fresh();
+        }
         self.host.commit(nav, url, res);
     }
 
@@ -217,6 +223,7 @@ impl Session {
             answer(&self.host, &m);
             match &m {
                 ToBrowser::Committed { .. } => self.tree.root_committed(),
+                ToBrowser::Loaded { .. } => self.host.set_fresh(false),
                 ToBrowser::Url(u) | ToBrowser::HistoryPush(u) => {
                     self.tree.root_url(&self.host, u);
                 }
@@ -276,6 +283,7 @@ fn note_ask(m: &ToBrowser) {
         ToBrowser::Open { url, .. } if crate::external::parse(url).is_some() => {
             format!("link de fora: {url}\n")
         }
+        ToBrowser::KeyFree(_) => "tecla livre\n".into(),
         _ => return,
     };
     DIALOGS.with(|d| {
@@ -414,7 +422,7 @@ pub fn shot(args: &[String]) -> Result<String, String> {
     s.resize(w, vh, 1.0);
     // A busca do documento (no navegador) corre em paralelo com a
     // inicialização do processo.
-    s.navigate(&loader, 1, &url);
+    s.navigate(&loader, 1, &url, false);
     let doc_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut first_frame = None;
     let mut committed = None;
@@ -542,7 +550,7 @@ pub fn bench_scroll(args: &[String]) -> Result<String, String> {
     let mut s = Session::open(iso, loader.clone(), js)?;
     let (pw, ph) = ((w * scale).round() as u32, (vh * scale).round() as u32);
     s.resize(pw, ph, scale);
-    s.navigate(&loader, 1, &url);
+    s.navigate(&loader, 1, &url, false);
     s.wait(Duration::from_secs(60), |_, m| {
         matches!(m, ToBrowser::Loaded { .. }).then_some(())
     })?;
@@ -650,7 +658,7 @@ pub fn selftest_crash(args: &[String]) -> Result<String, String> {
     let mut s = Session::open(iso, loader.clone(), false)?;
     s.resize(640, 480, 1.0);
     let t = Instant::now();
-    s.navigate(&loader, 1, "about:crash");
+    s.navigate(&loader, 1, "about:crash", false);
     let reason = match s.wait(Duration::from_secs(10), |_, _| None::<()>) {
         Err(e) if e != "tempo esgotado" => e,
         _ => return Err("o renderer não caiu com about:crash".into()),
@@ -665,7 +673,7 @@ pub fn selftest_crash(args: &[String]) -> Result<String, String> {
     let mut s = Session::open(iso, loader.clone(), false)?;
     s.resize(640, 480, 1.0);
     let t = Instant::now();
-    s.navigate(&loader, 2, "about:hang");
+    s.navigate(&loader, 2, "about:hang", false);
     let limit = std::env::var("RUSH_HANG_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -682,7 +690,7 @@ pub fn selftest_crash(args: &[String]) -> Result<String, String> {
 
     let mut s = Session::open(iso, loader.clone(), false)?;
     s.resize(640, 480, 1.0);
-    s.navigate(&loader, 3, &url);
+    s.navigate(&loader, 3, &url, false);
     let title = s.wait(Duration::from_secs(60), |_, m| match m {
         ToBrowser::Committed { title, .. } => Some(title.clone()),
         _ => None,

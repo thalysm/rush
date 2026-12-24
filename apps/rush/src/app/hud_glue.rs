@@ -246,7 +246,7 @@ impl App {
         let t = match a {
             Action::Back => Target::Back,
             Action::Forward => Target::Forward,
-            Action::Reload => Target::Reload,
+            Action::Reload | Action::ReloadFresh => Target::Reload,
             Action::Bookmark => Target::Bookmark,
             Action::ToggleCompact => Target::Compact,
             Action::NewTab => Target::NewTab,
@@ -255,7 +255,7 @@ impl App {
             _ => return,
         };
         self.tap_target(t);
-        if a == Action::Reload {
+        if t == Target::Reload {
             self.ui_anim.trigger_reload_spin();
         }
     }

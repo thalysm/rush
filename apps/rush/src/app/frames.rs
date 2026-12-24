@@ -143,6 +143,7 @@ impl App {
             }
             ToBrowser::Menu(a) => return self.on_menu_ask(id, hid, &a),
             ToBrowser::MenuFile(f) => return self.on_menu_file(hid, f),
+            ToBrowser::KeyFree(seq) => return self.on_key_free(id, seq),
             ToBrowser::BeforeUnloadDone { id: ask, block } => {
                 return self.on_unload_done(id, hid, ask, block)
             }

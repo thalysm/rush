@@ -1066,6 +1066,7 @@ impl ApplicationHandler<UserEvent> for Browser {
             UserEvent::Fetched { tab, .. }
             | UserEvent::Login { tab, .. }
             | UserEvent::FilePicked { tab, .. }
+            | UserEvent::SavePage { tab, .. }
             | UserEvent::PrivilegedReply { tab, .. } => self.index_of_tab(*tab),
             UserEvent::Dropped(id, _) | UserEvent::Shot(id, _) => self.index_of(*id),
             // Só uma janela imprime de cada vez.

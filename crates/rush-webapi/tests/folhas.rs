@@ -233,3 +233,31 @@ fn computed_style_reads_shadow_sheets() {
         ],
     );
 }
+
+#[test]
+fn the_texts_to_save_are_the_ones_in_use() {
+    let html = "<style id=a>p{color:red}</style><style id=b>i{}</style><style id=c>u{}</style>";
+    let (mut p, mut w) = open(html);
+    let js = "a.sheet.insertRule('b{color:blue}', 1); b.sheet.disabled = true;
+        let s = new CSSStyleSheet(); s.replaceSync('q{top:1px}');
+        let off = new CSSStyleSheet(); off.replaceSync('s{top:2px}'); off.disabled = true;
+        document.adoptedStyleSheets = [s, off]; ''";
+    w.eval(&mut p, js).unwrap();
+    let t = w.sheet_texts(&mut p);
+    let id = |n: rush_dom::NodeId| p.doc.element(n).unwrap().id().unwrap().to_string();
+    assert_eq!(t.edited.len(), 1);
+    assert_eq!(id(t.edited[0].0), "a");
+    assert!(t.edited[0].1.contains("red") && t.edited[0].1.contains("blue"));
+    let off: Vec<String> = t
+        .disabled
+        .iter()
+        .filter(|n| p.doc.is_connected(**n))
+        .map(|n| id(*n))
+        .collect();
+    assert_eq!(off, ["b"]);
+    assert!(
+        t.adopted.contains("top:1px") && !t.adopted.contains("2px"),
+        "{}",
+        t.adopted
+    );
+}
