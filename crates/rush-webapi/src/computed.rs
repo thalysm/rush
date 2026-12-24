@@ -586,15 +586,16 @@ fn needs_box(name: &str) -> bool {
 pub(crate) fn units(s: &mut State, t: Style, name: &str) -> Units {
     let root = s.doc.document_element();
     let rem = root
-        .and_then(|r| Some(s.styles()?.get(r)?.font_size))
+        .and_then(|r| s.styles()?.get(r))
+        .map(|st| st.font_size / st.zoom())
         .unwrap_or(16.0);
-    let known = style_of(s, t).map(|st| (st.font_size, st.color));
+    let known = style_of(s, t).map(|st| (st.font_size / st.zoom(), st.color));
     let (em, color) = known.unwrap_or_else(|| {
         // Subárvore escondida: a fonte e a cor também vêm da cascata.
         let base = if matches!(name, "font-size" | "color") {
             s.styles()
                 .and_then(|x| x.get(t.id))
-                .map(|x| (x.font_size, x.color))
+                .map(|x| (x.font_size / x.zoom(), x.color))
         } else {
             let size = value_of(s, t, "font-size");
             let c = rush_css::parse_value(&value_of(s, t, "color"));
@@ -688,9 +689,31 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
         return resolved::longhand(s, t, name, &u);
     }
     match modeled(s, id, &st, name) {
-        Some(v) => v,
+        Some(v) => unzoomed(v, st.zoom()),
         None => resolved::longhand(s, t, name, &u),
     }
+}
+
+/// As medidas do layout já têm o `zoom`; as que a página lê, não.
+fn unzoomed(v: String, zoom: f32) -> String {
+    if zoom == 1.0 {
+        return v;
+    }
+    let mut parts = v.split("px").peekable();
+    let mut out = String::with_capacity(v.len());
+    while let Some(p) = parts.next() {
+        if parts.peek().is_none() {
+            out += p;
+            break;
+        }
+        let digits = p.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-'));
+        out += digits;
+        match p[digits.len()..].parse::<f32>() {
+            Ok(n) => out += &px(n / zoom),
+            Err(_) => out += &p[digits.len()..],
+        }
+    }
+    out
 }
 
 /// `visible` num eixo só vira `auto` (e `clip`, `hidden`) quando o outro

@@ -436,3 +436,34 @@ fn propriedades_registradas() {
         ],
     );
 }
+
+#[test]
+fn zoom_aumenta_a_caixa_e_nao_o_valor_lido() {
+    check(
+        "<!DOCTYPE html><style>html { font-size: 10px } body { margin: 0; line-height: 20px }
+         #a { zoom: 2; width: 50px; height: 10px; border: solid 1px; overflow: auto }
+         #b { zoom: 150%; width: 2rem; font-size: 1em; height: 2em; margin-left: calc(10% + 5px) }
+         #c { zoom: 0; width: 5px }</style>
+         <div id=a><div id=b></div><p style='height:50px'></p></div><div id=c></div>",
+        "const r = e => e.getBoundingClientRect(); const v = (e, k) => getComputedStyle(e)[k]",
+        &[
+            ("r(a).width + ',' + r(a).height", "104,24"),
+            ("r(b).width + ',' + r(b).height", "60,60"),
+            ("r(c).width", "5"),
+            (
+                "a.offsetWidth + ',' + a.clientHeight + ',' + b.offsetWidth",
+                "52,10,20",
+            ),
+            (
+                "v(a, 'width') + v(a, 'borderTopWidth') + v(a, 'lineHeight')",
+                "50px1px20px",
+            ),
+            (
+                "v(b, 'width') + v(b, 'fontSize') + v(b, 'height')",
+                "20px10px20px",
+            ),
+            ("a.scrollTop = 7, a.scrollTop", "7"),
+            ("v(a, 'zoom') + v(document.body, 'zoom')", "21"),
+        ],
+    );
+}

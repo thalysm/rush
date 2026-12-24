@@ -27,6 +27,8 @@ pub struct LenCtx {
     pub cq: (f32, f32),
     /// Modo de compatibilidade: medidas sem unidade valem px.
     pub quirks: bool,
+    /// `zoom` do elemento, com o dos ancestrais: multiplica toda medida.
+    pub zoom: f32,
     /// A pessoa prefere o tema escuro (`color-scheme: light dark`).
     pub dark: bool,
 }
@@ -46,6 +48,7 @@ impl LenCtx {
             cq: (vw, vh),
             dark: false,
             quirks: false,
+            zoom: 1.0,
         }
     }
 
@@ -65,8 +68,10 @@ impl LenCtx {
 }
 
 pub(crate) fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
+    // `em`, `rem`, `lh` e `cq*` vêm de medidas que já têm o `zoom`.
+    let z = n * c.zoom;
     Some(match unit {
-        "px" => n,
+        "px" => z,
         "em" => n * c.font_size,
         "rem" => n * c.root_font,
         "ch" => n * c.font_size * c.font_units().ch,
@@ -97,20 +102,20 @@ pub(crate) fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
                     _ => w.max(h),
                 }
         }
-        "pt" => n * 4.0 / 3.0,
-        "pc" => n * 16.0,
-        "in" => n * 96.0,
-        "cm" => n * 96.0 / 2.54,
-        "mm" => n * 96.0 / 25.4,
-        "q" => n * 96.0 / 101.6,
-        "vw" => n * c.vw / 100.0,
-        "vh" => n * c.vh / 100.0,
+        "pt" => z * 4.0 / 3.0,
+        "pc" => z * 16.0,
+        "in" => z * 96.0,
+        "cm" => z * 96.0 / 2.54,
+        "mm" => z * 96.0 / 25.4,
+        "q" => z * 96.0 / 101.6,
+        "vw" => z * c.vw / 100.0,
+        "vh" => z * c.vh / 100.0,
         // A barra do Rush não encolhe a página: grande, pequena e dinâmica
         // são a mesma janela.
-        "dvh" | "svh" | "lvh" | "vb" | "dvb" | "svb" | "lvb" => n * c.vh / 100.0,
-        "dvw" | "svw" | "lvw" | "vi" | "dvi" | "svi" | "lvi" => n * c.vw / 100.0,
-        "vmin" | "dvmin" | "svmin" | "lvmin" => n * c.vw.min(c.vh) / 100.0,
-        "vmax" | "dvmax" | "svmax" | "lvmax" => n * c.vw.max(c.vh) / 100.0,
+        "dvh" | "svh" | "lvh" | "vb" | "dvb" | "svb" | "lvb" => z * c.vh / 100.0,
+        "dvw" | "svw" | "lvw" | "vi" | "dvi" | "svi" | "lvi" => z * c.vw / 100.0,
+        "vmin" | "dvmin" | "svmin" | "lvmin" => z * c.vw.min(c.vh) / 100.0,
+        "vmax" | "dvmax" | "svmax" | "lvmax" => z * c.vw.max(c.vh) / 100.0,
         _ => return None,
     })
 }
@@ -169,7 +174,7 @@ pub fn length(v: &Value, c: &LenCtx) -> Option<Len> {
         }
     }
     match v {
-        Value::Number(n) => Some(Len::Px(*n)),
+        Value::Number(n) => Some(Len::Px(*n * c.zoom)),
         Value::Percent(p) => Some(Len::Pct(*p)),
         Value::Dim(n, u) => unit_px(*n, u, c).map(Len::Px),
         Value::Func(name, _) if is_math(name) => match walk(v, &Lengths(c))? {
@@ -198,11 +203,11 @@ fn four<T: Copy>(vals: &[T]) -> Option<[T; 4]> {
     })
 }
 
-fn border_width_kw(v: &Value, c: &LenCtx) -> Option<f32> {
+pub(crate) fn border_width_kw(v: &Value, c: &LenCtx) -> Option<f32> {
     match v.ident() {
-        Some("thin") => Some(1.0),
-        Some("medium") => Some(3.0),
-        Some("thick") => Some(5.0),
+        Some("thin") => Some(c.zoom),
+        Some("medium") => Some(3.0 * c.zoom),
+        Some("thick") => Some(5.0 * c.zoom),
         _ => px(v, c).filter(|w| *w >= 0.0),
     }
 }
@@ -234,7 +239,11 @@ fn border_shorthand(vals: &[Value], c: &LenCtx) -> Option<(f32, Line, Option<Col
             color = Some(parse_color(v)?);
         }
     }
-    Some((width.unwrap_or(3.0), style.unwrap_or_default(), color))
+    Some((
+        width.unwrap_or(3.0 * c.zoom),
+        style.unwrap_or_default(),
+        color,
+    ))
 }
 
 fn side_index(name: &str) -> Option<usize> {
@@ -247,8 +256,8 @@ fn side_index(name: &str) -> Option<usize> {
     })
 }
 
-fn font_size_kw(v: &Value, parent: f32) -> Option<f32> {
-    Some(match v.ident()? {
+fn font_size_kw(v: &Value, c: &LenCtx) -> Option<f32> {
+    let px = match v.ident()? {
         "xx-small" => 9.0,
         "x-small" => 10.0,
         "small" => 13.0,
@@ -257,14 +266,15 @@ fn font_size_kw(v: &Value, parent: f32) -> Option<f32> {
         "x-large" => 24.0,
         "xx-large" => 32.0,
         "xxx-large" => 48.0,
-        "smaller" => parent * 0.833,
-        "larger" => parent * 1.2,
+        "smaller" => return Some(c.font_size * 0.833),
+        "larger" => return Some(c.font_size * 1.2),
         _ => return None,
-    })
+    };
+    Some(px * c.zoom)
 }
 
 fn font_size(v: &Value, c: &LenCtx) -> Option<f32> {
-    if let Some(s) = font_size_kw(v, c.font_size) {
+    if let Some(s) = font_size_kw(v, c) {
         return Some(s);
     }
     match length(v, c)? {
@@ -2553,7 +2563,7 @@ fn apply_font(s: &mut ComputedStyle, vals: &[Value], c: &LenCtx) -> bool {
             Some("bold") | Some("bolder") | Some("lighter") => {
                 weight = font_weight(v, s.font_weight).unwrap_or(700)
             }
-            Some(k) if font_size_kw(v, c.font_size).is_some() || k.starts_with("ultra") => break,
+            Some(k) if font_size_kw(v, c).is_some() || k.starts_with("ultra") => break,
             Some(_) => return false,
             None => match v {
                 // Qualquer peso de 1 a 1000 (fontes variáveis); 0 é o

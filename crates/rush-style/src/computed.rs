@@ -924,6 +924,28 @@ impl ComputedStyle {
         }
     }
 
+    /// O `zoom` do elemento multiplicado pelo dos ancestrais.
+    pub fn zoom(&self) -> f32 {
+        self.inh.as_ref().and_then(|i| i.zoom).unwrap_or(1.0)
+    }
+
+    /// Aplica o `zoom` do próprio elemento às medidas herdadas do pai.
+    pub(crate) fn zoom_by(&mut self, z: f32) {
+        let total = self.zoom() * z;
+        self.font_size *= z;
+        self.letter_spacing *= z;
+        if let LineHeight::Px(px) = &mut self.line_height {
+            *px *= z;
+        }
+        let i = self.inh_mut();
+        i.zoom = Some(total);
+        i.text_stroke_width *= z;
+        i.border_spacing = i.border_spacing.map(|v| v * z);
+        if let Some(Len::Px(px)) = &mut i.text_indent {
+            *px *= z;
+        }
+    }
+
     pub fn font(&self) -> FontSpec {
         FontSpec {
             size: self.font_size,

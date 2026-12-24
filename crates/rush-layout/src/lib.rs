@@ -3417,7 +3417,7 @@ impl<'a> Lay<'a> {
                 }
                 BgImage::Url(u) => {
                     if let Some(pic) = self.images.get(&**u) {
-                        let nat = Some((pic.width, pic.height));
+                        let nat = Some((pic.width * s.zoom(), pic.height * s.zoom()));
                         let size = image_size(pic, size);
                         for dest in bg_tiles_in(nat, area, clip, size, pos, rep, BG_TILE_CAP, slack)
                         {
@@ -4334,6 +4334,7 @@ impl<'a> Lay<'a> {
         let of_cb = |l: Len| l.resolve(cb_w).filter(|v| v.is_finite()).map(cw);
         let chh = |v: f32| if s.border_box { (v - vbp).max(0.0) } else { v };
         let (iw, ih, ir) = self.intrinsic(node);
+        let (iw, ih) = (iw.map(|w| w * s.zoom()), ih.map(|h| h * s.zoom()));
         let ratio = s.aspect_ratio.or(ir);
         let w_css = force
             .w

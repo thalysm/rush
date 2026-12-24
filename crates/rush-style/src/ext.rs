@@ -11,7 +11,9 @@ use std::sync::Arc;
 use rush_css::{parse_color, Value};
 use rush_gfx::{Color, Line};
 
-use crate::apply::{auto_tracks, bg_image, bg_position, bg_repeat, bg_size, length};
+use crate::apply::{
+    auto_tracks, bg_image, bg_position, bg_repeat, bg_size, border_width_kw, length,
+};
 use crate::{BgImage, BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle, Track};
 
 /// Um pedaço de `content` (`::before`/`::after`).
@@ -552,6 +554,8 @@ pub struct Inh {
     /// Texto que a pessoa pode editar (`contenteditable`, que o Chrome
     /// traduz em `-webkit-user-modify`).
     pub editable: bool,
+    /// `zoom`, multiplicado pelo dos ancestrais (`None` = 1).
+    pub zoom: Option<f32>,
 }
 
 /// Estilos dos pseudo-elementos de um elemento (só os que alguma regra
@@ -749,15 +753,6 @@ fn px(v: &Value, c: &LenCtx) -> Option<f32> {
     match length(v, c)? {
         Len::Px(p) => Some(p),
         _ => None,
-    }
-}
-
-fn outline_width(v: &Value, c: &LenCtx) -> Option<f32> {
-    match v.ident() {
-        Some("thin") => Some(1.0),
-        Some("medium") => Some(3.0),
-        Some("thick") => Some(5.0),
-        _ => px(v, c).filter(|w| *w >= 0.0),
     }
 }
 
@@ -1006,7 +1001,7 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             }
             true
         }
-        "-webkit-text-stroke-width" => match outline_width(v0, c) {
+        "-webkit-text-stroke-width" => match border_width_kw(v0, c) {
             Some(w) => {
                 if w > 0.0 || s.inh.is_some() {
                     s.inh_mut().text_stroke_width = w;
@@ -1020,7 +1015,7 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             let (mut w, mut col, mut ok) = (None, None, vals.len() <= 2);
             for v in vals {
                 if w.is_none() {
-                    if let Some(x) = outline_width(v, c) {
+                    if let Some(x) = border_width_kw(v, c) {
                         w = Some(x);
                         continue;
                     }
@@ -1139,7 +1134,7 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
                         continue;
                     }
                 }
-                if let Some(w) = outline_width(v, c) {
+                if let Some(w) = border_width_kw(v, c) {
                     o.width = w;
                 } else if let Some(col) = color_of(v, s) {
                     o.color = Some(col);
@@ -1163,7 +1158,7 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             }
             true
         }
-        "outline-width" => match outline_width(v0, c) {
+        "outline-width" => match border_width_kw(v0, c) {
             Some(w) => {
                 if w != s.ext().outline.width {
                     s.ext_mut().outline.width = w;
@@ -1543,7 +1538,7 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
                     ) => r.rule_visible = true,
                     Some("currentcolor") => r.rule_color = None,
                     _ => {
-                        if let Some(w) = outline_width(v, c) {
+                        if let Some(w) = border_width_kw(v, c) {
                             r.rule_width = w;
                         } else if let Some(col) = parse_color(v) {
                             r.rule_color = Some(col);

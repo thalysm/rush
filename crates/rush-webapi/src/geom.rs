@@ -965,6 +965,33 @@ fn is_root_scroller(s: &State, id: NodeId) -> bool {
     Some(id) == s.doc.document_element() || Some(id) == s.doc.body()
 }
 
+/// O `zoom` que as medidas lidas pela página descontam (CSSOM View). A raiz
+/// mede a janela, que não aumenta.
+fn zoom_of(s: &State, id: NodeId) -> f32 {
+    let own = s.styles().and_then(|x| x.get(id));
+    own.filter(|_| Some(id) != s.doc.document_element())
+        .map_or(1.0, |st| st.zoom())
+}
+
+/// A rolagem como a página a vê: [`scroll_pos`] sem o `zoom`.
+fn js_scroll(s: &State, id: NodeId) -> [f32; 2] {
+    let z = scroll_zoom(s, id);
+    scroll_pos(s, id).map(|v| v / z)
+}
+
+fn js_scroll_to(s: &mut State, id: NodeId, to: [f32; 2]) {
+    let z = scroll_zoom(s, id);
+    scroll_node(s, id, to.map(|v| v * z));
+}
+
+fn scroll_zoom(s: &State, id: NodeId) -> f32 {
+    if is_root_scroller(s, id) {
+        1.0
+    } else {
+        zoom_of(s, id)
+    }
+}
+
 macro_rules! dim {
     ($name:ident, |$s:ident, $id:ident, $b:ident| $e:expr) => {
         fn $name(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -975,7 +1002,8 @@ macro_rules! dim {
                 if $s.styles().is_none() {
                     crate::computed::ensure_styles($s);
                 }
-                $e
+                let v: f32 = $e;
+                v / zoom_of($s, $id)
             });
             Ok(Value::Number((v as f64).round()))
         }
@@ -1159,20 +1187,20 @@ fn offset_parent(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn scroll_top(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Number(with(|s| scroll_pos(s, id))[1] as f64))
+    Ok(Value::Number(with(|s| js_scroll(s, id))[1] as f64))
 }
 
 fn scroll_left(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Number(with(|s| scroll_pos(s, id))[0] as f64))
+    Ok(Value::Number(with(|s| js_scroll(s, id))[0] as f64))
 }
 
 fn set_scroll_top(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let y = num_arg(rt, args, 0)?;
     with(|s| {
-        let x = scroll_pos(s, id)[0];
-        scroll_node(s, id, [x, y as f32]);
+        let x = js_scroll(s, id)[0];
+        js_scroll_to(s, id, [x, y as f32]);
     });
     Ok(Value::Undefined)
 }
@@ -1181,8 +1209,8 @@ fn set_scroll_left(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let x = num_arg(rt, args, 0)?;
     with(|s| {
-        let y = scroll_pos(s, id)[1];
-        scroll_node(s, id, [x as f32, y]);
+        let y = js_scroll(s, id)[1];
+        js_scroll_to(s, id, [x as f32, y]);
     });
     Ok(Value::Undefined)
 }
@@ -1233,9 +1261,9 @@ pub(crate) fn scroll_args(
 
 fn el_scroll_to(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let [x, y] = with(|s| scroll_pos(s, id));
+    let [x, y] = with(|s| js_scroll(s, id));
     let (x, y) = scroll_args(rt, args, (x, y))?;
-    with(|s| scroll_node(s, id, [x, y]));
+    with(|s| js_scroll_to(s, id, [x, y]));
     Ok(Value::Undefined)
 }
 
@@ -1243,8 +1271,8 @@ fn el_scroll_by(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let (dx, dy) = scroll_args(rt, args, (0.0, 0.0))?;
     with(|s| {
-        let [x, y] = scroll_pos(s, id);
-        scroll_node(s, id, [x + dx, y + dy]);
+        let [x, y] = js_scroll(s, id);
+        js_scroll_to(s, id, [x + dx, y + dy]);
     });
     Ok(Value::Undefined)
 }

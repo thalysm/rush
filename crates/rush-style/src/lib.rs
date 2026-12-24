@@ -2194,7 +2194,7 @@ impl<'a> Cascade<'a> {
         };
         let c = self.cascade_decls(&mut s, id, &matched, &vars, from.root_font, parent_style);
         if parent_style.is_none() {
-            self.set_root_lh(s.line_height_px());
+            self.set_root_lh(s.line_height_px() / s.zoom());
         }
         if (s.overflow_scroll[0] || s.overflow_scroll[1])
             && pseudo.iter().any(|(p, _)| *p == PseudoElement::Scrollbar)
@@ -2275,18 +2275,22 @@ impl<'a> Cascade<'a> {
         root_font: f32,
         parent_style: Option<&ComputedStyle>,
     ) -> LenCtx {
+        if let Some(z) = own_zoom(matched, vars) {
+            s.zoom_by(z);
+        }
         let mut c = LenCtx::new(
             s.font_size,
-            root_font,
+            root_font * s.zoom(),
             self.ctx.viewport_w,
             self.ctx.viewport_h,
         );
+        c.zoom = s.zoom();
         c.quirks = self.doc.quirks;
         c.dark = self.ctx.dark;
         if parent_style.is_none() && self.meta_dark() {
             s.inh_mut().dark = true;
         }
-        c.rlh = self.root_lh();
+        c.rlh = self.root_lh() * c.zoom;
         c.lh = s.line_height_px();
         c.font = Some(s.font());
         c.cq = container_size(self.doc, id, c.cq);
@@ -2575,6 +2579,20 @@ pub fn top_layer(el: &ElementData) -> Option<u32> {
 
 /// Uma declaração casada: (origem, camada, especificidade, ordem, declaração).
 type Decl<'a> = (u8, u32, u32, u32, &'a Declaration);
+
+/// O `zoom` declarado para o próprio elemento, se muda alguma coisa.
+fn own_zoom(matched: &[Decl], vars: &Vars) -> Option<f32> {
+    let d = matched.iter().rfind(|m| &*m.4.name == "zoom")?.4;
+    let mut v = substitute(&d.value, vars, 0)?;
+    rush_css::math::fold(&mut v);
+    let z = match v[..] {
+        [Value::Number(n)] => n,
+        [Value::Percent(p)] => p / 100.0,
+        _ => return None,
+    };
+    // Zero vale 1 (CSS Viewport § zoom).
+    (z > 0.0 && z != 1.0).then_some(z)
+}
 
 /// Cascata: !important inverte a precedência de origem e de camada.
 fn sort_cascade(matched: &mut [Decl]) {
@@ -2941,8 +2959,9 @@ impl Tree<'_> {
             };
             let one = cascade.one(id, el, from, anc_bloom, &mut cands, &outside);
             if from_id.is_none() {
-                self.root_font = one.style.font_size;
-                self.root_lh = one.style.line_height_px();
+                let zoom = one.style.zoom();
+                self.root_font = one.style.font_size / zoom;
+                self.root_lh = one.style.line_height_px() / zoom;
             }
             if one.vars.is_empty() {
                 self.memo.vars.remove(&id);
@@ -3061,9 +3080,9 @@ pub fn restyle(
         .find(|&c| doc.element(c).is_some());
     let root_font = root
         .and_then(|r| styles.get(r))
-        .map_or(16.0, |s| s.font_size);
+        .map_or(16.0, |s| s.font_size / s.zoom());
     if let Some(rs) = root.and_then(|r| styles.get(r)) {
-        cascade.set_root_lh(rs.line_height_px());
+        cascade.set_root_lh(rs.line_height_px() / rs.zoom());
     }
     let root_lh = cascade.root_lh();
     // Hosts com alguma mudança dentro do shadow root (em qualquer nível).

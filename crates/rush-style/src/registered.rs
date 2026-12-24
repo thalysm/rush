@@ -59,7 +59,7 @@ impl<'a> Registry<'a> {
                 _ => {
                     let mut px = |n: f32, u: &str| {
                         let c = lens.get_or_insert_with(|| ctx(scope));
-                        unit_px(n, u, c)
+                        Some(unit_px(n, u, c)? / c.zoom)
                     };
                     computed(rule, raw, scope, &mut px).unwrap_or_else(|| unset(rule.inherits))
                 }
@@ -100,7 +100,7 @@ impl<'a> Registry<'a> {
         c: &LenCtx,
     ) -> Option<Vec<Value>> {
         match self.0.get(name) {
-            Some(rule) => computed(rule, v, scope, &mut |n, u| unit_px(n, u, c)),
+            Some(rule) => computed(rule, v, scope, &mut |n, u| Some(unit_px(n, u, c)? / c.zoom)),
             None => plain(v, scope),
         }
     }
