@@ -32,6 +32,7 @@ pub use rush_css::{
 pub use rush_dom::{Change, Document};
 pub use rush_font::FaceDescriptor;
 pub use rush_gfx::{Color, DisplayItem, Image, TextMeasurer};
+pub use rush_html::encoding::{self, Encoding};
 pub use rush_svg::set_system_text;
 
 static SVG_DECODER: std::sync::OnceLock<&'static dyn ImageDecoder> = std::sync::OnceLock::new();
@@ -580,6 +581,8 @@ pub struct Page {
     /// O documento é uma imagem aberta direto: o arquivo dela.
     pub doc_image: Option<FetchedImage>,
     base: String,
+    /// Codificação em que o documento veio.
+    pub encoding: &'static Encoding,
     pictures: pictures::Pictures,
 }
 
@@ -603,16 +606,23 @@ impl Page {
             frames: Default::default(),
             doc_image: None,
             base: String::new(),
+            encoding: &encoding::UTF_8,
             pictures: Default::default(),
         }
     }
 
     /// Monta uma página a partir de HTML já em memória.
     pub fn from_html(url: &str, html: &str, loader: &dyn ResourceLoader) -> Page {
-        Self::from_html_depth(url, html, loader, 0)
+        Self::from_html_depth(url, html, &encoding::UTF_8, loader, 0)
     }
 
-    fn from_html_depth(url: &str, html: &str, loader: &dyn ResourceLoader, depth: u8) -> Page {
+    fn from_html_depth(
+        url: &str,
+        html: &str,
+        encoding: &'static Encoding,
+        loader: &dyn ResourceLoader,
+        depth: u8,
+    ) -> Page {
         let t0 = Instant::now();
         let mut doc = rush_html::parse(html);
         let parse_ms = t0.elapsed().as_millis() as u32;
@@ -625,8 +635,8 @@ impl Page {
             .unwrap_or_else(|| url.to_string());
 
         let t1 = Instant::now();
-        let sheets = collect_stylesheets(&doc, &base, loader);
-        css::load_shadow_sheets(&mut doc, &base, loader);
+        let sheets = collect_stylesheets(&doc, &base, encoding, loader);
+        css::load_shadow_sheets(&mut doc, &base, encoding, loader);
         let css_ms = t1.elapsed().as_millis() as u32;
 
         let mut frames = rush_layout::Frames::default();
@@ -634,7 +644,7 @@ impl Page {
             for n in doc.descendants(NodeId::ROOT) {
                 if let Some(e) = doc.element(n).filter(|e| &*e.tag == "iframe") {
                     if let Some(srcdoc) = e.attr("srcdoc") {
-                        let sub = Page::from_html_depth(&base, srcdoc, loader, depth + 1);
+                        let sub = Page::from_html_depth(&base, srcdoc, encoding, loader, depth + 1);
                         frames.insert(
                             n,
                             rush_layout::FrameDoc {
@@ -669,6 +679,7 @@ impl Page {
             doc_image: None,
             frames,
             base,
+            encoding,
             pictures: Default::default(),
         };
         page.settle_pictures(1280.0, 800.0);
@@ -1170,8 +1181,8 @@ impl Page {
             .collect();
         for (n, abs) in iframe_nodes {
             if let Ok(r) = loader.fetch_subresource(&abs) {
-                let html = decode_text(&r.body, &r.content_type);
-                let mut sub = Page::from_html_depth(&abs, &html, loader, 1);
+                let (html, enc) = decode_in(&r.body, &r.content_type, None);
+                let mut sub = Page::from_html_depth(&abs, &html, enc, loader, 1);
                 let sreqs = sub.image_requests(loader);
                 let sgot = fetch_images(&sreqs, loader, decoder);
                 sub.images.extend(sgot);
@@ -1320,14 +1331,20 @@ pub fn load_document(
     let ct = res.content_type.to_ascii_lowercase();
     let mime = ct.split(';').next().unwrap_or("").trim();
     let looks_html = res.body.iter().take(512).any(|&b| b == b'<');
+    let mut encoding = &encoding::UTF_8;
+    let mut read = || {
+        let (text, e) = decode_in(&res.body, &ct, None);
+        encoding = e;
+        text
+    };
     let html = if mime.is_empty()
         || mime.contains("html")
         || mime.contains("xml")
         || (mime == "application/octet-stream" && looks_html)
     {
-        decode_text(&res.body, &ct)
+        read()
     } else if mime.starts_with("text/") || mime.contains("json") || mime.contains("javascript") {
-        format!("<pre>{}</pre>", escape_html(&decode_text(&res.body, &ct)))
+        format!("<pre>{}</pre>", escape_html(&read()))
     } else if mime.starts_with("image/") {
         if let Some(pic) = picture_from_bytes(&res.body, &ct, decoder) {
             let name = res.url.rsplit('/').next().unwrap_or("imagem");
@@ -1371,7 +1388,7 @@ pub fn load_document(
             res.body.len()
         )
     };
-    let mut page = Page::from_html(&res.url, &html, loader);
+    let mut page = Page::from_html_depth(&res.url, &html, encoding, loader, 0);
     page.status = res.status;
     page.stats.fetch_ms = fetch_ms;
     page.stats.bytes = res.body.len();
@@ -1699,59 +1716,43 @@ fn absolutize_urls(sheet: &mut Stylesheet, base: &str, loader: &dyn ResourceLoad
     }
 }
 
-/// Decodifica bytes de texto: BOM, `charset` do cabeçalho ou de `<meta>`.
+/// Decodifica bytes de texto que não pertencem a nenhuma página (ver
+/// [`decode_in`]).
 pub fn decode_text(bytes: &[u8], content_type: &str) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    if bytes.len() >= 2 && (bytes[..2] == [0xff, 0xfe] || bytes[..2] == [0xfe, 0xff]) {
-        let le = bytes[0] == 0xff;
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| {
-                if le {
-                    u16::from_le_bytes([c[0], c[1]])
-                } else {
-                    u16::from_be_bytes([c[0], c[1]])
-                }
-            })
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    // Só páginas declaram a codificação no texto (`<meta charset>`); num
-    // script, `charset=` é uma string qualquer.
-    let kind = content_type.to_ascii_lowercase();
-    let page = !["script", "css", "json", "text/plain"]
-        .iter()
-        .any(|k| kind.contains(k));
-    let charset = charset_of(content_type).or_else(|| {
-        if !page {
-            return None;
-        }
-        let head = &bytes[..bytes.len().min(2048)];
-        let head = String::from_utf8_lossy(head).to_ascii_lowercase();
-        let i = head.find("charset=")?;
-        let rest = head[i + 8..].trim_start_matches(['"', '\'']);
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            .unwrap_or(rest.len());
-        Some(rest[..end].to_string())
-    });
-    match charset.as_deref() {
-        Some(
-            "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" | "us-ascii" | "ascii"
-            | "iso-8859-15",
-        ) => bytes.iter().map(|&b| rush_html::cp1252(b)).collect(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
-    }
+    decode_in(bytes, content_type, None).0
 }
 
-fn charset_of(content_type: &str) -> Option<String> {
-    let i = content_type.find("charset=")?;
-    let v =
-        content_type[i + 8..].trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace());
-    let v = v.split(';').next().unwrap_or("").trim();
-    (!v.is_empty()).then(|| v.to_ascii_lowercase())
+/// Decodifica bytes de texto: vale a marca de ordem, o `charset` do
+/// cabeçalho, o que o próprio texto declara (`<meta>`, `@charset`) e, sem
+/// nada disso, a codificação da página que o usa (ou um palpite). Devolve
+/// também a codificação.
+pub fn decode_in(
+    bytes: &[u8],
+    content_type: &str,
+    page: Option<&'static Encoding>,
+) -> (String, &'static Encoding) {
+    if let Some((e, n)) = Encoding::bom(bytes) {
+        return (e.decode(&bytes[n..]), e);
+    }
+    let kind = content_type.to_ascii_lowercase();
+    let is = |k: &str| kind.contains(k);
+    let e = encoding::label_after_charset(content_type)
+        .and_then(Encoding::from_label)
+        .or_else(|| {
+            if is("css") {
+                let rest = bytes.strip_prefix(b"@charset \"")?;
+                let end = rest.iter().take(64).position(|&c| c == b'"')?;
+                Encoding::from_label(std::str::from_utf8(&rest[..end]).ok()?)
+            } else if ["script", "json", "text/plain"].iter().any(|k| is(k)) {
+                // Num script, `charset=` é uma string qualquer.
+                None
+            } else {
+                encoding::declared(bytes)
+            }
+        })
+        .or(page)
+        .unwrap_or_else(|| encoding::guess(bytes));
+    (e.decode(bytes), e)
 }
 
 enum SheetSource {
@@ -1761,7 +1762,12 @@ enum SheetSource {
 
 /// Coleta `<style>` e `<link rel=stylesheet>` em ordem de documento.
 /// Folhas externas (e seus `@import`) são baixadas em paralelo.
-fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) -> Vec<Stylesheet> {
+fn collect_stylesheets(
+    doc: &Document,
+    base: &str,
+    encoding: &'static Encoding,
+    loader: &dyn ResourceLoader,
+) -> Vec<Stylesheet> {
     let mut sources = Vec::new();
     // Condição de mídia de cada origem só de impressão (alinhado a `sources`).
     let mut print_media: Vec<Option<rush_css::Media>> = Vec::new();
@@ -1822,7 +1828,7 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
         if !res.ok() {
             return None;
         }
-        Some(decode_text(&res.body, &res.content_type()))
+        Some(decode_in(&res.body, &res.content_type(), Some(encoding)).0)
     };
 
     // Busca as externas (e o que cada folha importa) em paralelo,

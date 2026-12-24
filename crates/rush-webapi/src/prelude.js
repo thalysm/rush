@@ -1192,7 +1192,7 @@
       var r = N.decodeStep(u, this._label, (this._fatal ? 1 : 0) + (stream ? 2 : 0) + (this._open || this._ignoreBOM ? 0 : 4));
       def(this, '_rest', null);
       if (!r) { def(this, '_open', false); throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); }
-      if (r[1]) def(this, '_rest', new Uint8Array(ArrayBuffer.isView(u) ? u.buffer.slice(u.byteOffset + u.byteLength - r[1], u.byteOffset + u.byteLength) : u.slice(u.byteLength - r[1])));
+      if (r[1]) def(this, '_rest', new Uint8Array(r[1]));
       def(this, '_open', stream && (this._open || r[0] !== ''));
       return r[0];
     }

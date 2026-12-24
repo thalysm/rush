@@ -3628,23 +3628,17 @@ pub(crate) fn form_of_control(s: &State, id: NodeId) -> Option<NodeId> {
     None
 }
 
-fn form_encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b' ' => out.push('+'),
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push('%');
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0xF) as usize] as char);
-            }
-        }
-    }
-    out
+/// A codificação dos campos: a primeira conhecida do `accept-charset`, ou a
+/// da página.
+fn form_encoding(s: &State, form: NodeId) -> &'static rush_engine::Encoding {
+    s.doc
+        .element(form)
+        .and_then(|e| e.attr("accept-charset"))
+        .into_iter()
+        .flat_map(|l| l.split([' ', ',', '\t', '\n']))
+        .find_map(rush_engine::Encoding::from_label)
+        .unwrap_or(s.net.encoding)
+        .output()
 }
 
 fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
@@ -3749,20 +3743,25 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
             }
         }
 
+        let enc = form_encoding(s, form_id);
+        let field = |v: &str| crate::url::form_encode_bytes(&enc.encode(v));
+        // O campo escondido `_charset_` diz ao servidor a codificação.
+        for (k, v) in &mut pairs {
+            if k == "_charset_" && v.is_empty() {
+                *v = enc.name().to_string();
+            }
+        }
         if method == "post" {
             if enctype == "multipart/form-data" {
                 let boundary = "----RushFormBoundary7e8b9c";
                 let mut body = Vec::new();
                 for (k, v) in &pairs {
                     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                    body.extend_from_slice(
-                        format!(
-                            "Content-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
-                            k.replace('"', "\\\""),
-                            v
-                        )
-                        .as_bytes(),
-                    );
+                    body.extend_from_slice(&enc.encode(&format!(
+                        "Content-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+                        k.replace('"', "\\\""),
+                        v
+                    )));
                 }
                 for (k, f) in &file_parts {
                     let mime = if f.mime.is_empty() {
@@ -3771,14 +3770,11 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
                         &f.mime
                     };
                     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                    body.extend_from_slice(
-                        format!(
-                            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {mime}\r\n\r\n",
-                            k.replace('"', "\\\""),
-                            f.name.replace('"', "\\\""),
-                        )
-                        .as_bytes(),
-                    );
+                    body.extend_from_slice(&enc.encode(&format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {mime}\r\n\r\n",
+                        k.replace('"', "\\\""),
+                        f.name.replace('"', "\\\""),
+                    )));
                     body.extend_from_slice(&f.bytes);
                     body.extend_from_slice(b"\r\n");
                 }
@@ -3791,9 +3787,7 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
             } else {
                 let encoded = pairs
                     .iter()
-                    .map(|(k, v)| {
-                        format!("{}={}", form_encode_component(k), form_encode_component(v))
-                    })
+                    .map(|(k, v)| format!("{}={}", field(k), field(v)))
                     .collect::<Vec<_>>()
                     .join("&");
                 Some(crate::state::NavRequest::Post {
@@ -3805,7 +3799,7 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
         } else {
             let encoded = pairs
                 .iter()
-                .map(|(k, v)| format!("{}={}", form_encode_component(k), form_encode_component(v)))
+                .map(|(k, v)| format!("{}={}", field(k), field(v)))
                 .collect::<Vec<_>>()
                 .join("&");
             let base = target_url.split('#').next().unwrap_or(&target_url);

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{decode_text, Destination, Request, ResourceLoader};
+use crate::{decode_in, decode_text, Destination, Encoding, Request, ResourceLoader};
 
 /// Quantos níveis de `@import` são seguidos.
 const DEPTH: usize = 8;
@@ -95,6 +95,7 @@ fn follow(
 pub(crate) fn load_shadow_sheets(
     doc: &mut rush_dom::Document,
     base: &str,
+    encoding: &'static Encoding,
     loader: &dyn ResourceLoader,
 ) {
     if !doc.has_shadows() {
@@ -126,7 +127,7 @@ pub(crate) fn load_shadow_sheets(
                 let Some(res) = loader.request(&req).ok().filter(|r| r.ok()) else {
                     continue;
                 };
-                let css = decode_text(&res.body, &res.content_type());
+                let css = decode_in(&res.body, &res.content_type(), Some(encoding)).0;
                 rush_css::with_media(&flatten(&css, &url, base, loader), e.attr("media"))
             }
             _ => continue,

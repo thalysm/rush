@@ -33,7 +33,6 @@ mod dom;
 mod edit;
 mod embedder;
 mod eme;
-mod encoding;
 mod fields;
 pub mod frames;
 mod geom;
@@ -285,6 +284,7 @@ impl WarmRuntime {
         let mut w = self.0;
         page.doc.scripted = true;
         let base = page.sheets.len();
+        let page_encoding = page.encoding;
         let s = w.st_mut();
         debug_assert_eq!(s.doc.len(), 1, "o prelúdio criou nós no documento vazio");
         s.nodes.forget_document();
@@ -292,6 +292,7 @@ impl WarmRuntime {
         s.boxes = None;
         w.enter(page);
         with(|s| {
+            s.net.encoding = page_encoding;
             sheets::init(s, base);
             scripts::discover(s);
             s.parser_script_count = s.scripts.len();

@@ -1,12 +1,13 @@
 //! Parser HTML do Rush: tokenizador e construtor de árvore da especificação
 //! HTML (§ 13.2), com serialização (§ 13.3).
 
+pub mod encoding;
 mod entities;
 mod tokenizer;
 mod tree;
 pub mod xml;
 
-pub use entities::{cp1252, decode as decode_entities};
+pub use entities::decode as decode_entities;
 pub use tree::{can_host_shadow, Options};
 
 use std::borrow::Cow;

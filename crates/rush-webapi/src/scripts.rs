@@ -119,7 +119,8 @@ pub(crate) fn prefetch(s: &mut State, url: &str) {
 pub(crate) fn on_response(s: &mut State, url: &str, result: Result<rush_engine::Resource, String>) {
     let entry = match result {
         Ok(res) if (200..300).contains(&res.status) || res.status == 0 => {
-            Ok(rush_engine::decode_text(&res.body, &res.content_type))
+            let page = Some(s.net.encoding);
+            Ok(rush_engine::decode_in(&res.body, &res.content_type, page).0)
         }
         Ok(res) => Err(format!("HTTP {}", res.status)),
         Err(e) => Err(e),
