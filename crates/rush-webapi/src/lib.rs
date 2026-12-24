@@ -22,6 +22,7 @@
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
 
 mod autofill;
+mod autofocus;
 mod canvas;
 mod cng;
 mod compose;
@@ -314,6 +315,7 @@ impl WarmRuntime {
                 dom::media_load(s, n);
             }
             frames::discover(s);
+            autofocus::discover(s);
         });
         w.rt.host_scope(sheets::init_shadows);
         w.exit(page);
@@ -1227,6 +1229,7 @@ impl WebRuntime {
         button: Button,
         mods: Modifiers,
     ) -> bool {
+        autofocus::cancel(self.st_mut());
         let Some(target) = self.hit_test(page, x, y) else {
             if button == Button::Left {
                 self.inside(page, |rt| {
@@ -1483,6 +1486,7 @@ impl WebRuntime {
         repeat: bool,
         mods: Modifiers,
     ) -> bool {
+        autofocus::cancel(self.st_mut());
         self.inside(page, |rt| {
             let target = with(|s| {
                 s.focused

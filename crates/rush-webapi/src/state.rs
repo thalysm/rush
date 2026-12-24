@@ -701,6 +701,7 @@ pub(crate) struct State {
     pub doc_height: f32,
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
+    pub(crate) autofocus: crate::autofocus::Autofocus,
     /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
     pub carets: rush_dom::NodeMap<(usize, usize)>,
     /// Rolagem horizontal dos campos de uma linha (o cursor sempre à vista).
@@ -942,6 +943,7 @@ impl State {
             doc_height: 0.0,
             focused: None,
             focus_visible: false,
+            autofocus: Default::default(),
             carets: rush_dom::NodeMap::default(),
             field_scroll: rush_dom::NodeMap::default(),
             goal_x: None,
