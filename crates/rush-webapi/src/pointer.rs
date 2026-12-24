@@ -52,10 +52,14 @@ fn bit(b: u8) -> u8 {
 }
 
 impl Pointer {
-    pub fn moved(&mut self, x: f32, y: f32) {
-        let (lx, ly) = self.last.unwrap_or((x, y));
+    /// O ponteiro está em (x, y). `false`: já estava, foi a página que mudou
+    /// debaixo dele, e isso não é um `mousemove` (os menus de hover medem a
+    /// velocidade por ele e fechariam sozinhos).
+    pub fn moved(&mut self, x: f32, y: f32) -> bool {
+        let old = self.last.replace((x, y));
+        let (lx, ly) = old.unwrap_or((x, y));
         self.delta = (x - lx, y - ly);
-        self.last = Some((x, y));
+        old != Some((x, y))
     }
 
     /// `detail`: quantos cliques seguidos.

@@ -19,7 +19,7 @@
 //! - `paint`: degradês, padrões e amostragem (`Shader`);
 //! - `blend`: operadores de composição e modos de mistura;
 //! - `context`: o [`Context2D`];
-//! - `text`: `ctx.font`, alinhamento, máscaras de glifos;
+//! - `text`: `ctx.font`, alinhamento, contorno dos glifos;
 //! - `png`: codificador PNG (deflate, CRC32, Adler32) e data URL.
 
 // `Result<(), ()>` é a API pedida: o JS traduz `Err` em exceção.
@@ -41,13 +41,9 @@ pub use paint::{Gradient, GradientKind, Paint, Pattern};
 pub use path::Path;
 pub use png::{encode_png, png_data_url};
 pub use rush_gfx::{
-    Affine, Color, FontSpec, GlyphBitmap, GlyphSource, Image, LineMetrics, TextMeasurer,
+    Affine, Color, FontSpec, GlyphOutline, Image, LineMetrics, OutlineSeg, TextMeasurer,
 };
 pub use text::parse_font;
-
-/// Porta de texto (medida + glifos), implementada pelo adaptador de fontes.
-pub trait TextPort: TextMeasurer + GlyphSource {}
-impl<T: TextMeasurer + GlyphSource + ?Sized> TextPort for T {}
 
 /// Gera `from_name`/`name` (as palavras-chave do JS) para um enum.
 macro_rules! keywords {

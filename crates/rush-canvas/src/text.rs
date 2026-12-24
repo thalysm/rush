@@ -1,15 +1,11 @@
 //! Texto do canvas: `ctx.font` (análise e serialização como o Chrome),
-//! deslocamentos de `textAlign`/`textBaseline` e máscaras de glifos.
-//!
-//! `strokeText` sem contornos vetoriais dos glifos é aproximado: a máscara
-//! de cobertura é dilatada e erodida pela meia largura da linha e o
-//! contorno é a diferença (um anel em volta da borda de cada glifo).
+//! deslocamentos de `textAlign`/`textBaseline` e o contorno dos glifos, que
+//! se preenche ou se traça como qualquer caminho.
 
 use rush_css::Value;
-use rush_gfx::{family, FontSpec, GlyphBitmap, LineMetrics};
+use rush_gfx::{family, Color, FontSpec, LineMetrics, OutlineSeg, TextMeasurer};
 
-use crate::raster::{IRect, Mask};
-use crate::{TextAlign, TextBaseline, TextMetrics, TextPort};
+use crate::{Path, TextAlign, TextBaseline, TextMetrics};
 
 /// Tamanho de referência para `em`, `rem`, `%` e palavras-chave relativas
 /// (o `font-size` padrão do elemento `<canvas>`).
@@ -277,80 +273,87 @@ pub(crate) fn align_shift(a: TextAlign, width: f32) -> f32 {
     }
 }
 
-/// Glifos de `text` numa máscara (px da fonte dada), com origem na caneta
-/// inicial sobre a linha de base. Glifos sobrepostos somam cobertura.
-pub(crate) fn glyph_mask(port: &dyn TextPort, text: &str, font: &FontSpec) -> Option<Mask> {
-    let mut glyphs: Vec<(i32, i32, GlyphBitmap)> = Vec::new();
-    port.for_each_glyph(text, font, &mut |pen, g| {
-        if g.width > 0 && g.height > 0 && g.coverage.len() >= (g.width * g.height) as usize {
-            glyphs.push((pen.round() as i32 + g.left, g.top, g.clone()));
-        }
-    });
-    let mut r: Option<IRect> = None;
-    for (x, y, g) in &glyphs {
-        let gr = IRect::new(*x, *y, x + g.width as i32, y + g.height as i32);
-        r = Some(r.map_or(gr, |r| r.union(&gr)));
-    }
-    let mut m = Mask::new(r?);
-    for (x, y, g) in &glyphs {
-        let gw = g.width as usize;
-        for row in 0..g.height as usize {
-            let dy = (y - m.y0) as usize + row;
-            let dx = (x - m.x0) as usize;
-            let dst = &mut m.a[dy * m.w + dx..dy * m.w + dx + gw];
-            for (d, &c) in dst.iter_mut().zip(&g.coverage[row * gw..row * gw + gw]) {
-                *d = (*d + c as f32 / 255.0).min(1.0);
-            }
-        }
-    }
-    Some(m)
-}
+/// Um trecho do texto com uma cor só (`None`: a tinta do contexto; as
+/// camadas de um emoji trazem a delas).
+pub(crate) type Ink = (Option<Color>, Path);
 
-/// Contorno aproximado de uma máscara: dilatada menos erodida por `r` px.
-pub(crate) fn outline(m: &Mask, r: f32) -> Mask {
-    let r = r.clamp(0.05, 64.0);
-    let ri = r.ceil() as i32 + 1;
-    let pad = m.rect().outset(ri);
-    let mut src = Mask::new(pad);
-    for y in 0..m.h {
-        let s = (y + ri as usize) * src.w + ri as usize;
-        src.a[s..s + m.w].copy_from_slice(&m.a[y * m.w..(y + 1) * m.w]);
-    }
-    // Núcleo em disco com borda suave: peso = clamp(r + 1 - d, 0, 1).
-    let mut taps = Vec::new();
-    for dy in -ri..=ri {
-        for dx in -ri..=ri {
-            let d = ((dx * dx + dy * dy) as f32).sqrt();
-            let w = (r + 1.0 - d).clamp(0.0, 1.0);
-            if w > 0.0 && (dx, dy) != (0, 0) {
-                taps.push((dx, dy, w));
-            }
+/// Contornos de `text`, com origem na caneta inicial sobre a linha de base.
+pub(crate) fn outlines(port: &dyn TextMeasurer, text: &str, font: &FontSpec) -> Vec<Ink> {
+    let mut out: Vec<Ink> = Vec::new();
+    for g in port.outlines(text, font) {
+        if out.last().map_or(true, |(c, _)| *c != g.color) {
+            out.push((g.color, Path::new()));
         }
-    }
-    let (w, h) = (src.w as i32, src.h as i32);
-    let get = |a: &[f32], x: i32, y: i32| {
-        if x < 0 || y < 0 || x >= w || y >= h {
-            0.0
-        } else {
-            a[(y * w + x) as usize]
-        }
-    };
-    let mut out = Mask::new(pad);
-    for y in 0..h {
-        for x in 0..w {
-            let c = get(&src.a, x, y);
-            let mut dil = c;
-            let mut ero_inv = 1.0 - c;
-            for &(dx, dy, wt) in &taps {
-                let v = get(&src.a, x + dx, y + dy);
-                dil = dil.max(v * wt);
-                ero_inv = ero_inv.max((1.0 - v) * wt);
+        let Some((_, p)) = out.last_mut() else {
+            continue;
+        };
+        let at = |q: [f32; 2]| (g.x + q[0], g.y + q[1]);
+        for s in &g.segs {
+            match *s {
+                OutlineSeg::Move(a) => {
+                    let (x, y) = at(a);
+                    p.move_to(x, y);
+                }
+                OutlineSeg::Line(a) => {
+                    let (x, y) = at(a);
+                    p.line_to(x, y);
+                }
+                OutlineSeg::Quad(a, b) => {
+                    let ((ax, ay), (x, y)) = (at(a), at(b));
+                    p.quadratic_to(ax, ay, x, y);
+                }
+                OutlineSeg::Cubic(a, b, c) => {
+                    let ((ax, ay), (bx, by), (x, y)) = (at(a), at(b), at(c));
+                    p.bezier_to(ax, ay, bx, by, x, y);
+                }
+                OutlineSeg::Close => p.close(),
             }
-            let ero = 1.0 - ero_inv;
-            out.a[(y * w + x) as usize] = (dil - ero).clamp(0.0, 1.0);
         }
     }
     out
+}
+
+/// Caixa da tinta: `(esquerda, direita, acima, abaixo)` da linha de base.
+fn ink_box(port: &dyn TextMeasurer, text: &str, font: &FontSpec) -> Option<(f32, f32, f32, f32)> {
+    let mut r: Option<(f32, f32, f32, f32)> = None;
+    let mut add = |x: f32, y: f32| {
+        r = Some(match r {
+            None => (x, x, -y, y),
+            Some((a, b, c, d)) => (a.min(x), b.max(x), c.max(-y), d.max(y)),
+        });
+    };
+    for g in port.outlines(text, font) {
+        let mut from = [0.0; 2];
+        for s in &g.segs {
+            // Uma curva passa longe dos pontos de controle: vale o meio dela.
+            let (to, curve) = match *s {
+                OutlineSeg::Move(p) | OutlineSeg::Line(p) => (p, None),
+                OutlineSeg::Quad(a, p) => (p, Some((a, a))),
+                OutlineSeg::Cubic(a, b, p) => (p, Some((a, b))),
+                OutlineSeg::Close => continue,
+            };
+            if let Some((a, b)) = curve {
+                for t in [0.25f32, 0.5, 0.75] {
+                    let u = 1.0 - t;
+                    let at = |i: usize| match s {
+                        OutlineSeg::Quad(..) => {
+                            u * u * from[i] + 2.0 * u * t * a[i] + t * t * to[i]
+                        }
+                        _ => {
+                            u * u * u * from[i]
+                                + 3.0 * u * u * t * a[i]
+                                + 3.0 * u * t * t * b[i]
+                                + t * t * t * to[i]
+                        }
+                    };
+                    add(g.x + at(0), g.y + at(1));
+                }
+            }
+            add(g.x + to[0], g.y + to[1]);
+            from = to;
+        }
+    }
+    r
 }
 
 /// `measureText`. Sem porta, aproxima: 0.55em por caractere, ascent 0.8em
@@ -360,27 +363,14 @@ pub(crate) fn measure(
     font: &FontSpec,
     align: TextAlign,
     baseline: TextBaseline,
-    port: Option<&dyn TextPort>,
+    port: Option<&dyn TextMeasurer>,
 ) -> TextMetrics {
     let size = font.size;
     let (width, vm, ink) = match port {
         Some(p) => {
             let width = p.advance(text, font);
             let vm = VMetrics::new(Some(p.line_metrics(font)), size);
-            let mut ink: Option<(f32, f32, f32, f32)> = None;
-            p.for_each_glyph(text, font, &mut |pen, g| {
-                if g.width == 0 || g.height == 0 {
-                    return;
-                }
-                let x0 = pen.round() + g.left as f32;
-                let x1 = x0 + g.width as f32;
-                let (top, bot) = (-g.top as f32, (g.top + g.height as i32) as f32);
-                ink = Some(match ink {
-                    None => (x0, x1, top, bot),
-                    Some((a, b, c, d)) => (a.min(x0), b.max(x1), c.max(top), d.max(bot)),
-                });
-            });
-            (width, vm, ink)
+            (width, vm, ink_box(p, text, font))
         }
         None => {
             let n = text.chars().count() as f32;

@@ -333,8 +333,11 @@ impl H2Conn {
             }
             fields.push((k, v.clone()));
         }
-        if let Some(b) = body {
-            fields.push(("content-length".into(), b.len().to_string()));
+        // Também sem corpo: há servidor que recusa o POST vazio sem tamanho
+        // (411).
+        if body.is_some() || matches!(method, "POST" | "PUT" | "PATCH") {
+            let n = body.map_or(0, |b| b.len());
+            fields.push(("content-length".into(), n.to_string()));
         }
         // Espera vaga (MAX_CONCURRENT_STREAMS) e aloca o id já com o
         // codificador tomado: o id e o bloco saem em ordem.

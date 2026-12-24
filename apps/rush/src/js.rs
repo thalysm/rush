@@ -140,11 +140,12 @@ pub fn run_for_shot(
     loader: Arc<dyn ResourceLoader>,
     w: f32,
     h: f32,
-    m: std::rc::Rc<dyn TextMeasurer>,
+    m: std::rc::Rc<rush_text::Fonts>,
     opts: &ShotOptions,
 ) -> String {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(opts.budget_ms);
+    let fonts_from = loader.clone();
     let port = Arc::new(ShotPort {
         client: SHOT_CLIENT,
     });
@@ -206,6 +207,21 @@ pub fn run_for_shot(
         phase("timers");
         web.run_animation_frame(page);
         phase("quadro");
+        // As fontes que os scripts pedem chegam na hora: aqui não há tela
+        // esperando.
+        let work = web.take_font_work(page);
+        if !work.loads.is_empty() {
+            let owner = crate::webfonts::owner(0, 0);
+            let got = rush_engine::fetch_fonts(&work.loads, &*fonts_from);
+            let done = crate::webfonts::register(&m, owner, got);
+            let failed: Vec<_> = work
+                .loads
+                .iter()
+                .map(|r| (r.key(), false))
+                .filter(|f| !done.iter().any(|d| d.0 == f.0))
+                .collect();
+            web.fonts_settled(done.into_iter().chain(failed));
+        }
         for n in web.take_nav_requests() {
             navs.push(match n {
                 NavRequest::Load { url, .. } => url,
@@ -515,10 +531,11 @@ impl PageJs {
         self.web.dispatch_embedder_message(page, msg);
     }
 
-    /// Roda tarefas, timers e (se `frame`) o quadro de animação, até ~8 ms
-    /// de tarefas para a página seguir respondendo. Com `live_boxes`, o
+    /// Roda tarefas (enquanto `share` deixar), timers e (se `frame`) o quadro
+    /// de animação. Com `live_boxes`, o
     /// embutidor (`Live`) entrega as caixas depois de cada layout dele
     /// ([`PageJs::sync_boxes`]): o JS não refaz o layout do zero sozinho.
+    #[allow(clippy::too_many_arguments)]
     pub fn pump(
         &mut self,
         page: &mut Page,
@@ -526,6 +543,7 @@ impl PageJs {
         scroll: (f32, f32),
         frame: bool,
         live_boxes: bool,
+        share: &crate::renderer::share::Slice,
         m: &dyn TextMeasurer,
     ) -> Pumped {
         let mut out = Pumped::default();
@@ -540,8 +558,9 @@ impl PageJs {
             web.scrolled(page, scroll.0, scroll.1);
         }
         web.fire_box_scrolls(page);
+        web.open_lazy_frames();
         let t1 = Instant::now();
-        web.run_tasks(page, Duration::from_millis(8));
+        web.run_tasks_while(page, || share.more(t1.elapsed()));
         let t2 = Instant::now();
         web.run_timers(page);
         let t3 = Instant::now();
