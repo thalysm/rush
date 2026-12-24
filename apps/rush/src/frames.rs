@@ -1428,6 +1428,23 @@ impl Frames {
         if post.is_some() && !rights.has(Allowed::FORMS) {
             return;
         }
+        // Um link de outro programa não navega ninguém: vira uma pergunta,
+        // em nome de quem pediu.
+        if crate::external::parse(&url).is_some() {
+            let host = match from {
+                ROOT_FRAME => Some(root.id),
+                _ => self
+                    .nodes
+                    .get(&from)
+                    .and_then(|n| n.host.as_ref())
+                    .map(|h| h.id),
+            };
+            if let Some(h) = host.filter(|_| leads_out(rights)) {
+                let disposition = Disposition::Current;
+                out.push(Effect::Ask(h, ToBrowser::Open { url, disposition }));
+            }
+            return;
+        }
         if to == ROOT_FRAME {
             if from != ROOT_FRAME {
                 // Um quadro só leva a página embora se é do mesmo site dela
@@ -1692,24 +1709,35 @@ impl Frames {
                 ref url,
                 disposition,
             } => {
-                let rights = self.nodes.get(&id).map_or(Allowed(0), |n| n.allowed);
-                if disposition != Disposition::Current && rights.has(Allowed::POPUPS) {
+                let n = self.nodes.get(&id);
+                let rights = n.map_or(Allowed(0), |n| n.allowed);
+                if crate::external::parse(url).is_some() {
+                    let host = n.and_then(|n| n.host.as_ref());
+                    if let Some(h) = host.filter(|_| leads_out(rights)) {
+                        out.push(Effect::Ask(h.id, m));
+                    }
+                } else if disposition != Disposition::Current && rights.has(Allowed::POPUPS) {
                     log(|| format!("quadro {id} abre {url}"));
                     out.push(Effect::Tab(m));
                 }
             }
             ToBrowser::OpenWindow { url, gesture, .. } => {
                 // A janela aberta não fica ligada ao quadro (sem `opener`).
-                let rights = self.nodes.get(&id).map_or(Allowed(0), |n| n.allowed);
-                if rights.has(Allowed::POPUPS) {
-                    out.push(Effect::Tab(ToBrowser::Open {
+                let n = self.nodes.get(&id);
+                if n.is_some_and(|n| n.allowed.has(Allowed::POPUPS)) {
+                    let outside = crate::external::parse(&url).is_some();
+                    let m = ToBrowser::Open {
                         url,
                         disposition: if gesture {
                             Disposition::NewTab
                         } else {
                             Disposition::Popup
                         },
-                    }));
+                    };
+                    match n.and_then(|n| n.host.as_ref()).filter(|_| outside) {
+                        Some(h) => out.push(Effect::Ask(h.id, m)),
+                        None => out.push(Effect::Tab(m)),
+                    }
                 }
             }
             ToBrowser::Download { .. } => {
@@ -2356,9 +2384,27 @@ fn draw_videos(videos: &[Video], px: &mut [u32], w: u32, h: u32, alpha: bool) {
     }
 }
 
+/// Um quadro com `sandbox` só chega a outro programa se pode abrir janelas
+/// ou navegar a página (HTML § 7.4.2.4, "hand-off to external software").
+fn leads_out(rights: Allowed) -> bool {
+    [
+        Allowed::POPUPS,
+        Allowed::TOP_NAVIGATION,
+        Allowed::TOP_NAVIGATION_BY_USER,
+    ]
+    .iter()
+    .any(|&r| rights.has(r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_keeps_other_programs_out() {
+        assert!(leads_out(Allowed::ALL) && leads_out(Allowed::parse("allow-popups")));
+        assert!(!leads_out(Allowed::parse("allow-scripts allow-forms")));
+    }
 
     #[test]
     fn a_page_cannot_lend_its_content_another_sites_address() {

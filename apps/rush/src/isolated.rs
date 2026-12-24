@@ -260,7 +260,8 @@ struct Dialogs {
     seen: Vec<String>,
 }
 
-/// Num roteiro, o que a janela mostraria: o menu do botão direito.
+/// Num roteiro, o que a janela mostraria: o menu do botão direito, ou o cartão de
+/// um link de outro programa.
 fn note_ask(m: &ToBrowser) {
     let line = match m {
         ToBrowser::Menu(a) => format!(
@@ -272,6 +273,9 @@ fn note_ask(m: &ToBrowser) {
             a.selection,
             a.edit.is_some_and(|e| e.write)
         ),
+        ToBrowser::Open { url, .. } if crate::external::parse(url).is_some() => {
+            format!("link de fora: {url}\n")
+        }
         _ => return,
     };
     DIALOGS.with(|d| {

@@ -137,6 +137,10 @@ impl App {
         }
         let m = match m {
             ToBrowser::Dialog(a) => return self.on_dialog(id, hid, a),
+            ToBrowser::Open { url, .. } => {
+                self.on_outside(id, hid, &url);
+                return;
+            }
             ToBrowser::Menu(a) => return self.on_menu_ask(id, hid, &a),
             ToBrowser::MenuFile(f) => return self.on_menu_file(hid, f),
             ToBrowser::BeforeUnloadDone { id: ask, block } => {

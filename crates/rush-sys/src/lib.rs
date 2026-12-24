@@ -103,7 +103,8 @@ pub mod secret;
 pub mod shell;
 pub use desktop::{pick_folder_dialog, save_file_dialog, system_prefers_light};
 pub use shell::{
-    mark_of_the_web, open_path, reveal_path, save_file_dialog_filtered, utc_offset_minutes,
+    link_program, mark_of_the_web, open_link, open_path, reveal_path, save_file_dialog_filtered,
+    utc_offset_minutes,
 };
 
 /// Como criar o processo de página.

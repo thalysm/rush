@@ -90,6 +90,9 @@ Situação em 22 de dezembro de 2026.
 - Menu do botão direito para links, imagens, vídeos, texto selecionado e campos,
   também dentro de `<iframe>`, e na barra de endereço ("Colar e ir"). O site pode
   pôr o menu dele no lugar; `Shift`+botão direito mostra o do Rush.
+- Links de e-mail, telefone e aplicativos (`mailto:`, `tel:`, `zoommtg:`)
+  abrem no programa do Windows depois de um cartão que diz qual site pediu; um
+  script sozinho não abre nada, e esquemas perigosos nunca saem do navegador.
 - Login HTTP `Basic` de sites e de proxy, guardado só na memória e só para o
   endereço que pediu. `Digest` e NTLM ainda não.
 - Componentes web: shadow DOM com slots, `:host`, `::slotted()` e folhas

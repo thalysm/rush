@@ -146,7 +146,7 @@ mod imp {
         if r > 32 {
             Ok(())
         } else {
-            Err(format!("o Windows não abriu a tela (código {r})"))
+            Err(format!("o Windows não abriu o endereço (código {r})"))
         }
     }
 
@@ -191,6 +191,41 @@ mod imp {
         pv_reserved: *mut core::ffi::c_void,
         dw_reserved: u32,
         flags_ex: u32,
+    }
+
+    #[link(name = "shlwapi")]
+    extern "system" {
+        fn AssocQueryStringW(
+            flags: u32,
+            str: i32,
+            assoc: *const u16,
+            extra: *const u16,
+            out: *mut u16,
+            len: *mut u32,
+        ) -> i32;
+    }
+
+    const ASSOCF_IS_PROTOCOL: u32 = 0x1000;
+    const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
+
+    pub fn link_program(scheme: &str) -> Option<String> {
+        let name = wide(std::ffi::OsStr::new(scheme));
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        // SAFETY: `name` termina em zero e `len` é o tamanho de `buf`, vivos
+        // durante a chamada.
+        let r = unsafe {
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL,
+                ASSOCSTR_FRIENDLYAPPNAME,
+                name.as_ptr(),
+                null(),
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        let end = buf.iter().position(|&c| c == 0)?;
+        (r == 0 && end > 0).then(|| String::from_utf16_lossy(&buf[..end]))
     }
 
     #[link(name = "comdlg32")]
@@ -282,6 +317,14 @@ mod imp {
             .map(|_| ())
     }
 
+    pub fn link_program(_scheme: &str) -> Option<String> {
+        Some("o programa padrão".into())
+    }
+
+    pub fn open_system_uri(uri: &str) -> Result<(), String> {
+        open_path(Path::new(uri)).map_err(|e| e.to_string())
+    }
+
     pub fn reveal_path(path: &Path) -> io::Result<()> {
         let dir = if path.is_dir() {
             path
@@ -318,6 +361,23 @@ pub(crate) fn open_system_uri(uri: &str) -> Result<(), String> {
     imp::open_system_uri(uri)
 }
 
+/// Nome do programa que abre links `scheme:` neste computador.
+pub fn link_program(scheme: &str) -> Option<String> {
+    imp::link_program(scheme)
+}
+
+/// Entrega um link ao programa registrado para o esquema dele. Quem chama já
+/// conferiu o endereço e perguntou à pessoa; aqui só passa o que não pode
+/// virar um caminho nem outro argumento.
+pub fn open_link(url: &str) -> Result<(), String> {
+    let ok = url.split_once(':').is_some_and(|(s, _)| s.len() > 1)
+        && url.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
+    if !ok {
+        return Err("endereço recusado".into());
+    }
+    imp::open_system_uri(url)
+}
+
 /// Abre a pasta do arquivo com ele selecionado.
 pub fn reveal_path(path: &Path) -> io::Result<()> {
     imp::reveal_path(path)
@@ -346,6 +406,14 @@ mod tests {
             zone_identifier("blob:x", None),
             "[ZoneTransfer]\r\nZoneId=3\r\n"
         );
+    }
+
+    #[test]
+    fn a_path_or_a_quote_is_not_a_link() {
+        for bad in ["", "C:/a.exe", "\\\\srv\\a", "x:\"b", "abc:a b", "abc:\n"] {
+            assert!(open_link(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(link_program("rush-esquema-que-nao-existe"), None);
     }
 
     #[test]

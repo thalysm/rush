@@ -528,6 +528,11 @@ impl Host {
         }
     }
 
+    /// Origem do documento à vista. `None`: um sem origem.
+    pub fn origin(&self) -> Option<String> {
+        self.dialog_origin(self.shared.nav.load(Ordering::SeqCst))
+    }
+
     /// O documento escuta `beforeunload`.
     pub fn guarded(&self) -> bool {
         self.alive()

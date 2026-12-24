@@ -5350,12 +5350,10 @@ mod tests {
         let (title, msgs) = load_and_probe("https://exemplo.test/", html, true);
         assert!(title == "x" || title == "undefined,undefined", "{title}");
         assert!(!msgs.iter().any(|m| matches!(m, ToBrowser::Privileged(_))));
-        assert!(!crate::app::navigable_for_test("about:settings"));
-        assert!(!crate::app::navigable_for_test("about:welcome"));
-        assert!(!crate::app::navigable_for_test(
-            "about:https-only?u=http%3A%2F%2Fa"
-        ));
-        assert!(crate::app::navigable_for_test("https://exemplo.test/"));
+        assert!(!crate::app::navigable("about:settings"));
+        assert!(!crate::app::navigable("about:welcome"));
+        assert!(!crate::app::navigable("about:https-only?u=http%3A%2F%2Fa"));
+        assert!(crate::app::navigable("https://exemplo.test/"));
     }
 
     #[test]

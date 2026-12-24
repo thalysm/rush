@@ -44,6 +44,7 @@ mod fill;
 mod finder;
 mod frames;
 mod ime;
+mod links;
 mod login;
 mod panels;
 mod picker;
@@ -1628,7 +1629,12 @@ impl App {
                     self.redraw();
                 }
             }
-            ToBrowser::Open { url, disposition } => self.on_open(id, url, disposition),
+            ToBrowser::Open { url, disposition } => {
+                let hid = self.host_of_tab(id).map(|h| h.id);
+                if !hid.is_some_and(|h| self.on_outside(id, h, &url)) {
+                    self.on_open(id, url, disposition);
+                }
+            }
             ToBrowser::ComposeArea { x, y, w, h } => {
                 if active {
                     self.on_compose_area(x, y, w, h);
@@ -1644,7 +1650,12 @@ impl App {
                 url,
                 features,
                 gesture,
-            } => self.on_open_window(id, child, url, features, gesture),
+            } => {
+                if let Some(h) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_outside(id, h, &url);
+                }
+                self.on_open_window(id, child, url, features, gesture);
+            }
             ToBrowser::WindowOp { id: child, op } => self.shared.ask(windows::Request::WindowOp {
                 from: id,
                 child,
@@ -3179,19 +3190,13 @@ fn tab_title(title: &str, url: &str) -> String {
 
 /// O que uma página pode pedir para abrir: nada de `javascript:`, `data:`
 /// nem esquemas estranhos no topo.
-fn navigable(url: &str) -> bool {
+pub fn navigable(url: &str) -> bool {
     let l = url.to_ascii_lowercase();
     l.starts_with("http://")
         || l.starts_with("https://")
         || l.starts_with("file:")
         || l == "about:home"
         || l == "about:blank"
-}
-
-/// [`navigable`] para os testes de outros módulos.
-#[cfg(test)]
-pub fn navigable_for_test(url: &str) -> bool {
-    navigable(url)
 }
 
 fn crash_button(card: Rect) -> Rect {

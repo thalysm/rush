@@ -327,9 +327,7 @@ mod tests {
         ] {
             assert_eq!(target(no), None, "{no}");
         }
-        assert!(!super::super::app::navigable_for_test(
-            "view-source:https://a.test/"
-        ));
+        assert!(!super::super::app::navigable("view-source:https://a.test/"));
     }
 
     fn page_of(src: &str) -> String {

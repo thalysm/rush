@@ -74,7 +74,7 @@ impl Drive {
                 ToBrowser::Open {
                     url,
                     disposition: Disposition::Current,
-                } => Some(Heard::Go(Some(url.clone()))),
+                } if crate::app::navigable(url) => Some(Heard::Go(Some(url.clone()))),
                 ToBrowser::Reload => Some(Heard::Go(None)),
                 ToBrowser::Copy(t) => Some(Heard::Copy(t.clone())),
                 m => {

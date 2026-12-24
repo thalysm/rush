@@ -1940,7 +1940,7 @@ fn directory_listing(path: &std::path::Path) -> String {
 /// página, que não acessa a rede; ADR 0005).
 pub fn resolve_url(base: &str, href: &str) -> Option<String> {
     let href = href.trim();
-    if href.starts_with("javascript:") || href.starts_with("mailto:") || href.starts_with("tel:") {
+    if href.starts_with("javascript:") {
         return None;
     }
     let joined = match Url::parse(base) {
@@ -2092,6 +2092,10 @@ mod tests {
             Some("https://b.com/p")
         );
         assert_eq!(n.resolve("https://a.com/", "javascript:void(0)"), None);
+        // Os links de outros programas também são endereços.
+        for u in ["mailto:ana@x.test?subject=oi", "tel:+5511"] {
+            assert_eq!(n.resolve("https://a.com/x/", u).as_deref(), Some(u));
+        }
     }
 
     #[test]

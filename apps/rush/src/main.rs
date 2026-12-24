@@ -11,6 +11,7 @@ mod default_browser;
 mod downloads;
 #[cfg(test)]
 mod eme_e2e;
+mod external;
 mod favicons;
 mod frames;
 mod headless;
