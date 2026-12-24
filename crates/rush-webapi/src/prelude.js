@@ -2976,55 +2976,16 @@
       prompt: function () { return rejected(new DOMException('Not supported', 'NotSupportedError')); }
     }));
   });
-  function trackList() {
-    var l = Object.create(ETP);
-    def(l, '_a', []);
-    getter(l, 'length', function () { return l._a.length; });
-    l.getTrackById = function (id) { for (var i = 0; i < l._a.length; i++) if (l._a[i].id === id) return l._a[i]; return null; };
-    l.onaddtrack = null; l.onremovetrack = null; l.onchange = null;
-    l[Symbol.iterator] = function () { return l._a.slice()[Symbol.iterator](); };
-    return l;
-  }
-  function VTTCue(startTime, endTime, text) {
-    this.id = '';
-    this.startTime = Number(startTime) || 0;
-    this.endTime = Number(endTime) || 0;
-    this.text = String(text === undefined ? '' : text);
-    this.pauseOnExit = false;
-    this.vertical = '';
-    this.snapToLines = true;
-    this.line = 'auto';
-    this.lineAlign = 'start';
-    this.position = 'auto';
-    this.positionAlign = 'auto';
-    this.size = 100;
-    this.align = 'center';
-  }
-  VTTCue.prototype.getCueAsHTML = function () {
-    var f = D.createDocumentFragment();
-    f.appendChild(D.createTextNode(this.text));
-    return f;
+  // As faixas de texto ficam em tracks.js.
+  G.VTTCue = function VTTCue(startTime, endTime, text) {
+    if (!new.target) throw new TypeError("Failed to construct 'VTTCue': Please use the 'new' operator.");
+    if (arguments.length < 3) throw new TypeError("Failed to construct 'VTTCue': 3 arguments required, but only " + arguments.length + ' present.');
+    def(this, '_c', { id: '', startTime: 0, endTime: 0, text: '', vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', pauseOnExit: false });
+    this.startTime = startTime;
+    this.endTime = endTime;
+    this.text = text;
   };
-  G.VTTCue = VTTCue;
-  getter(MP, 'textTracks', function () { return this.__tt || (this.__tt = trackList()); });
   methods(MP, {
-    addTextTrack: function (kind, label, language) {
-      var mediaEl = this;
-      var t = Object.create(ETP);
-      t.kind = String(kind || 'subtitles'); t.label = String(label || ''); t.language = String(language || '');
-      t.id = ''; t.mode = 'hidden'; t.inBandMetadataTrackDispatchType = '';
-      t.cues = []; t.oncuechange = null;
-      getter(t, 'activeCues', function () {
-        if (t.mode === 'disabled') return [];
-        var now = Number(mediaEl.currentTime) || 0;
-        return t.cues.filter(function (c) { return c && c.startTime <= now && now <= c.endTime; });
-      });
-      t.addCue = function (c) { t.cues.push(c); };
-      t.removeCue = function (c) { var i = t.cues.indexOf(c); if (i >= 0) t.cues.splice(i, 1); };
-      var l = this.textTracks;
-      l._a.push(t); l[l._a.length - 1] = t;
-      return t;
-    },
     setSinkId: function () { return resolved(undefined); },
     fastSeek: function (t) { this.currentTime = t; },
     captureStream: function () { return null; }
@@ -3327,6 +3288,8 @@
     escape: escapeCloses,
     mediaRate: mediaRate,
     mediaFullscreen: mediaFullscreen,
+    mediaTracks: function (el, jumped) { mediaTracks(el, jumped); },
+    mediaCaption: function (el, i) { mediaCaption(el, i); },
     detailsToggle: function (el, open) {
       if (open && el.name) {
         el.getRootNode().querySelectorAll('details[open]').forEach(function (o) { if (o !== el && o.name === el.name) o.open = false; });

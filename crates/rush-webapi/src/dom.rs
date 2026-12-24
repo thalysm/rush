@@ -437,7 +437,10 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
         while let Some(top) = stack.pop() {
             for id in std::iter::once(top).chain(s.doc.descendants(top)) {
                 let Some(e) = s.doc.element(id) else { continue };
-                if matches!(&*e.tag, "script" | "link" | "style" | "img" | "iframe") {
+                if matches!(
+                    &*e.tag,
+                    "script" | "link" | "style" | "img" | "iframe" | "track"
+                ) {
                     v.push((id, e.tag.to_string()));
                 }
                 if e.attr("autofocus").is_some() {
@@ -463,6 +466,7 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
             "img" => with(|s| crate::imgs::connected(s, id)),
             "iframe" => with(|s| crate::frames::update(s, id, true)),
             "autofocus" => with(|s| crate::autofocus::connected(s, id)),
+            "track" => with(|s| crate::tracks::track_changed(s, id)),
             _ => {}
         }
     }
@@ -475,6 +479,7 @@ fn on_disconnected(s: &mut State, node: NodeId) {
         }
     }
     crate::frames::left(s);
+    crate::tracks::tree_left(s, node);
     leave_sheets(s, node);
 }
 
@@ -642,6 +647,9 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
         ("img", "src" | "srcset") => with(|s| crate::imgs::changed(s, id)),
         ("img", "loading") => with(|s| crate::imgs::loading_changed(s, id)),
         ("audio" | "video", "src") => with(|s| media_load(s, id)),
+        ("track", "src" | "kind" | "label" | "srclang" | "default") => {
+            with(|s| crate::tracks::track_changed(s, id))
+        }
         ("script", "src") => crate::scripts::on_connected(rt, id),
         ("iframe", _) => with(|s| crate::frames::attr(s, id, name)),
         ("details", "open") => {
@@ -4471,8 +4479,22 @@ pub(crate) fn resolve_media_src(s: &State, id: NodeId) -> String {
     }
 }
 
+/// Fonte nova: o motor nasce com som e no volume cheio, e `<video muted>`
+/// não passa por nenhum comando que diga o contrário.
+fn tell_volume(s: &mut State, id: NodeId) {
+    let now = s
+        .media
+        .get(&id)
+        .map_or((1.0, false), |m| (m.volume, m.muted));
+    if now != (1.0, false) {
+        let v = crate::state::MediaCmd::SetVolume(now.0, now.1);
+        s.media_cmds.push((id.0, v));
+    }
+}
+
 pub(crate) fn media_load(s: &mut State, id: NodeId) {
     crate::mse::detach(s, id);
+    crate::tracks::jumped(s, id);
     let src = resolve_media_src(s, id);
     let default_muted = s.doc.element(id).is_some_and(|e| e.attr("muted").is_some());
     let has_external = {
@@ -4494,6 +4516,7 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
         st.has_external_engine
     };
     if crate::mse::attach_if_mse(s, id, &src) {
+        tell_volume(s, id);
         queue_media_event(s, id, "emptied");
         queue_media_event(s, id, "loadstart");
         crate::media_ui::refresh(s, id);
@@ -4501,6 +4524,7 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
     }
     if !src.is_empty() {
         s.media_cmds.push((id.0, crate::state::MediaCmd::Load(src)));
+        tell_volume(s, id);
         if !has_external {
             if let Some(st) = s.media.get_mut(&id) {
                 st.ready_state = 4;
@@ -4577,6 +4601,7 @@ pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
     s.media_cmds
         .push((id.0, crate::state::MediaCmd::Seek(clamped)));
     queue_media_event(s, id, "seeking");
+    crate::tracks::jumped(s, id);
     let mse = s.media.get(&id).is_some_and(|st| st.mse.is_some());
     if mse {
         // `seeked` quando houver dados no novo ponto (`update_ready`).
@@ -4727,27 +4752,26 @@ fn media_ended(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     })))
 }
 
+/// `currentTime`. O motor avisa algumas vezes por segundo; entre um aviso e
+/// outro o tempo anda com o relógio (as páginas leem a cada quadro).
+pub(crate) fn media_time(s: &State, id: NodeId) -> f64 {
+    let now = s.now();
+    s.media.get(&id).map_or(0.0, |st| match st.reported_at {
+        Some(at) if !st.paused && !st.seeking && st.ready_state >= 3 => {
+            let t = st.current_time + ((now - at) / 1000.0).clamp(0.0, 0.5) * st.rate;
+            if st.duration.is_finite() {
+                t.min(st.duration)
+            } else {
+                t
+            }
+        }
+        _ => st.current_time,
+    })
+}
+
 fn media_get_current_time(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Number(with(|s| {
-        let now = s.now();
-        s.media.get(&id).map_or(0.0, |st| {
-            // O motor avisa algumas vezes por segundo; entre um aviso e
-            // outro o tempo anda com o relógio (as páginas leem
-            // `currentTime` a cada quadro).
-            match st.reported_at {
-                Some(at) if !st.paused && !st.seeking && st.ready_state >= 3 => {
-                    let t = st.current_time + ((now - at) / 1000.0).clamp(0.0, 0.5) * st.rate;
-                    if st.duration.is_finite() {
-                        t.min(st.duration)
-                    } else {
-                        t
-                    }
-                }
-                _ => st.current_time,
-            }
-        })
-    })))
+    Ok(Value::Number(with(|s| media_time(s, id))))
 }
 
 fn media_set_current_time(rt: &mut Runtime, this: Value, args: &[Value]) -> R {

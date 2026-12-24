@@ -66,10 +66,12 @@ mod sheets;
 mod state;
 mod style_decl;
 pub mod subtle;
+mod tracks;
 mod typed;
 pub mod url;
 mod wasm;
 mod webgl;
+mod webvtt;
 mod wheel;
 mod window;
 mod worker;
@@ -355,6 +357,11 @@ impl WarmRuntime {
             let nodes = s.doc.deep_nodes();
             imgs::discover(s, &nodes);
             anims::discover(s, &nodes);
+            for &n in &nodes {
+                if s.doc.is_tag(n, "track") {
+                    tracks::track_changed(s, n);
+                }
+            }
             let media: Vec<_> = nodes
                 .into_iter()
                 .filter(|&n| {
@@ -612,13 +619,15 @@ impl WebRuntime {
             .any(|m| !m.paused && !m.has_external_engine);
         let now = self.st().now();
         let fades = self.st().media_ui.wake(now).is_some_and(|t| t <= now);
-        if self.st().timers.heap.is_empty() && !has_playing_media && !fades {
+        let cues = tracks::wake(self.st(), now).is_some_and(|t| t <= now);
+        if self.st().timers.heap.is_empty() && !has_playing_media && !fades && !cues {
             return 0;
         }
         self.poll_network();
         self.inside(page, |rt| {
             with(dom::media_tick);
             with(media_ui::tick);
+            with(tracks::tick);
             let now_us = with(|s| {
                 let until = match s.tasks.is_empty() {
                     true => s.now(),
@@ -774,6 +783,9 @@ impl WebRuntime {
             t = Some(t.map_or(m, |x| x.min(m)));
         }
         if let Some(m) = s.media_ui.wake(frame) {
+            t = Some(t.map_or(m, |x| x.min(m)));
+        }
+        if let Some(m) = tracks::wake(s, frame) {
             t = Some(t.map_or(m, |x| x.min(m)));
         }
         for m in s.media.values() {
@@ -1885,6 +1897,9 @@ impl WebRuntime {
             s.media_cmds.push((id, MediaCmd::Dispose));
             rush_layout::media_ui::show(NodeId(id), None);
         }
+        for id in s.tracks.info.keys() {
+            rush_layout::cues::show(*id, Vec::new());
+        }
         // Os `MediaKeys` da página morrem com ela (o CDM do navegador solta
         // as chaves e as sessões).
         for keys in std::mem::take(&mut s.eme_keys) {
@@ -2040,6 +2055,7 @@ impl WebRuntime {
         if mse {
             mse::update_ready(s, node);
         }
+        tracks::moved(self.st_mut(), node);
         self.inside(page, |_| with(|s| media_ui::refresh(s, node)));
     }
 
@@ -2385,6 +2401,7 @@ fn run_task(rt: &mut Runtime, task: Task) {
         Task::Anim(e) => anims::fire(rt, &e),
         Task::AnimDone(id, finished) => anims::done(rt, id, finished),
         Task::Frame(n) => with(|s| frames::open_now(s, n)),
+        Task::Cues(n) => tracks::run(rt, n),
         Task::Net(cb, result) => {
             let f = rt.rooted(cb);
             rt.unroot(cb);

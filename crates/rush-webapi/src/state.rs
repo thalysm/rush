@@ -346,6 +346,8 @@ pub(crate) enum Task {
     AnimDone(u64, bool),
     /// Um `<iframe loading=lazy>` chegou perto da janela.
     Frame(NodeId),
+    /// As legendas de uma mídia precisam ser conferidas (`tracks.rs`).
+    Cues(NodeId),
 }
 
 /// Marca na fila de tarefas: um timer só passa na frente do que chegou
@@ -712,6 +714,7 @@ pub(crate) struct State {
     pub motion: crate::motion::Motion,
     /// Controles do navegador nas mídias.
     pub media_ui: crate::media_ui::Ctl,
+    pub tracks: crate::tracks::Tracks,
     /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
     pub box_scroll_requests: rush_dom::NodeMap<[f32; 2]>,
     /// Caixas que rolaram e ainda não receberam o evento `scroll`.
@@ -1002,6 +1005,7 @@ impl State {
             grids: Default::default(),
             motion: Default::default(),
             media_ui: Default::default(),
+            tracks: Default::default(),
             box_scroll_requests: rush_dom::NodeMap::default(),
             box_scrolled: Vec::new(),
             dark: false,

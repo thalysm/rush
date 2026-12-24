@@ -22,6 +22,7 @@
 
 mod canvas;
 mod control;
+pub mod cues;
 mod decoration;
 pub mod find;
 mod flex;
@@ -4592,6 +4593,7 @@ impl<'a> Lay<'a> {
                 if let Some(pic) = frame {
                     self.paint_fit_image(pic, s, content, radii);
                 }
+                self.paint_cues(node, content, media_ui::covered(node, content));
                 if controls {
                     self.paint_media_controls(node, content, radii, true, true);
                 }

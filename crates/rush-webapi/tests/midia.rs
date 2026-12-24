@@ -1,20 +1,45 @@
-//! Controles do navegador em `<video controls>`: ponteiro, teclado, menu e
-//! quando somem. O motor de mídia é este teste: ele recebe os comandos e
+//! Controles do navegador em `<video controls>` (ponteiro, teclado, menu e
+//! quando somem) e legendas (`<track>`, `addTextTrack`). O motor de mídia é este teste: ele recebe os comandos e
 //! conta o estado, como o processo do navegador.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rush_engine::{Page, Resource, ResourceLoader};
+use rush_engine::{Credentials, Page, Request, RequestMode, Resource, ResourceLoader, Response};
 use rush_gfx::{FontSpec, LineMetrics, Rect, TextMeasurer};
 use rush_layout::media_ui::{self, place, MediaUi, Part};
 use rush_webapi::{Button, MediaCmd, Modifiers, Options, WebRuntime};
 
-struct Fake;
+/// Endereço, modo e credenciais de um pedido.
+type Asked = (String, RequestMode, Credentials);
+
+/// Responde `/pt.vtt`, `/en.vtt` e `/ruim.vtt`; anota os pedidos.
+#[derive(Default)]
+struct Fake(Mutex<Vec<Asked>>);
+
+const PT: &str = "WEBVTT\n\num\n00:01.000 --> 00:03.000\n<i>Olá</i>\n\n\
+                  00:03.000 --> 00:04.000\ndois\n\n00:03.500 --> 00:06.000 line:0\ntrês";
 
 impl ResourceLoader for Fake {
     fn fetch(&self, url: &str) -> Result<Resource, String> {
-        Err(format!("sem rede: {url}"))
+        let body = match url.rsplit('/').next() {
+            Some("pt.vtt") => PT.to_string(),
+            Some("en.vtt") => PT.replace("Olá", "Hello"),
+            Some("ruim.vtt") => "<!doctype html>".into(),
+            _ => return Err(format!("sem rede: {url}")),
+        };
+        Ok(Resource {
+            url: url.into(),
+            status: 200,
+            content_type: "text/vtt".into(),
+            body: body.into_bytes(),
+        })
+    }
+
+    fn request(&self, req: &Request) -> Result<Response, String> {
+        let asked = (req.url.clone(), req.mode, req.credentials);
+        self.0.lock().unwrap().push(asked);
+        Ok(Response::from_resource(self.fetch(&req.url)?))
     }
 
     fn resolve(&self, base: &str, href: &str) -> Option<String> {
@@ -41,6 +66,7 @@ impl TextMeasurer for Fixed {
 struct Tab {
     page: Page,
     web: WebRuntime,
+    net: Arc<Fake>,
     /// O que o elemento toca, segundo o motor.
     id: u32,
     time: f64,
@@ -52,12 +78,13 @@ const VIDEO: Rect = Rect::new(0.0, 0.0, 640.0, 360.0);
 
 impl Tab {
     fn new(html: &str) -> Tab {
-        let loader = Arc::new(Fake);
-        let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
-        let web = WebRuntime::new(&mut page, loader, Options::default());
+        let net = Arc::new(Fake::default());
+        let mut page = Page::from_html("https://exemplo.test/", html, net.as_ref());
+        let web = WebRuntime::new(&mut page, net.clone(), Options::default());
         let mut t = Tab {
             page,
             web,
+            net,
             id: 0,
             time: 0.0,
             paused: true,
@@ -217,6 +244,18 @@ fn mouse_works_every_control() {
 }
 
 #[test]
+fn muted_in_the_html_reaches_the_engine() {
+    let html = "<video muted src=/a.mp4></video>";
+    let mut page = Page::from_html("https://exemplo.test/", html, &Fake::default());
+    let mut web = WebRuntime::new(&mut page, Arc::new(Fake::default()), Options::default());
+    let c: Vec<MediaCmd> = web.take_media_commands().into_iter().map(|c| c.1).collect();
+    assert!(
+        matches!(c[..], [MediaCmd::Load(_), MediaCmd::SetVolume(_, true)]),
+        "{c:?}"
+    );
+}
+
+#[test]
 fn settings_menu_changes_the_speed() {
     let mut t = Tab::video();
     t.click(Part::Settings);
@@ -347,4 +386,225 @@ fn a_video_without_controls_is_left_alone() {
     let before = t.page.doc.epoch();
     t.wait(1000.0);
     assert_eq!(t.page.doc.epoch(), before);
+}
+
+// ---------------------------------------------------------------- legendas
+
+impl Tab {
+    /// O vídeo com `tracks` dentro.
+    fn captioned(tracks: &str) -> Tab {
+        let mut t = Tab::new(&format!(
+            "<body style='margin:0'><video controls width=640 height=360 \
+             style='display:block' src=/a.mp4>{tracks}</video></body>"
+        ));
+        t.net_idle();
+        t
+    }
+
+    /// Espera os pedidos à rede (outra thread) acabarem.
+    fn net_idle(&mut self) {
+        for _ in 0..200 {
+            self.settle();
+            if self.web.is_quiet() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("a rede não acabou");
+    }
+
+    /// O texto de cada legenda na tela.
+    fn cues(&self) -> Vec<String> {
+        rush_layout::cues::shown(rush_dom::NodeId(self.id))
+            .iter()
+            .map(|c| {
+                let l: Vec<String> = c
+                    .lines
+                    .iter()
+                    .map(|l| l.iter().map(|r| &*r.text).collect())
+                    .collect();
+                l.join("|")
+            })
+            .collect()
+    }
+
+    fn play_from(&mut self, t: f64) {
+        self.js(&format!("v.currentTime = {t}; v.play(); 0"));
+        self.engine();
+    }
+
+    fn asked(&self) -> Vec<Asked> {
+        self.net.0.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn default_track_shows_each_cue_on_time() {
+    let mut t = Tab::captioned("<track default src=pt.vtt srclang=pt label=Português>");
+    t.js("window.log = []; var k = v.textTracks[0];
+         k.oncuechange = () => log.push([...k.activeCues].map(c => c.text).join('+') || '-');
+         k.cues[0].onenter = () => log.push('entra'); k.cues[0].onexit = () => log.push('sai'); 0");
+    assert_eq!(t.js("k.mode + k.cues.length + k.language"), "showing3pt");
+    assert_eq!(t.js("document.querySelector('track').readyState"), "2");
+    assert_eq!(t.ui().captions, Some(true));
+    assert!(t.cues().is_empty());
+    t.play_from(0.0);
+    t.wait(900.0);
+    assert!(t.cues().is_empty(), "{:?}", t.cues());
+    t.wait(200.0);
+    assert_eq!(t.cues(), ["Olá"]);
+    t.wait(1700.0);
+    assert_eq!(t.cues(), ["Olá"]);
+    t.wait(300.0);
+    assert_eq!(t.cues(), ["dois"]);
+    t.wait(500.0);
+    assert_eq!(t.cues(), ["dois", "três"]);
+    t.wait(3000.0);
+    assert!(t.cues().is_empty());
+    assert_eq!(
+        t.js("log.join(' ')"),
+        "entra <i>Olá</i> sai dois dois+três três -"
+    );
+}
+
+#[test]
+fn cue_times_follow_the_playback_rate_and_seeks() {
+    let mut t = Tab::captioned("<track default src=pt.vtt>");
+    // Pausado, a busca já troca a fala.
+    t.js("v.currentTime = 1.5");
+    t.engine();
+    assert_eq!(t.cues(), ["Olá"]);
+    t.js("v.currentTime = 50");
+    t.engine();
+    assert!(t.cues().is_empty());
+    // O relógio entre um aviso e outro do motor conta a velocidade.
+    t.js("v.playbackRate = 2; v.currentTime = 0.6; v.play(); 0");
+    t.engine();
+    t.web.advance_clock(150.0);
+    t.settle();
+    assert!(t.cues().is_empty());
+    t.web.advance_clock(70.0);
+    t.settle();
+    assert_eq!(t.cues(), ["Olá"]);
+}
+
+#[test]
+fn only_what_is_turned_on_is_fetched_with_the_media_cors() {
+    let two = "<track src=https://outra.test/pt.vtt label=PT><track src=/en.vtt label=EN>";
+    let mut t = Tab::captioned(two);
+    assert!(t.asked().is_empty(), "desligadas não carregam");
+    t.js("v.textTracks[0].mode = 'hidden'");
+    t.net_idle();
+    // Sem `crossorigin`, a rede recusa o que não é da mesma origem.
+    assert_eq!(
+        t.asked(),
+        [(
+            "https://outra.test/pt.vtt".into(),
+            RequestMode::SameOrigin,
+            Credentials::SameOrigin
+        )]
+    );
+    for (attr, cred) in [
+        ("anonymous", Credentials::SameOrigin),
+        ("use-credentials", Credentials::Include),
+    ] {
+        let mut t = Tab::new(&format!(
+            "<video crossorigin={attr} src=/a.mp4>\
+             <track default src=https://outra.test/pt.vtt></video>"
+        ));
+        t.net_idle();
+        let a = t.asked();
+        assert_eq!((a.len(), a[0].1, a[0].2), (1, RequestMode::Cors, cred));
+    }
+}
+
+#[test]
+fn menu_button_and_key_choose_the_caption() {
+    let mut t = Tab::captioned(
+        "<track src=pt.vtt label=Português><track src=en.vtt srclang=en>\
+         <track kind=metadata src=pt.vtt>",
+    );
+    t.play_from(1.5);
+    assert_eq!(t.ui().captions, Some(false));
+    t.click(Part::Captions);
+    let ask = t.web.take_picker().expect("menu");
+    let labels: Vec<&str> = ask.options.iter().map(|o| &*o.label).collect();
+    assert_eq!(labels, ["Desativada", "Português", "inglês"]);
+    let id = ask.options[2].id.to_string();
+    t.web.picker_value(&mut t.page, ask.node, &id, true);
+    t.net_idle();
+    assert_eq!(t.cues(), ["Hello"]);
+    assert_eq!(
+        t.js("[...v.textTracks].map(t => t.mode).join(' ')"),
+        "disabled showing disabled"
+    );
+    // A tecla C desliga e volta com a mesma.
+    t.js("v.focus()");
+    assert!(t.key("c"));
+    assert!(t.cues().is_empty());
+    t.key("c");
+    assert_eq!(t.cues(), ["Hello"]);
+    // Com uma só, o botão liga e desliga.
+    t.js("document.querySelector('track').remove()");
+    t.net_idle();
+    t.click(Part::Captions);
+    assert!(t.web.take_picker().is_none());
+    assert_eq!(t.ui().captions, Some(false));
+}
+
+#[test]
+fn broken_file_fires_error_and_leaves_the_menu() {
+    let mut t = Tab::captioned("<track src=ruim.vtt><track src=nada.vtt>");
+    t.js(
+        "window.bad = 0; document.querySelectorAll('track').forEach(k => {
+           k.onerror = () => bad++; k.track.mode = 'showing'; }); 0",
+    );
+    t.net_idle();
+    assert_eq!(t.js("bad"), "2");
+    assert_eq!(t.js("document.querySelector('track').readyState"), "3");
+    assert_eq!(t.ui().captions, None);
+    // Trocar o endereço carrega de novo.
+    t.js("document.querySelector('track').src = 'pt.vtt'");
+    t.net_idle();
+    assert_eq!(t.js("v.textTracks[0].cues.length"), "3");
+    assert_eq!(t.ui().captions, Some(true));
+}
+
+#[test]
+fn script_made_cues_show_change_and_go() {
+    let mut t = Tab::captioned("");
+    t.js(
+        "window.log = []; v.textTracks.onaddtrack = e => log.push('add ' + e.track.label);
+         v.textTracks.onchange = () => log.push('change');
+         var k = v.addTextTrack('captions', 'Feita'); k.mode = 'showing';
+         var c = new VTTCue(0, 10, 'a\\n<b>b</b>'); k.addCue(c); 0",
+    );
+    t.net_idle();
+    assert_eq!(t.cues(), ["a|b"]);
+    assert_eq!(t.js("log.join(', ')"), "add Feita, change");
+    t.js("c.text = 'outra'");
+    t.settle();
+    assert_eq!(t.cues(), ["outra"]);
+    t.js("c.line = 0; c.align = 'nada'; c.pauseOnExit = true; c.endTime = 1; 0");
+    assert_eq!(t.js("c.line + c.align"), "0center");
+    t.play_from(0.5);
+    t.wait(400.0);
+    assert!(!t.paused);
+    t.wait(300.0);
+    t.engine();
+    assert!(t.paused, "pauseOnExit");
+    t.js("k.removeCue(c); v.currentTime = 0.5; 0");
+    t.engine();
+    assert!(t.cues().is_empty());
+    assert_eq!(
+        t.js(
+            "var h = new VTTCue(0, 1, '<v Ana>oi <c.x>&lt;</c></v>').getCueAsHTML();
+              h.firstChild.title + h.textContent + h.querySelector('.x').localName"
+        ),
+        "Anaoi <span"
+    );
+    assert_eq!(
+        t.js("try { k.addCue(new VTTCue(NaN, 1, '')) } catch (e) { e.name }"),
+        "TypeError"
+    );
 }

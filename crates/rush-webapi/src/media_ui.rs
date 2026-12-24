@@ -24,6 +24,11 @@ const VOLUME_STEP: f32 = 0.05;
 const RATES: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 /// Os números das linhas do menu dizem o que cada uma faz.
 const RATE_ID: u32 = 100;
+/// "Desativada"; as legendas vêm depois, na ordem.
+const CAPTION_ID: u32 = 1000;
+
+/// Linhas de legenda no menu, no máximo.
+const MAX_CAPTIONS: usize = 100;
 
 #[derive(Clone, Copy)]
 struct Fade {
@@ -194,6 +199,9 @@ pub(crate) fn refresh(s: &mut State, id: NodeId) {
         } else {
             u.muted = s.doc.element(id).is_some_and(|e| e.attr("muted").is_some());
         }
+        if let Some(t) = s.tracks.info.get(&id).filter(|t| !t.labels.is_empty()) {
+            u.captions = is_video(s, id).then_some(t.on.is_some());
+        }
         u
     };
     if ui::show(id, Some(shown)) {
@@ -355,6 +363,19 @@ fn fullscreen(rt: &mut Runtime, id: NodeId) {
     with(|s| refresh(s, id));
 }
 
+fn has_captions(s: &State, id: NodeId) -> bool {
+    is_video(s, id) && s.tracks.info.get(&id).is_some_and(|t| !t.labels.is_empty())
+}
+
+/// Desliga a legenda, ou volta com a última que estava à vista.
+fn toggle_captions(rt: &mut Runtime, id: NodeId) {
+    let to = with(|s| {
+        let t = s.tracks.info.get(&id)?;
+        t.on.is_none().then_some(t.last)
+    });
+    crate::tracks::choose(rt, id, to);
+}
+
 /// Clique (já aceito pela página) em `id`. `true` se era dos controles.
 pub(crate) fn click(rt: &mut Runtime, id: NodeId, x: f32, y: f32) -> bool {
     let hit = with(|s| {
@@ -365,6 +386,10 @@ pub(crate) fn click(rt: &mut Runtime, id: NodeId, x: f32, y: f32) -> bool {
             Some(Part::Play) => toggle(s, id),
             Some(Part::Mute) => dom::media_toggle_mute_node(s, id),
             Some(Part::Settings) => ask_settings(s, id, c.rect(Part::Settings)?),
+            Some(Part::Captions) if s.tracks.info.get(&id)?.labels.len() > 1 => {
+                let options = caption_rows(s, id);
+                ask(s, id, c.rect(Part::Captions)?, options);
+            }
             Some(_) => {}
             // No vídeo, qualquer lugar fora da barra toca e pausa.
             None if video && !c.bar.contains(px, py) => {
@@ -379,8 +404,12 @@ pub(crate) fn click(rt: &mut Runtime, id: NodeId, x: f32, y: f32) -> bool {
         stir(s, id);
         Some(part)
     });
-    if hit == Some(Some(Part::Fullscreen)) {
-        fullscreen(rt, id);
+    match hit {
+        Some(Some(Part::Fullscreen)) => fullscreen(rt, id),
+        Some(Some(Part::Captions)) if with(|s| s.media_ui.menu.is_none()) => {
+            toggle_captions(rt, id)
+        }
+        _ => {}
     }
     hit.is_some()
 }
@@ -392,6 +421,11 @@ pub(crate) fn key(rt: &mut Runtime, id: NodeId, key: &str) -> bool {
     }
     if key.eq_ignore_ascii_case("f") && with(|s| is_video(s, id)) {
         fullscreen(rt, id);
+        with(|s| stir(s, id));
+        return true;
+    }
+    if key.eq_ignore_ascii_case("c") && with(|s| has_captions(s, id)) {
+        toggle_captions(rt, id);
         with(|s| stir(s, id));
         return true;
     }
@@ -469,7 +503,24 @@ fn ask_settings(s: &mut State, id: NodeId, at: Rect) {
             .zip(RATE_ID..)
             .map(|(&r, n)| row(n, rate_label(r), r == rate)),
     );
+    if has_captions(s, id) {
+        options.push(title(CAPTION_ID - 1, "Legendas"));
+        options.extend(caption_rows(s, id));
+    }
     ask(s, id, at, options);
+}
+
+fn caption_rows(s: &State, id: NodeId) -> Vec<PickerOption> {
+    let Some(t) = s.tracks.info.get(&id) else {
+        return Vec::new();
+    };
+    let mut rows = vec![row(CAPTION_ID, "Desativada".into(), t.on.is_none())];
+    let names = t.labels.iter().take(MAX_CAPTIONS).enumerate();
+    rows.extend(names.map(|(i, l)| {
+        let label = l.chars().take(80).collect();
+        row(CAPTION_ID + 1 + i as u32, label, t.on == Some(i))
+    }));
+    rows
 }
 
 fn ask(s: &mut State, id: NodeId, at: Rect, options: Vec<PickerOption>) {
@@ -497,7 +548,9 @@ pub(crate) fn picked(rt: &mut Runtime, id: NodeId, value: &str) -> bool {
     }
     with(|s| s.media_ui.menu = None);
     let n = value.parse::<u32>().unwrap_or(0);
-    if let Some(&r) = n.checked_sub(RATE_ID).and_then(|i| RATES.get(i as usize)) {
+    if let Some(i) = n.checked_sub(CAPTION_ID) {
+        crate::tracks::choose(rt, id, (i as usize).checked_sub(1));
+    } else if let Some(&r) = n.checked_sub(RATE_ID).and_then(|i| RATES.get(i as usize)) {
         let el = crate::wrap::wrap(rt, id);
         dom::call_hook(rt, "mediaRate", &[el, Value::Number(r)]);
     }

@@ -109,9 +109,13 @@ pub fn shown(node: NodeId) -> Rc<MediaUi> {
     SHOWN.with(|m| m.borrow().get(&node).cloned().unwrap_or_default())
 }
 
-/// Esquece todos os elementos (a página acabou).
-pub fn forget_all() {
-    SHOWN.with(|m| m.borrow_mut().clear());
+/// Altura do pé do vídeo `node` coberta pelos controles à vista.
+pub(crate) fn covered(node: NodeId, content: Rect) -> f32 {
+    SHOWN.with(|m| {
+        m.borrow()
+            .get(&node)
+            .map_or(0.0, |ui| place(content, true, ui).bar.h * ui.alpha)
+    })
 }
 
 // --------------------------------------------------------------- geometria
