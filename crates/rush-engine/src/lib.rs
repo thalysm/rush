@@ -879,10 +879,8 @@ impl Page {
             if s.display == Display::None {
                 continue;
             }
-            for a in ["value", "placeholder"] {
-                if let Some(v) = e.attr(a) {
-                    v.chars().for_each(|c| chars.insert(c));
-                }
+            for v in [e.value(), e.attr("placeholder")].into_iter().flatten() {
+                v.chars().for_each(|c| chars.insert(c));
             }
             used.insert((s.families, s.font_weight, s.italic));
         }

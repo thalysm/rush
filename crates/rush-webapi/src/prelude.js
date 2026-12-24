@@ -1305,12 +1305,18 @@
   def(Headers.prototype, G.Symbol.iterator, Headers.prototype.entries);
   G.Headers = Headers;
 
-  function FormData(form) {
+  function FormData(form, submitter) {
     def(this, '_l', []);
-    if (form && form.elements) {
-      var self = this;
-      formFields(form).forEach(function (p) { self._l.push(p); });
+    if (form === undefined) return;
+    var F = "Failed to construct 'FormData': ";
+    if (!(form instanceof G.HTMLFormElement)) throw new TypeError(F + "parameter 1 is not of type 'HTMLFormElement'.");
+    if (submitter != null) {
+      if (!(submitter instanceof G.HTMLElement) || !/^(submit|image)$/.test(submitter.type || '')) throw new TypeError(F + 'The specified element is not a submit button.');
+      if (submitter.form !== form) throw new DOMException(F + 'The specified element is not owned by this form element.', 'NotFoundError');
     }
+    var made = formEntries(form, submitter);
+    if (!made) throw new DOMException(F + 'The form is constructing entry list.', 'InvalidStateError');
+    def(this, '_l', made._l);
   }
   methods(FormData.prototype, {
     append: function (k, v) { this._l.push([String(k), v instanceof Blob ? v : String(v)]); },
@@ -1327,24 +1333,7 @@
   def(FormData.prototype, G.Symbol.iterator, FormData.prototype.entries);
   G.FormData = FormData;
 
-  function formFields(form) {
-    var out = [];
-    Array.from(form.elements).forEach(function (el) {
-      var name = el.name;
-      if (!name || N.isDisabled(el)) return;
-      var t = (el.type || '').toLowerCase();
-      if ((t === 'checkbox' || t === 'radio') && !el.checked) return;
-      if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') return;
-      if (t === 'file') {
-        var fs = el.files;
-        for (var i = 0; fs && i < fs.length; i++) out.push([name, fs[i]]);
-        if (!fs || !fs.length) out.push([name, new G.File([], '', { type: 'application/octet-stream' })]);
-        return;
-      }
-      out.push([name, el.value]);
-    });
-    return out;
-  }
+  // @dom:formularios@ (forms.js: o que um formulário envia)
 
   // ------------------------------------------------------ fetch & cia
   // Corpo de Request/Response. Três fontes possíveis: `_net` (NetBody: o
@@ -2200,14 +2189,14 @@
     var el = activeAt(target);
     if (el && N.isDisabled(el)) return true;
     var post = el && preActivate(el);
-    var ok = dispatch(target, make());
+    var e = make(), ok = dispatch(target, e);
     if (post) post(ok);
-    if (ok && el) activate(el, target, byUser);
+    if (ok && el) activate(el, target, byUser, e.isTrusted && e.screenX | e.screenY ? [e.offsetX, e.offsetY] : null);
     return ok;
   }
   function makeClick() { return new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 }); }
   function trustedClick() { return trusted(G.PointerEvent, 'click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 }); }
-  function activate(el, target, byUser) {
+  function activate(el, target, byUser, at) {
     var type = (el.getAttribute('type') || '').toLowerCase();
     switch (el.localName) {
       case 'label':
@@ -2227,7 +2216,10 @@
         var form = el.form;
         if (type === 'file' && el.localName === 'input') { N.pickFile(el); return; }
         if (type === 'color' && el.localName === 'input') { if (hasActivation()) N.openPicker(el); return; }
-        if (form && (type === 'submit' || type === 'image')) { if (form.isConnected) submitForm(form, el); }
+        if (form && (type === 'submit' || type === 'image')) {
+          if (type === 'image') def(el, '__clickAt', at || null);
+          if (form.isConnected) submitForm(form, el);
+        }
         else if (form && type === 'reset') form.reset();
         else runCommand(el);
         return;
@@ -3345,6 +3337,7 @@
       callListener(function () { return o._cb.call(o, recs, o); }, o);
     },
     afterLayout: afterLayout,
+    formBody: formBody,
     animEvent: animEvent,
     animDone: animDone,
     idleDeadline: idleDeadline,

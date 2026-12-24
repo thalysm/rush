@@ -521,3 +521,147 @@ fn get_animations_traz_as_do_css() {
         "idle,,0"
     );
 }
+
+#[test]
+fn valor_digitado_nao_vai_para_o_atributo() {
+    let mut a = Aba::new(
+        "<style>[value=''] { width: 10px } :placeholder-shown { height: 11px }</style>
+        <form id=f><input id=i placeholder=p value=''><textarea id=t>abc</textarea>
+        <input id=n type=number value=2><input id=h type=hidden value=a><input id=c type=checkbox></form>",
+    );
+    a.layout();
+    assert_eq!(a.js("getComputedStyle(i).height"), "11px");
+    a.js("i.value = 'digitado', t.value = 'xyz', n.value = '5', h.value = 'b', c.value = 'k'");
+    a.layout();
+    assert_eq!(
+        a.js("[i.value, i.getAttribute('value'), i.defaultValue, i.matches('[value=\\'\\']'), i.matches(':placeholder-shown')]"),
+        "digitado,,,true,false"
+    );
+    assert_eq!(a.js("getComputedStyle(i).width"), "10px");
+    assert_eq!(
+        a.js("i.outerHTML + t.outerHTML"),
+        "<input id=\"i\" placeholder=\"p\" value=\"\"><textarea id=\"t\">abc</textarea>"
+    );
+    // Nos tipos sem valor próprio, `value` é o atributo.
+    assert_eq!(
+        a.js("[n.value, n.outerHTML, h.getAttribute('value'), c.getAttribute('value')]"),
+        "5,<input id=\"n\" type=\"number\" value=\"2\">,b,k"
+    );
+    // A cópia leva o que foi digitado; mudar o atributo já não muda o campo.
+    assert_eq!(
+        a.js("[i.cloneNode().value, t.cloneNode(true).value]"),
+        "digitado,xyz"
+    );
+    a.js("i.setAttribute('value', 'novo')");
+    assert_eq!(a.js("[i.value, i.defaultValue]"), "digitado,novo");
+    a.js("f.reset()");
+    assert_eq!(a.js("[i.value, t.value, n.value]"), "novo,abc,2");
+}
+
+#[test]
+fn form_data_com_botao_componente_e_evento() {
+    let mut a = Aba::new(
+        "<form id=f><input name=n value=1><x-a name=cor id=x></x-a><x-b name=nao></x-b>
+        <select name=s multiple><option selected>p<option>q<option selected>r</select>
+        <output name=o>9</output><fieldset name=fs></fieldset><input name=d value=z disabled>
+        <button name=acao value=salvar id=b1></button><button name=acao value=apagar id=b2></button>
+        <button type=button id=b3></button></form><form id=outro></form>
+        <script>var ordem = [];
+        class A extends HTMLElement {
+          static formAssociated = true;
+          constructor() { super(); this.i = this.attachInternals(); }
+        }
+        customElements.define('x-a', A);
+        customElements.define('x-b', class extends HTMLElement {
+          constructor() { super(); this.i = this.attachInternals(); }
+        });
+        function dados(...x) { return new URLSearchParams(new FormData(...x)); }
+        function erro(fn) { try { fn(); return 'nada'; } catch (e) { return e.name; } }</script>",
+    );
+    assert_eq!(a.js("dados(f)"), "n=1&s=p&s=r");
+    a.js("x.i.setFormValue('azul')");
+    assert_eq!(a.js("dados(f, b1)"), "n=1&cor=azul&s=p&s=r&acao=salvar");
+    a.js("(d => { d.append('k1', 'v1'); d.append('k2', 'v2'); x.i.setFormValue(d); d.append('k3', 'x'); })(new FormData())");
+    assert_eq!(a.js("dados(f)"), "n=1&k1=v1&k2=v2&s=p&s=r");
+    a.js("x.i.setFormValue(null)");
+    assert_eq!(
+        a.js("[erro(() => new FormData(f, b3)), erro(() => new FormData(outro, b1)), erro(() => new FormData(null)),
+          erro(() => document.querySelector('x-b').i.setFormValue('a'))]"),
+        "TypeError,NotFoundError,TypeError,NotSupportedError"
+    );
+    a.js("f.addEventListener('formdata', e => {
+        ordem.push(e.isTrusted, e.bubbles, erro(() => new FormData(f)));
+        e.formData.append('z', '9');
+        e.formData.delete('s');
+    })");
+    assert_eq!(a.js("dados(f)"), "n=1&z=9");
+    assert_eq!(a.anotado(), "true true InvalidStateError");
+}
+
+#[test]
+fn envio_leva_o_que_o_formdata_mudou() {
+    let ida = |form: &str, js: &str| {
+        let mut a = Aba::new(&format!(
+            "<form id=f {form}><textarea name=t>a\nb</textarea>
+            <button name=b value='x y'></button><input type=image name=im></form>
+            <script>f.onformdata = e => e.formData.append('z', 'é')</script>"
+        ));
+        a.js(js);
+        a.quieta();
+        a.web.take_nav_requests().pop()
+    };
+    match ida("action=/r?velho=1#x", "f.querySelector('button').click()") {
+        Some(rush_webapi::NavRequest::Load { url, .. }) => {
+            assert_eq!(url, "https://exemplo.test/r?t=a%0D%0Ab&b=x+y&z=%C3%A9");
+        }
+        n => panic!("{n:?}"),
+    }
+    match ida("action=/r method=post", "f.submit()") {
+        Some(rush_webapi::NavRequest::Post {
+            url,
+            content_type,
+            body,
+        }) => {
+            assert_eq!(url, "https://exemplo.test/r");
+            assert_eq!(content_type, "application/x-www-form-urlencoded");
+            assert_eq!(body, b"t=a%0D%0Ab&z=%C3%A9");
+        }
+        n => panic!("{n:?}"),
+    }
+    match ida(
+        "action=/r method=post enctype=multipart/form-data",
+        "f.querySelector('[type=image]').click()",
+    ) {
+        Some(rush_webapi::NavRequest::Post {
+            content_type, body, ..
+        }) => {
+            let limit = content_type
+                .strip_prefix("multipart/form-data; boundary=")
+                .unwrap();
+            let body = String::from_utf8(body).unwrap();
+            assert_eq!(body.matches(limit).count(), 5, "{body}");
+            for part in [
+                "name=\"t\"\r\n\r\na\r\nb\r\n",
+                "name=\"im.x\"\r\n\r\n0\r\n",
+                "name=\"z\"\r\n\r\né\r\n",
+            ] {
+                assert!(body.contains(part), "{body}");
+            }
+        }
+        n => panic!("{n:?}"),
+    }
+}
+
+/// Sem `min`, a conta do `step` parte do atributo `value`.
+#[test]
+fn step_valida_o_que_foi_digitado() {
+    let mut a = Aba::new(
+        "<input id=a type=number step=5><input id=b type=number step=5 value=3>
+        <input id=c type=number><input id=d type=number step=any>",
+    );
+    a.js("a.value = 3, c.value = 3.5, d.value = 3.5");
+    let ver = "[a, b, c, d].map(e => e.validity.stepMismatch)";
+    assert_eq!(a.js(ver), "true,false,true,false");
+    a.js("b.value = 5, a.value = 10");
+    assert_eq!(a.js(ver), "false,true,true,false");
+}

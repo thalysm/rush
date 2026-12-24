@@ -1914,33 +1914,19 @@ pub(crate) fn is_tabbable(doc: &rush_dom::Document, id: NodeId) -> Option<i32> {
 }
 
 pub(crate) fn editable_text(s: &State, id: NodeId) -> String {
-    match s.doc.tag(id) {
-        Some("textarea") => s
-            .doc
-            .element(id)
-            .and_then(|e| e.attr("value"))
-            .map(str::to_string)
-            .unwrap_or_else(|| s.doc.text_content(id)),
-        Some("input") => s
-            .doc
-            .element(id)
-            .and_then(|e| e.attr("value"))
-            .unwrap_or("")
-            .to_string(),
+    let e = s.doc.element(id);
+    match (s.doc.tag(id), e.and_then(|e| e.value())) {
+        (Some("textarea" | "input"), Some(v)) => v.to_string(),
+        (Some("input"), None) => String::new(),
         _ => s.doc.text_content(id),
     }
 }
 
 pub(crate) fn set_editable_text(rt: &mut Runtime, id: NodeId, text: &str) {
-    let tag = with(|s| s.doc.tag(id).map(str::to_string));
-    match tag.as_deref() {
-        Some("input") | Some("textarea") => {
-            with(|s| crate::fields::note_default(s, id));
-            set_attr(rt, id, "value", text);
-        }
-        _ => {
-            let _ = set_text_content(rt, id, text);
-        }
+    if with(|s| s.doc.is_tag(id, "input") || s.doc.is_tag(id, "textarea")) {
+        crate::fields::put_value(rt, id, text);
+    } else {
+        let _ = set_text_content(rt, id, text);
     }
 }
 
@@ -3195,12 +3181,7 @@ fn selected_index(s: &State, id: NodeId) -> i32 {
 fn get_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let (id, tag) = form_tag(rt, this)?;
     let v = with(|s| match tag.as_str() {
-        "textarea" => s
-            .doc
-            .element(id)
-            .and_then(|e| e.attr("value"))
-            .map(str::to_string)
-            .unwrap_or_else(|| s.doc.text_content(id)),
+        "textarea" => editable_text(s, id),
         "select" => {
             let i = selected_index(s, id);
             options_of(s, id)
@@ -3262,11 +3243,10 @@ fn set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     }
     if tag == "input" && with(|s| input_type(s, id) == "file") {
         if v.is_empty() {
-            put_files(rt, id, Vec::new());
+            put_files(id, Vec::new());
         }
         return Ok(Value::Undefined);
     }
-    // O valor aparece na tela pelo atributo (o layout lê `value`).
     let v = with(|s| {
         if tag != "input" {
             // As quebras de linha do valor são sempre `\n`.
@@ -3277,13 +3257,16 @@ fn set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
             };
         }
         let v = crate::fields::sanitize(s, id, &v);
-        crate::fields::note_default(s, id);
         crate::fields::replaced(s, id);
         v
     });
     let moved = matches!(tag.as_str(), "input" | "textarea")
         && with(|s| editable_text(s, id) != v && s.carets.contains_key(&id));
-    set_attr(rt, id, "value", &v);
+    if matches!(tag.as_str(), "input" | "textarea") {
+        crate::fields::put_value(rt, id, &v);
+    } else {
+        set_attr(rt, id, "value", &v);
+    }
     if moved {
         // Com um valor novo o cursor vai para o fim.
         with(|s| {
@@ -3320,19 +3303,14 @@ pub(crate) fn set_input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             last_modified: num_arg(rt, &f, 3)?.max(0.0) as u64,
         });
     }
-    put_files(rt, id, files);
+    put_files(id, files);
     Ok(Value::Undefined)
 }
 
 /// Troca os arquivos escolhidos num `<input type="file">`.
-fn put_files(rt: &mut Runtime, id: NodeId, files: Vec<crate::state::PickedFileData>) {
-    match files.first() {
-        Some(f) => {
-            let v = format!("C:\\fakepath\\{}", f.name);
-            set_attr(rt, id, "value", &v);
-        }
-        None => remove_attr(rt, id, "value"),
-    }
+fn put_files(id: NodeId, files: Vec<crate::state::PickedFileData>) {
+    let shown = files.first().map(|f| format!("C:\\fakepath\\{}", f.name));
+    with(|s| s.doc.set_value(id, shown.as_deref()));
     rush_style::fields::set_files(id, files.len());
     with(|s| {
         s.files_seq += 1;
@@ -3580,25 +3558,6 @@ pub(crate) fn form_of_control(s: &State, id: NodeId) -> Option<NodeId> {
     None
 }
 
-fn form_encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b' ' => out.push('+'),
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push('%');
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0xF) as usize] as char);
-            }
-        }
-    }
-    out
-}
-
 fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
     let nav = with(|s| {
         let form_el = s.doc.element(form_id)?;
@@ -3607,7 +3566,7 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
             .or_else(|| form_el.attr("action"))
             .unwrap_or("");
         let cur_href = s.url.href();
-        let mut target_url = if raw_action.is_empty() {
+        let target_url = if raw_action.is_empty() {
             cur_href.split('#').next().unwrap_or(&cur_href).to_string()
         } else {
             crate::url::resolve(&cur_href, raw_action).unwrap_or_else(|| cur_href.clone())
@@ -3623,156 +3582,51 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
             .unwrap_or("application/x-www-form-urlencoded")
             .to_ascii_lowercase();
 
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        let mut file_parts: Vec<(String, crate::state::PickedFileData)> = Vec::new();
-        for d in s.doc.descendants(NodeId::ROOT) {
-            if form_of_control(s, d) != Some(form_id) {
-                continue;
-            }
-            let Some(el) = s.doc.element(d) else {
-                continue;
-            };
-            if rush_style::fields::disabled(&s.doc, d) {
-                continue;
-            }
-            let Some(name) = el.attr("name").filter(|n| !n.is_empty()) else {
-                continue;
-            };
-            match &*el.tag {
-                "input" => {
-                    let ty = input_type(s, d);
-                    match ty.as_str() {
-                        "checkbox" | "radio" => {
-                            if !s.doc.is_on(d) {
-                                continue;
-                            }
-                            let val = el.attr("value").unwrap_or("on").to_string();
-                            pairs.push((name.to_string(), val));
-                        }
-                        "submit" | "button" | "reset" | "image" => {
-                            if submitter != Some(d) {
-                                continue;
-                            }
-                            let val = el.attr("value").unwrap_or("").to_string();
-                            pairs.push((name.to_string(), val));
-                        }
-                        "file" => {
-                            if let Some(files) = s.input_files.get(&d) {
-                                for f in files {
-                                    file_parts.push((name.to_string(), f.clone()));
-                                }
-                            }
-                        }
-                        _ => {
-                            let val = crate::fields::value_of(s, d);
-                            pairs.push((name.to_string(), val));
-                        }
-                    }
-                }
-                "button" => {
-                    if submitter != Some(d) {
-                        continue;
-                    }
-                    let val = el.attr("value").unwrap_or("").to_string();
-                    pairs.push((name.to_string(), val));
-                }
-                "textarea" => {
-                    let val = editable_text(s, d).replace("\r\n", "\n");
-                    pairs.push((name.to_string(), val.replace('\n', "\r\n")));
-                }
-                "select" => {
-                    let opts = options_of(s, d);
-                    if el.attr("multiple").is_some() {
-                        for o in opts {
-                            if s.doc.is_on(o) {
-                                pairs.push((name.to_string(), option_value(s, o)));
-                            }
-                        }
-                    } else {
-                        let i = selected_index(s, d);
-                        if i >= 0 {
-                            if let Some(&o) = opts.get(i as usize) {
-                                pairs.push((name.to_string(), option_value(s, o)));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if method == "post" {
-            if enctype == "multipart/form-data" {
-                let boundary = "----RushFormBoundary7e8b9c";
-                let mut body = Vec::new();
-                for (k, v) in &pairs {
-                    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                    body.extend_from_slice(
-                        format!(
-                            "Content-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
-                            k.replace('"', "\\\""),
-                            v
-                        )
-                        .as_bytes(),
-                    );
-                }
-                for (k, f) in &file_parts {
-                    let mime = if f.mime.is_empty() {
-                        "application/octet-stream"
-                    } else {
-                        &f.mime
-                    };
-                    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                    body.extend_from_slice(
-                        format!(
-                            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {mime}\r\n\r\n",
-                            k.replace('"', "\\\""),
-                            f.name.replace('"', "\\\""),
-                        )
-                        .as_bytes(),
-                    );
-                    body.extend_from_slice(&f.bytes);
-                    body.extend_from_slice(b"\r\n");
-                }
-                body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-                Some(crate::state::NavRequest::Post {
-                    url: target_url,
-                    content_type: format!("multipart/form-data; boundary={boundary}"),
-                    body,
-                })
-            } else {
-                let encoded = pairs
-                    .iter()
-                    .map(|(k, v)| {
-                        format!("{}={}", form_encode_component(k), form_encode_component(v))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("&");
-                Some(crate::state::NavRequest::Post {
-                    url: target_url,
-                    content_type: "application/x-www-form-urlencoded".into(),
-                    body: encoded.into_bytes(),
-                })
-            }
-        } else {
-            let encoded = pairs
-                .iter()
-                .map(|(k, v)| format!("{}={}", form_encode_component(k), form_encode_component(v)))
-                .collect::<Vec<_>>()
-                .join("&");
-            let base = target_url.split('#').next().unwrap_or(&target_url);
-            let base_no_q = base.split('?').next().unwrap_or(base);
-            target_url = if encoded.is_empty() {
-                base_no_q.to_string()
-            } else {
-                format!("{base_no_q}?{encoded}")
-            };
-            Some(crate::state::NavRequest::Load {
-                url: target_url,
-                replace: false,
-            })
-        }
+        Some((target_url, method == "post", enctype))
     });
+    let Some((url, post, enctype)) = nav else {
+        return;
+    };
+    // Os campos (com o evento `formdata`) são do JS (forms.js): o corpo
+    // `multipart` pronto e o tipo dele, ou o texto `a=1&b=2`.
+    let multi = post && enctype == "multipart/form-data";
+    let form = wrap(rt, form_id);
+    let button = submitter.map_or(Value::Null, |n| wrap(rt, n));
+    let got = call_hook(rt, "formBody", &[form, button, Value::Bool(multi)]);
+    let got = rt.temp_root(got);
+    let nav = if multi {
+        let parts = rush_js::embed::array_values(rt, got);
+        let body = parts.first().map(|&b| crate::window::bytes_of(rt, b));
+        match (body, str_arg(rt, &parts, 1)) {
+            (Some(Ok(body)), Ok(content_type)) => Some(crate::state::NavRequest::Post {
+                url,
+                content_type,
+                body,
+            }),
+            _ => None,
+        }
+    } else {
+        // `undefined`/`null`: o `formdata` já estava em curso.
+        opt_str(rt, got).ok().flatten().map(|text| {
+            if post {
+                return crate::state::NavRequest::Post {
+                    url,
+                    content_type: "application/x-www-form-urlencoded".into(),
+                    body: text.into_bytes(),
+                };
+            }
+            let base = url.split(['#', '?']).next().unwrap_or(&url);
+            let url = if text.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}?{text}")
+            };
+            crate::state::NavRequest::Load {
+                url,
+                replace: false,
+            }
+        })
+    };
     let Some(req) = nav else { return };
     // `target` (do botão, do formulário ou do `<base>`): um quadro da aba ou
     // uma aba nova.
@@ -3830,21 +3684,15 @@ fn form_reset(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     for n in nodes {
         let tag = with(|s| s.doc.tag(n).map(str::to_string));
         if tag.as_deref() == Some("textarea") {
-            let def = with(|s| s.doc.text_content(n));
-            set_attr(rt, n, "value", &def);
+            with(|s| s.doc.set_value(n, None));
         } else if tag.as_deref() == Some("input") {
-            let def = with(|s| {
+            with(|s| {
                 crate::fields::replaced(s, n);
-                s.defaults.remove(&n)
+                s.doc.set_value(n, None);
             });
-            match def {
-                Some(Some(v)) => set_attr(rt, n, "value", &v),
-                Some(None) => remove_attr(rt, n, "value"),
-                None => {}
-            }
             set_on(n, None);
             if with(|s| s.input_files.contains_key(&n)) {
-                put_files(rt, n, Vec::new());
+                put_files(n, Vec::new());
             }
         } else if tag.as_deref() == Some("select") {
             for o in with(|s| options_of(s, n)) {

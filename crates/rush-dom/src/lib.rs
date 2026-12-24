@@ -107,6 +107,9 @@ pub struct ElementData {
     /// Num `<img>` com candidatas, a que vale ([`Document::set_source`]);
     /// sem ela, o `src`.
     pub source: Option<Box<ImgSource>>,
+    /// O que a pessoa digitou (ou o JS pôs em `value`) num campo: daí em
+    /// diante ele não segue mais o atributo ([`Document::set_value`]).
+    pub typed: Option<Box<str>>,
 }
 
 impl ElementData {
@@ -116,6 +119,7 @@ impl ElementData {
             attrs: Vec::new(),
             ns: Ns::Html,
             source: None,
+            typed: None,
         }
     }
 
@@ -125,6 +129,7 @@ impl ElementData {
             attrs: Vec::new(),
             ns,
             source: None,
+            typed: None,
         }
     }
 
@@ -152,6 +157,16 @@ impl ElementData {
             .iter()
             .find(|a| &*a.name == name)
             .map(|a| &*a.value)
+    }
+
+    /// O valor de um campo: o digitado ou o do atributo. Num `<textarea>`
+    /// sem nada digitado (`None`), vale o texto dele.
+    pub fn value(&self) -> Option<&str> {
+        match &self.typed {
+            Some(v) => Some(v),
+            None if &*self.tag == "textarea" => None,
+            None => self.attr("value"),
+        }
     }
 
     pub fn id(&self) -> Option<&str> {
@@ -552,6 +567,18 @@ impl Document {
     pub fn touch(&mut self) {
         self.epoch += 1;
         self.log(Change::Full);
+    }
+
+    /// Troca o valor de um campo sem tocar no atributo. `None` volta a
+    /// seguir o atributo (`form.reset()`).
+    pub fn set_value(&mut self, id: NodeId, value: Option<&str>) {
+        let NodeData::Element(e) = self.data.get_mut(id) else {
+            return;
+        };
+        if e.typed.as_deref() != value {
+            e.typed = value.map(Into::into);
+            self.touch_node(id);
+        }
     }
 
     /// O que um campo mostra mudou sem o documento mudar (cursor, seleção, a

@@ -1584,11 +1584,11 @@ impl WebRuntime {
         let pos = s.carets.get(&f).map_or_else(
             || {
                 let v = if &*el.tag == "textarea" {
-                    el.attr("value")
+                    el.value()
                         .map(str::to_string)
                         .unwrap_or_else(|| page.doc.text_content(f))
                 } else {
-                    el.attr("value").unwrap_or("").to_string()
+                    el.value().unwrap_or("").to_string()
                 };
                 v.chars().count()
             },
@@ -1917,7 +1917,7 @@ impl WebRuntime {
             let first_name = files[0].name.clone();
             let fakepath = format!("C:\\fakepath\\{first_name}");
             with(|s| {
-                s.doc.set_attr(node, "value", &fakepath);
+                s.doc.set_value(node, Some(&fakepath));
                 rush_style::fields::set_files(node, files.len());
                 s.input_files.insert(node, files);
                 s.files_seq += 1;
@@ -2619,7 +2619,6 @@ fn collect_detached(rt: &mut Runtime) {
                 s.carets.remove(id);
                 s.field_scroll.remove(id);
                 s.pointer.forget(*id);
-                s.defaults.remove(id);
                 webgl::forget(s, *id);
             }
             freed += ids.len();
@@ -2824,7 +2823,7 @@ fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) 
                 .trim_end_matches('.')
                 .to_string()
         };
-        let old = e.attr("value").unwrap_or("").to_string();
+        let old = e.value().unwrap_or("").to_string();
         let diff = old != formatted;
         Some((formatted, diff))
     });
@@ -3004,7 +3003,8 @@ fn handle_default_key(
                 let lo = num("min", 0.0);
                 let hi = num("max", 100.0);
                 let step = num("step", 1.0).max(0.0001);
-                let cur = num("value", (lo + hi) / 2.0);
+                let cur = e.value().and_then(|v| v.trim().parse::<f32>().ok());
+                let cur = cur.unwrap_or((lo + hi) / 2.0);
                 let next = if dir < -1e6 {
                     lo
                 } else if dir > 1e6 {

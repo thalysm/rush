@@ -162,6 +162,7 @@ pub(crate) fn context_of(s: &State, id: NodeId) -> ElementData {
             tag: e.tag.clone(),
             ns: e.ns.clone(),
             source: None,
+            typed: None,
             attrs: e
                 .attrs
                 .iter()

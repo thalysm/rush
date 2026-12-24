@@ -1215,8 +1215,10 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         Pseudo::PlaceholderShown => {
             matches!(&*el.tag, "input" | "textarea")
                 && el.attr("placeholder").is_some()
-                && el.attr("value").map_or(true, str::is_empty)
-                && (&*el.tag != "textarea" || doc.text_content(id).is_empty())
+                && match el.value() {
+                    Some(v) => v.is_empty(),
+                    None => &*el.tag != "textarea" || doc.text_content(id).is_empty(),
+                }
         }
         Pseudo::Required(want) => {
             matches!(&*el.tag, "input" | "select" | "textarea")
@@ -1476,7 +1478,7 @@ fn first_strong_rtl(doc: &Document, id: NodeId, el: &ElementData) -> bool {
             .map(|c| c != L)
     };
     if matches!(&*el.tag, "input" | "textarea") {
-        return el.attr("value").and_then(strong).unwrap_or(false);
+        return el.value().and_then(strong).unwrap_or(false);
     }
     // Partes com direção própria e código não contam.
     let mut stack: Vec<NodeId> = doc.children(id).collect();

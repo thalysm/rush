@@ -751,9 +751,6 @@ pub(crate) struct State {
     pub(crate) drafts: Rc<rush_style::fields::Drafts>,
     /// Parte em foco do campo de data em foco.
     pub(crate) date_part: usize,
-    /// O atributo `value` guarda o valor atual; aqui fica o de fábrica dos
-    /// campos já mudados (`None`: não havia atributo).
-    pub(crate) defaults: rush_dom::NodeMap<Option<String>>,
     /// Seletor pedido à janela.
     pub(crate) picker_ask: Option<crate::fields::PickerAsk>,
     pub(crate) select: crate::select::SelectState,
@@ -988,7 +985,6 @@ impl State {
             drag_field: None,
             drafts: Default::default(),
             date_part: 0,
-            defaults: rush_dom::NodeMap::default(),
             picker_ask: None,
             select: Default::default(),
             composing: None,

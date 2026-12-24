@@ -182,7 +182,13 @@
   getter(ElementInternals.prototype, 'states', function () { return internalsOf(this).states; });
   getter(ElementInternals.prototype, 'labels', function () { return N.liveList(internalsOf(this).el, 21); });
   methods(ElementInternals.prototype, {
-    setFormValue: function (v) { var s = internalsOf(this); s.value = v; def(s.el, '__formValue', v); },
+    setFormValue: function (v) {
+      var el = internalsOf(this).el, copy = v == null ? null : v;
+      if (!el.constructor.formAssociated) throw new DOMException("Failed to execute 'setFormValue' on 'ElementInternals': The target element is not a form-associated custom element.", 'NotSupportedError');
+      if (copy instanceof FormData) { copy = new FormData(); def(copy, '_l', v._l.slice()); }
+      else if (copy !== null && !(copy instanceof G.File)) copy = String(copy);
+      def(el, '__formValue', copy);
+    },
     setValidity: function (flags, msg) {
       var s = internalsOf(this);
       s.flags = Object.assign({}, flags); s.validity = null;

@@ -79,6 +79,7 @@ pub fn parse_fragment_in(html: &str, ctx: &ElementData, quirks: bool, opts: Opti
         tag: ctx.tag.clone(),
         ns: ctx.ns.clone(),
         source: None,
+        typed: None,
         attrs: ctx
             .attrs
             .iter()
