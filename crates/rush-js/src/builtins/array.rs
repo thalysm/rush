@@ -632,6 +632,7 @@ fn join_inner(rt: &mut Runtime, o: ObjRef, n: usize, sep: &[u16]) -> Result<Vec<
         if i > 0 {
             out.extend_from_slice(sep);
         }
+        rt.check_str_len(out.len())?;
         let v = get_index(rt, Value::Object(o), i)?;
         if v.is_nullish() {
             continue;
@@ -639,6 +640,7 @@ fn join_inner(rt: &mut Runtime, o: ObjRef, n: usize, sep: &[u16]) -> Result<Vec<
         let s = rt.to_string(v)?;
         out.extend(rt.heap.str(s).units());
     }
+    rt.check_str_len(out.len())?;
     Ok(out)
 }
 
@@ -1088,6 +1090,10 @@ fn flatten_into(
     let Value::Object(so) = src else {
         return Ok(());
     };
+    // `flat(Infinity)` desce uma chamada nativa por nível.
+    if rt.stack_spent() {
+        return Err(rt.range_error("Maximum call stack size exceeded"));
+    }
     let n = length_of(rt, src)?;
     for i in 0..n {
         if !has_index(rt, so, i) {
@@ -1121,6 +1127,9 @@ fn flatten_species(
     let Value::Object(so) = src else {
         return Ok(());
     };
+    if rt.stack_spent() {
+        return Err(rt.range_error("Maximum call stack size exceeded"));
+    }
     let len = length_of(rt, src)?;
     for i in 0..len {
         if !has_index(rt, so, i) {

@@ -593,8 +593,30 @@ pub struct FontFace {
     pub media: Option<Arc<Media>>,
 }
 
+/// Parênteses e blocos um dentro do outro, no máximo. Quem lê CSS desce uma
+/// chamada por nível: sem teto, uma folha torta derruba a página.
+pub(crate) const MAX_PARENS: usize = 64;
+const MAX_BLOCKS: usize = 128;
+
+/// Mais parênteses abertos ao mesmo tempo do que se lê?
+pub(crate) fn too_deep(t: &[Token]) -> bool {
+    let mut depth = 0usize;
+    t.iter().any(|x| {
+        match x {
+            Token::Function(_) | Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > MAX_PARENS
+    })
+}
+
 /// Converte tokens em valores, agrupando funções e descartando espaços.
+/// Funções aninhadas demais: valor inválido (vazio).
 pub fn values_from_tokens(t: &[Token]) -> Vec<Value> {
+    if too_deep(t) {
+        return Vec::new();
+    }
     let mut i = 0;
     convert(t, &mut i, false)
 }
@@ -659,6 +681,8 @@ pub fn parse_stylesheet(src: &str) -> Stylesheet {
         i: 0,
         layers: Vec::new(),
         anon_layers: 0,
+        depth: 0,
+        room: tokens.len().saturating_mul(8).max(1 << 20),
     };
     let ctx = Ctx {
         media: None,
@@ -690,6 +714,11 @@ struct Parser<'a> {
     /// Nomes de camada na ordem em que apareceram pela primeira vez.
     layers: Vec<String>,
     anon_layers: u32,
+    /// Blocos abertos em volta do que se lê ([`MAX_BLOCKS`]).
+    depth: usize,
+    /// Tokens que os seletores aninhados ainda podem gerar: cada nível
+    /// multiplica a lista do pai (`.a, .b { .a, .b { ...`).
+    room: usize,
 }
 
 /// Item de um bloco: declaração (`a: b`) ou bloco aninhado (`x { ... }`).
@@ -1006,6 +1035,16 @@ impl<'a> Parser<'a> {
     }
 
     fn rules(&mut self, sheet: &mut Stylesheet, ctx: &Ctx, nested: bool) {
+        if self.depth >= MAX_BLOCKS {
+            self.block();
+            return;
+        }
+        self.depth += 1;
+        self.rules_in(sheet, ctx, nested);
+        self.depth -= 1;
+    }
+
+    fn rules_in(&mut self, sheet: &mut Stylesheet, ctx: &Ctx, nested: bool) {
         loop {
             while self.t.get(self.i) == Some(&Token::Whitespace) {
                 self.i += 1;
@@ -1139,6 +1178,21 @@ impl<'a> Parser<'a> {
         body: &[Token],
         ctx: &Ctx,
     ) {
+        if self.depth >= MAX_BLOCKS {
+            return;
+        }
+        self.depth += 1;
+        self.style_body_in(sheet, parents, body, ctx);
+        self.depth -= 1;
+    }
+
+    fn style_body_in(
+        &mut self,
+        sheet: &mut Stylesheet,
+        parents: &[Vec<Token>],
+        body: &[Token],
+        ctx: &Ctx,
+    ) {
         let its = items(body);
         let decls: Vec<Declaration> = its
             .iter()
@@ -1199,6 +1253,15 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let children = split_commas(prelude);
+            let size = |l: &[Vec<Token>]| l.iter().map(|x| x.len() + 1).sum::<usize>();
+            let own = children.iter().flatten();
+            let refs = own.filter(|t| **t == Token::Delim('&')).count();
+            let grown = (size(parents).saturating_mul(refs + children.len()))
+                .saturating_add(size(&children).saturating_mul(parents.len()));
+            let Some(room) = self.room.checked_sub(grown) else {
+                continue;
+            };
+            self.room = room;
             let combined: Vec<Vec<Token>> = parents
                 .iter()
                 .flat_map(|p| children.iter().map(move |c| nest(p, c)))
@@ -1467,6 +1530,9 @@ fn property_rule(prelude: &[Token], body: &[Token]) -> Option<PropertyRule> {
 /// `(propriedade: valor)` e `selector()`. Respondemos como o Chrome, menos
 /// onde o motor não tem o recurso (assim a página usa o plano B dela).
 fn supports(prelude: &[Token]) -> bool {
+    if too_deep(prelude) {
+        return false;
+    }
     let t: Vec<&Token> = prelude
         .iter()
         .filter(|t| **t != Token::Whitespace)
@@ -1986,6 +2052,53 @@ mod tests {
         assert_ne!(ping.layer, UNLAYERED);
         assert_eq!(ping.frames.len(), 1, "quadro com seletor inválido some");
         assert_eq!(ping.frames[0].offsets, vec![0.75, 1.0]);
+    }
+
+    /// Aninhar sem fim é erro de sintaxe, não queda; o que vem depois vale.
+    #[test]
+    fn nesting_has_a_limit() {
+        let deep =
+            |open: &str, close: &str| format!("{}{}", open.repeat(20_000), close.repeat(20_000));
+        for css in [
+            deep("@media all{", "}"),
+            deep("@supports (a:b){", "}"),
+            deep("a{", "}"),
+            deep("a{@media all{", "}}"),
+            deep("@layer x{", "}"),
+            format!("{}{{color:red}}", deep(":not(", ")")),
+            format!("{}{{color:red}}", deep(":has(", ")")),
+            format!("@supports {}{{a{{}}}}", deep("(", ")")),
+            format!("@supports selector({}){{a{{}}}}", deep(":is(", ")")),
+            format!("@scope ({}){{a{{}}}}", deep(":is(", ")")),
+            format!("a{{width:{}}}", deep("calc(", ")")),
+            format!("a{{--x:{}}}", deep("(", ")")),
+            format!("@media {}{{a{{}}}}", deep("(", ")")),
+        ] {
+            let s = parse_stylesheet(&format!("{css}\nb{{color:red}}"));
+            let last = s.rules.last().unwrap();
+            assert_eq!(last.selectors[0].to_css(), "b", "{:.20}", css);
+        }
+        parse_declarations(&format!("width: {}", "calc(".repeat(50_000)));
+        // Bem além do que uma folha de verdade usa.
+        let v = parse_value(&format!("{}1px{}", "calc(".repeat(60), ")".repeat(60)));
+        assert_eq!(v.len(), 1);
+    }
+
+    /// `:not(:not(...))` com combinador não dobra o trabalho por nível, nem
+    /// listas aninhadas ocupam a memória toda.
+    #[test]
+    fn nested_lists_do_not_multiply_forever() {
+        let s = format!("{}a b{}", ":not(".repeat(60), ")".repeat(60));
+        assert!(parse_selector(&tokenize(&s)).is_some());
+        let css = format!("{}{}", ".a,.b{color:red;".repeat(40), "}".repeat(40));
+        let s = parse_stylesheet(&css);
+        let n: usize = s.rules.iter().map(|r| r.selectors.len()).sum();
+        assert!(n >= 1 << 10, "{n}");
+        assert!(n <= 1 << 20, "{n}");
+        // Dezenas de regras aninhadas comuns seguem todas.
+        let many = (0..500).map(|i| format!("&:hover .i{i}, .j{i} {{ color: red }}"));
+        let css = format!(".x, .y, .z {{ {} }}", many.collect::<String>());
+        assert_eq!(parse_stylesheet(&css).rules.len(), 500);
     }
 
     #[test]

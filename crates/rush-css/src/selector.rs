@@ -502,6 +502,9 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
 /// Analisa uma lista de seletores separados por vírgula. Seletores inválidos
 /// são descartados individualmente (mais tolerante que a especificação).
 pub fn parse_selector_list(tokens: &[Token]) -> Vec<Selector> {
+    if crate::too_deep(tokens) {
+        return Vec::new();
+    }
     split_commas(tokens).filter_map(parse_selector).collect()
 }
 
@@ -758,9 +761,18 @@ fn compound_list(args: &[Token]) -> Option<Vec<Compound>> {
     Some(out)
 }
 
+/// A lista só com compostos, se nenhum seletor tem combinador (casar é mais
+/// barato). Quem chama lê os argumentos uma vez só: ler de novo a cada nível
+/// dobraria o trabalho de `:not(:not(...))`.
+fn simple(list: Vec<Selector>) -> Result<Vec<Compound>, Vec<Selector>> {
+    if list.iter().any(|s| s.compounds.len() != 1) {
+        return Err(list);
+    }
+    Ok(list.into_iter().flat_map(|s| s.compounds).collect())
+}
+
 fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
     let compounds = compound_list;
-    // Seletores complexos (com combinadores) só quando a forma simples falha.
     // Pseudo-elementos não valem dentro de pseudo-classes.
     let plain = |p: &[Token]| parse_selector(p).filter(|s| s.pseudo_element().is_none());
     let complex = |args: &[Token]| -> Option<Vec<Selector>> {
@@ -772,17 +784,23 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
     let forgiving =
         |args: &[Token]| -> Vec<Selector> { split_commas(args).filter_map(plain).collect() };
     Some(match name {
-        "not" => match compounds(args) {
-            Some(c) => Pseudo::Not(c),
-            None => Pseudo::NotMatches(complex(args)?),
+        "not" => match simple(complex(args)?) {
+            Ok(c) => Pseudo::Not(c),
+            Err(l) => Pseudo::NotMatches(l),
         },
         "host" => Pseudo::Host(Some(compounds(args)?)),
         "host-context" => Pseudo::HostContext(compounds(args)?),
         "where" => Pseudo::Where(forgiving(args)),
-        "is" | "matches" => match compounds(args) {
-            Some(c) => Pseudo::Is(c),
-            None => Pseudo::Matches(forgiving(args)),
-        },
+        "is" | "matches" => {
+            let l = forgiving(args);
+            if l.len() < split_commas(args).count() {
+                return Some(Pseudo::Matches(l));
+            }
+            match simple(l) {
+                Ok(c) => Pseudo::Is(c),
+                Err(l) => Pseudo::Matches(l),
+            }
+        }
         "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
             let args = trim_ws(args);
             // `An+B of S` (só nos `nth-*-child`).

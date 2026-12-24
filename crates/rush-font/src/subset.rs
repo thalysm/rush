@@ -22,6 +22,63 @@ pub struct CharMap {
     format: u16,
 }
 
+/// Percorrer todos os códigos do `cmap` (é o que quem abre a fonte faz) tem um
+/// custo razoável? O tamanho dos grupos vem do arquivo: um byte trocado diz
+/// que um grupo tem quatro bilhões de caracteres, e a página nunca mais
+/// responde. Fonte sem `cmap` passa.
+pub fn cmap_is_sane(sfnt: &[u8], index: u32) -> bool {
+    /// Todo o Unicode, quatro vezes: fontes de verdade repetem a tabela em
+    /// dois ou três formatos.
+    const MAX_CODES: u64 = 0x11_0000 * 4;
+    let Ok(font) = Sfnt::parse_index(sfnt, index) else {
+        return true;
+    };
+    let Some(cmap) = font.table(b"cmap") else {
+        return true;
+    };
+    let mut total = 0u64;
+    for i in 0..be16(cmap, 2).unwrap_or(0) as usize {
+        let Some(off) = be32(cmap, 4 + i * 8 + 4) else {
+            break;
+        };
+        let Some(d) = cmap.get(off as usize..) else {
+            continue;
+        };
+        match be16(d, 0) {
+            Some(4) => {
+                let n = be16(d, 6).unwrap_or(0) as usize / 2;
+                for s in 0..n {
+                    let (Some(end), Some(start)) = (be16(d, 14 + s * 2), be16(d, 16 + (n + s) * 2))
+                    else {
+                        break;
+                    };
+                    total += u64::from(end.saturating_sub(start)) + 1;
+                }
+            }
+            Some(12 | 13) => {
+                let n = be32(d, 12).unwrap_or(0) as usize;
+                for g in 0..n.min(d.len() / 12) {
+                    let (Some(start), Some(end)) = (be32(d, 16 + g * 12), be32(d, 20 + g * 12))
+                    else {
+                        break;
+                    };
+                    if end > 0x10_ffff {
+                        return false;
+                    }
+                    total += u64::from(end.saturating_sub(start)) + 1;
+                }
+            }
+            // As outras não passam de 65.536 códigos.
+            Some(_) => total += 0x1_0000,
+            None => {}
+        }
+        if total > MAX_CODES {
+            return false;
+        }
+    }
+    true
+}
+
 impl CharMap {
     /// Lê o `cmap` de um sfnt e guarda a melhor subtabela Unicode: formato
     /// 12 (todos os planos) se houver, senão formato 4 (BMP).
@@ -303,6 +360,52 @@ mod tests {
 
     fn geist() -> Vec<u8> {
         crate::decode(include_bytes!("../tests/data/geist-latin.woff2")).unwrap()
+    }
+
+    /// Fonte só com um `cmap` de uma subtabela.
+    fn with_cmap(sub: &[u8]) -> Vec<u8> {
+        let mut t = vec![0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12];
+        t.extend_from_slice(sub);
+        let mut f = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        f.extend_from_slice(b"cmap\0\0\0\0");
+        f.extend_from_slice(&28u32.to_be_bytes());
+        f.extend_from_slice(&(t.len() as u32).to_be_bytes());
+        f.extend_from_slice(&t);
+        f
+    }
+
+    #[test]
+    fn character_maps_too_big_to_walk_are_refused() {
+        let groups = |list: &[(u32, u32)]| {
+            let mut d = vec![0, 12, 0, 0];
+            for v in [16 + 12 * list.len() as u32, 0, list.len() as u32] {
+                d.extend_from_slice(&v.to_be_bytes());
+            }
+            for &(a, b) in list {
+                for v in [a, b, 1] {
+                    d.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            with_cmap(&d)
+        };
+        assert!(cmap_is_sane(&geist(), 0));
+        assert!(cmap_is_sane(
+            &groups(&[(32, 126), (0x2_0000, 0x10_ffff)]),
+            0
+        ));
+        assert!(!cmap_is_sane(
+            &groups(&[(32, 126), (0x400, 0xffff_fff0)]),
+            0
+        ));
+        assert!(!cmap_is_sane(&groups(&[(0, 0x10_ffff); 50]), 0));
+        // Formato 4 com segmentos repetidos do começo ao fim do BMP.
+        let n = 8000usize;
+        let mut d = vec![0, 4, 0, 0, 0, 0];
+        d.extend_from_slice(&(n as u16 * 2).to_be_bytes());
+        d.extend_from_slice(&[0; 6]);
+        d.extend(std::iter::repeat(0xff).take(n * 2));
+        d.extend(std::iter::repeat(0).take(2 + n * 6));
+        assert!(!cmap_is_sane(&with_cmap(&d), 0));
     }
 
     #[test]

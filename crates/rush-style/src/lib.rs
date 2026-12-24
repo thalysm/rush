@@ -1008,45 +1008,72 @@ fn nth_index(doc: &Document, nth: &rush_css::Nth, el: &ElementData, id: NodeId) 
     Some(n)
 }
 
+/// Resultado de casar um seletor até um ponto. Quando não casa, diz até onde
+/// não adianta continuar procurando: sem isto, `.q ~ li ~ li b` refazia a
+/// busca nos mesmos irmãos a cada irmão, e o custo crescia ao cubo.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Yes,
+    /// Este elemento não casa; outro pode.
+    No,
+    /// Nem este nem os irmãos anteriores.
+    NoSibling,
+    /// Nem este, nem os irmãos, nem quem está acima.
+    Never,
+}
+
 fn match_from(doc: &Document, sel: &Selector, idx: usize, el: NodeId) -> bool {
+    fit_from(doc, sel, idx, el) == Reach::Yes
+}
+
+fn fit_from(doc: &Document, sel: &Selector, idx: usize, el: NodeId) -> Reach {
     if !match_compound(doc, &sel.compounds[idx], el) {
-        return false;
+        return Reach::No;
     }
     if idx == 0 {
-        return true;
+        return Reach::Yes;
     }
     // Acima do host a folha não enxerga nada.
     if HOST.with(|h| h.get()) == Some(el) {
-        return false;
+        return Reach::Never;
     }
     let next = &sel.compounds[idx - 1];
     match sel.combinators[idx - 1] {
-        Combinator::Child => climb(doc, el, next).is_some_and(|p| match_from(doc, sel, idx - 1, p)),
+        Combinator::Child => match climb(doc, el, next) {
+            Some(p) => match fit_from(doc, sel, idx - 1, p) {
+                // Os irmãos têm o mesmo pai.
+                Reach::No => Reach::NoSibling,
+                f => f,
+            },
+            None => Reach::NoSibling,
+        },
         Combinator::Descendant => {
             let mut cur = climb(doc, el, next);
             while let Some(p) = cur {
-                if match_from(doc, sel, idx - 1, p) {
-                    return true;
+                let f = fit_from(doc, sel, idx - 1, p);
+                if f == Reach::Yes || f == Reach::Never {
+                    return f;
                 }
                 if HOST.with(|h| h.get()) == Some(p) {
                     break;
                 }
                 cur = climb(doc, p, next);
             }
-            false
+            Reach::Never
         }
         Combinator::NextSibling => doc
             .prev_element_sibling(el)
-            .is_some_and(|s| match_from(doc, sel, idx - 1, s)),
+            .map_or(Reach::NoSibling, |s| fit_from(doc, sel, idx - 1, s)),
         Combinator::SubsequentSibling => {
             let mut cur = doc.prev_element_sibling(el);
             while let Some(s) = cur {
-                if match_from(doc, sel, idx - 1, s) {
-                    return true;
+                let f = fit_from(doc, sel, idx - 1, s);
+                if f != Reach::No {
+                    return f;
                 }
                 cur = doc.prev_element_sibling(s);
             }
-            false
+            Reach::NoSibling
         }
     }
 }
@@ -1360,20 +1387,39 @@ impl VarScope {
 
 /// Substitui `var(--x, fallback)` recursivamente. `None` = valor inválido.
 fn substitute(vals: &[Value], vars: &Vars, depth: u8) -> Option<Vec<Value>> {
-    substitute_in(vals, vars, depth, &mut Vec::new()).ok()
+    let mut s = Subst {
+        open: Vec::new(),
+        room: SUBST_MAX,
+    };
+    substitute_in(vals, vars, depth, &mut s).ok()
+}
+
+/// Pedaços que uma declaração pode ter depois de trocar os `var()`. Cada nível
+/// multiplica (`--b: var(--a) var(--a) ...`): sem teto, sete linhas de CSS
+/// ocupam a memória toda. O Chrome para em 2 MB de texto.
+const SUBST_MAX: usize = 1 << 16;
+
+struct Subst {
+    /// Variáveis sendo trocadas (para achar ciclos).
+    open: Vec<Box<str>>,
+    room: usize,
 }
 
 /// Erro de substituição: `Err(None)` é valor inválido; `Err(Some(n))` é um
 /// ciclo que começa na variável `n` (sobe até o `var(n)` que o abriu).
 type SubstResult = Result<Vec<Value>, Option<Box<str>>>;
 
-fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>>) -> SubstResult {
+fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, st: &mut Subst) -> SubstResult {
     if depth > 16 {
         // Fundo demais: desiste de tudo, sem tentar cada reserva no caminho.
         return Err(Some("".into()));
     }
     let mut out = Vec::with_capacity(vals.len());
     for v in vals {
+        let Some(room) = st.room.checked_sub(1) else {
+            return Err(Some("".into()));
+        };
+        st.room = room;
         match v {
             Value::Func(name, args) if &**name == "var" => {
                 let Some(Value::Ident(var)) = args.first() else {
@@ -1381,7 +1427,7 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
                 };
                 // Variável que depende de si mesma (`--x: var(--x, 1rem)`,
                 // como na Wikipédia): o ciclo a deixa inválida.
-                if open.iter().any(|n| **n == **var) {
+                if st.open.iter().any(|n| **n == **var) {
                     return Err(Some(var.clone()));
                 }
                 // `--x: initial` é o valor "garantidamente inválido": vale o
@@ -1391,9 +1437,9 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
                 );
                 let got = match val {
                     Some(val) => {
-                        open.push(var.clone());
-                        let r = substitute_in(val, vars, depth + 1, open);
-                        open.pop();
+                        st.open.push(var.clone());
+                        let r = substitute_in(val, vars, depth + 1, st);
+                        st.open.pop();
                         match r {
                             Ok(x) => Some(x),
                             // O ciclo começa aqui: esta variável é inválida
@@ -1411,7 +1457,7 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
                     Some(x) => out.extend(x),
                     None => {
                         let comma = args.iter().position(|a| *a == Value::Comma).ok_or(None)?;
-                        out.extend(substitute_in(&args[comma + 1..], vars, depth + 1, open)?);
+                        out.extend(substitute_in(&args[comma + 1..], vars, depth + 1, st)?);
                     }
                 }
             }
@@ -1426,13 +1472,13 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
                     out.push(Value::Dim(0.0, "px".into()));
                 } else {
                     let comma = args.iter().position(|a| *a == Value::Comma).ok_or(None)?;
-                    out.extend(substitute_in(&args[comma + 1..], vars, depth + 1, open)?);
+                    out.extend(substitute_in(&args[comma + 1..], vars, depth + 1, st)?);
                 }
             }
             Value::Func(name, args) if has_var(args) => {
                 out.push(Value::Func(
                     name.clone(),
-                    substitute_in(args, vars, depth, open)?,
+                    substitute_in(args, vars, depth, st)?,
                 ));
             }
             other => out.push(other.clone()),
@@ -3671,6 +3717,98 @@ mod tests {
         doc.descendants(NodeId::ROOT)
             .find(|&n| doc.element(n).and_then(|e| e.id()) == Some(id))
             .unwrap()
+    }
+
+    /// Podar a busca não muda quem casa: contra a definição, ao pé da letra,
+    /// em árvores e seletores sorteados.
+    #[test]
+    fn pruned_matching_agrees_with_the_definition() {
+        fn plain(doc: &Document, sel: &Selector, i: usize, el: NodeId) -> bool {
+            if !match_compound(doc, &sel.compounds[i], el) {
+                return false;
+            }
+            if i == 0 {
+                return true;
+            }
+            let ups = std::iter::successors(parent_element(doc, el), |&p| parent_element(doc, p));
+            let left = std::iter::successors(doc.prev_element_sibling(el), |&s| {
+                doc.prev_element_sibling(s)
+            });
+            let from: Vec<NodeId> = match sel.combinators[i - 1] {
+                Combinator::Child => ups.take(1).collect(),
+                Combinator::Descendant => ups.collect(),
+                Combinator::NextSibling => left.take(1).collect(),
+                Combinator::SubsequentSibling => left.collect(),
+            };
+            from.into_iter().any(|e| plain(doc, sel, i - 1, e))
+        }
+        let mut seed = 7u32;
+        let mut pick = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let mut hits = 0;
+        for _ in 0..60 {
+            let mut html = String::new();
+            for _ in 0..40 {
+                match pick(5) {
+                    0 | 1 => html.push_str(&format!(
+                        "<div class={}>",
+                        ["a", "b", "c"][pick(3) as usize]
+                    )),
+                    2 => html.push_str("</div>"),
+                    _ => html.push_str(&format!(
+                        "<i class={}></i>",
+                        ["a", "b", "c"][pick(3) as usize]
+                    )),
+                }
+            }
+            let doc = rush_html::parse(&html);
+            for _ in 0..60 {
+                let mut css = String::from([".a", ".b", ".c"][pick(3) as usize]);
+                for _ in 0..=pick(4) {
+                    css.push_str([" ", " > ", " + ", " ~ "][pick(4) as usize]);
+                    css.push_str([".a", ".b", ".c"][pick(3) as usize]);
+                }
+                let sel = rush_css::parse_selector(&rush_css::tokenize(&css)).unwrap();
+                let last = sel.compounds.len() - 1;
+                for el in doc.descendants(NodeId::ROOT) {
+                    if doc.element(el).is_some() {
+                        let want = plain(&doc, &sel, last, el);
+                        assert_eq!(match_from(&doc, &sel, last, el), want, "{css} em {html}");
+                        hits += u32::from(want);
+                    }
+                }
+            }
+        }
+        assert!(hits > 1000, "{hits}");
+        // Ao cubo, isto levaria minutos.
+        let html = "<li><b></b></li>".repeat(4000);
+        let (doc, _) = styles_for(&format!("<ul>{html}</ul>"), ".q ~ li ~ li b { color: red }");
+        assert!(doc.len() > 8000);
+    }
+
+    /// Variáveis que se multiplicam por dez a cada nível: a declaração é
+    /// inválida, sem ocupar a memória toda.
+    #[test]
+    fn variables_have_a_size_limit() {
+        let mut css = String::from("p { color: red; --v0: 1px 1px; ");
+        for i in 1..12 {
+            let refs = format!("var(--v{}) ", i - 1).repeat(10);
+            css.push_str(&format!("--v{i}: {refs}; "));
+        }
+        css.push_str("margin: var(--v11); padding-left: var(--v1); width: var(--v0) } ");
+        css.push_str("p { --w0: 1px; ");
+        for i in 1..16 {
+            let j = i - 1;
+            css.push_str(&format!("--w{i}: var(--w{j}, var(--w{j})) var(--w{j}); "));
+        }
+        css.push_str("height: var(--w15) }");
+        let (doc, st) = styles_for("<p id=p>x</p>", &css);
+        assert_eq!(
+            st.get(by_id(&doc, "p")).unwrap().color,
+            Color::rgb(255, 0, 0)
+        );
     }
 
     #[test]

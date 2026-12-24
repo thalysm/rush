@@ -879,8 +879,9 @@ fn get_image_data(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = node_arg(rt, args, 0)?;
     let x = num_arg(rt, args, 1)? as i32;
     let y = num_arg(rt, args, 2)? as i32;
-    let w = num_arg(rt, args, 3)?.clamp(1.0, 32768.0) as u32;
-    let h = num_arg(rt, args, 4)?.clamp(1.0, 32768.0) as u32;
+    // (A área já foi conferida em `canvas.js`.)
+    let w = num_arg(rt, args, 3)?.max(1.0) as u32;
+    let h = num_arg(rt, args, 4)?.max(1.0) as u32;
     let px = with(|s| ensure_ctx(s, id).ctx.get_image_data(x, y, w, h));
     Ok(bytes_value(rt, &px))
 }

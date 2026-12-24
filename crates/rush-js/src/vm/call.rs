@@ -320,6 +320,10 @@ impl Runtime {
         let saved_in = std::mem::replace(&mut self.in_native, true);
         let saved_realm = self.cur_realm;
         self.enter_realm(realm);
+        // No nível zero, isto só marca onde a pilha começa.
+        if self.native_depth == 0 {
+            self.stack_spent();
+        }
         self.native_depth += 1;
         let r = if argc <= 8 {
             let mut buf = [Value::Undefined; 8];

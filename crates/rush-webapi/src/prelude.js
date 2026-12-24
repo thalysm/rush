@@ -484,8 +484,15 @@
   function reportException(err) {
     if (errorEvent(err)) N.error('Uncaught ' + errText(err), err);
   }
-  // Dispara `error` na janela; `true` se ninguém cancelou.
+  // Dispara `error` na janela; `true` se ninguém cancelou. O erro de quem
+  // trata um erro só vai para o console (HTML, "in error reporting mode").
+  var reporting = false;
   function errorEvent(err) {
+    if (reporting) return true;
+    reporting = true;
+    try { return fireError(err); } finally { reporting = false; }
+  }
+  function fireError(err) {
     var e, at = null;
     // Onde o erro nasceu: a primeira linha da pilha.
     try { at = err && typeof err.stack === 'string' ? /\(?(\S+?):(\d+):(\d+)\)?$/m.exec(err.stack) : null; } catch (x) { /* `stack` da página */ }

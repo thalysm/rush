@@ -130,7 +130,12 @@ struct Parser<'a> {
     names: Vec<(String, u32)>,
     /// Total de grupos de captura (para decidir `\N` no Anexo B).
     total_groups: u32,
+    /// Grupos e classes abertos ([`MAX_NESTING`]).
+    depth: u32,
 }
+
+/// Grupos um dentro do outro, no máximo.
+const MAX_NESTING: u32 = 1000;
 
 type PResult<T> = Result<T, String>;
 
@@ -155,6 +160,7 @@ pub(crate) fn parse(pattern: &[u16], unicode: bool, vmode: bool) -> PResult<Pars
         n_groups: 0,
         names: Vec::new(),
         total_groups: total,
+        depth: 0,
     };
     let node = p.disjunction()?;
     if p.i < p.s.len() {
@@ -327,7 +333,24 @@ impl Parser<'_> {
         }
     }
 
+    /// Entra num grupo ou classe. O casador e as conferências descem a mesma
+    /// árvore, uma chamada por nível: aninhar sem fim é erro de sintaxe.
+    fn enter(&mut self) -> PResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return Err("Regular expression too large".into());
+        }
+        Ok(())
+    }
+
     fn disjunction(&mut self) -> PResult<Node> {
+        self.enter()?;
+        let r = self.disjunction_in();
+        self.depth -= 1;
+        r
+    }
+
+    fn disjunction_in(&mut self) -> PResult<Node> {
         let mut alts = vec![self.alternative()?];
         while self.eat('|') {
             alts.push(self.alternative()?);
@@ -963,7 +986,9 @@ impl Parser<'_> {
     /// Conteúdo de `[...]` no modo `v`, com o `^` opcional.
     fn class_v_nested(&mut self) -> PResult<VSet> {
         let negated = self.eat('^');
+        self.enter()?;
         let v = self.class_v()?;
+        self.depth -= 1;
         if !negated {
             return Ok(v);
         }

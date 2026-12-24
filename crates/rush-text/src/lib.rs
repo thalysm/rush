@@ -52,6 +52,9 @@ const ADVANCE_CACHE_MAX: usize = 16384;
 const CHAIN_CACHE_MAX: usize = 512;
 /// Instâncias de uma mesma fonte variável (pesos × tamanhos ópticos × variações).
 const MAX_INSTANCES: usize = 8;
+/// Caracteres moldados de uma vez. Um acento procura para trás a letra que o
+/// carrega: cem mil acentos seguidos custariam o quadrado disso.
+const SHAPE_RUN_MAX: usize = 1024;
 /// Escopo que enxerga as fontes de todos os donos.
 const ALL_OWNERS: u64 = u64::MAX;
 
@@ -439,6 +442,9 @@ fn color_font(bytes: &[u8]) -> Option<Rc<ColorFont>> {
 /// `cmap`; com `load_substitutions` carrega também os destinos do `GSUB`
 /// (ligaduras, `tnum`...), que a moldagem pode produzir.
 fn parse_font(bytes: &[u8]) -> Option<Font> {
+    if !rush_font::cmap_is_sane(bytes, 0) {
+        return None;
+    }
     let settings = FontSettings {
         load_substitutions: true,
         ..FontSettings::default()
@@ -1093,6 +1099,7 @@ impl Registry {
                 };
                 let mut j = i + 1;
                 while j < re
+                    && j - i < SHAPE_RUN_MAX
                     && res[j]
                         .is_some_and(|r| r.face == r0.face && r.px == r0.px && r.synth == r0.synth)
                 {
@@ -1981,6 +1988,20 @@ mod tests {
         let inst = rush_font::instance(&sfnt, &[(*b"wght", 700.0)]).unwrap();
         let b = parse_font(&inst).unwrap();
         assert!(b.metrics('A', 100.0).advance_width > f.metrics('A', 100.0).advance_width);
+    }
+
+    /// Uma palavra só de acentos (ou de juntadores) não trava a página.
+    #[test]
+    fn a_word_of_marks_is_shaped_in_time() {
+        let fonts = with_geist();
+        let s = spec(&["Geist"], 400);
+        let t0 = std::time::Instant::now();
+        for c in ["\u{301}", "\u{200D}", "a\u{301}\u{323}"] {
+            glyphs(&fonts, &c.repeat(100_000), &s);
+        }
+        let t = t0.elapsed();
+        assert!(t.as_secs() < 20, "{t:?}");
+        assert_eq!(glyphs(&fonts, &"a".repeat(5000), &s).len(), 5000);
     }
 
     #[test]

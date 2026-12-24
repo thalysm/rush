@@ -2379,7 +2379,15 @@ pub(crate) fn report_error(rt: &mut Runtime, e: &JsError) {
             s.stats.errors.push(msg);
         }
     });
-    dom::call_hook(rt, "errorEvent", &[e.value]);
+    // Um erro no próprio aviso (sem pilha para chamar a página, por exemplo)
+    // só vai para o console: avisar de novo não teria fim.
+    thread_local! {
+        static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !REPORTING.with(|r| r.replace(true)) {
+        dom::call_hook(rt, "errorEvent", &[e.value]);
+        REPORTING.with(|r| r.set(false));
+    }
 }
 
 fn set_mods(rt: &mut Runtime, init: Value, m: Modifiers) {

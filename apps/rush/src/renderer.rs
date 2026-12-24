@@ -1908,10 +1908,15 @@ impl Renderer {
         let loader = self.loader.clone();
         let platform = self.platform.clone();
         let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new().name("rush-load".into()).spawn({
-            let url = url.clone();
-            move || load(nav, url, error, loader, &platform, tx, plan)
-        });
+        let spawned = std::thread::Builder::new()
+            .name("rush-load".into())
+            // Estilo e layout descem a árvore da página; os 2 MB de costume
+            // não chegam para uma árvore funda.
+            .stack_size(16 << 20)
+            .spawn({
+                let url = url.clone();
+                move || load(nav, url, error, loader, &platform, tx, plan)
+            });
         if spawned.is_err() {
             eprintln!("rush --renderer: não foi possível criar a thread de carga");
         }

@@ -1044,7 +1044,7 @@
   })(G.HTMLSelectElement.prototype);
   // `select.options` é também um editor da lista.
   (function () {
-    var OP = G.HTMLOptionsCollection.prototype;
+    var OP = G.HTMLOptionsCollection.prototype, elRemove = G.Element.prototype.remove;
     methods(OP, {
       add: function (el, before) { this.__root.add(el, before); },
       remove: function (i) { this.__root.remove(i); }
@@ -1052,9 +1052,13 @@
     getter(OP, 'selectedIndex', function () { return this.__root.selectedIndex; }, function (v) { this.__root.selectedIndex = v; });
     getter(OP, 'length', Object.getOwnPropertyDescriptor(G.HTMLCollection.prototype, 'length').get, function (n) {
       n = n >>> 0;
-      var s = this.__root;
-      while (this.length > n) s.remove(this.length - 1);
-      while (this.length < n) s.appendChild(s.ownerDocument.createElement('option'));
+      var s = this.__root, have = this.length;
+      if (n < have) { Array.prototype.slice.call(this, n).forEach(function (o) { elRemove.call(o); }); return; }
+      // O mesmo teto do Chrome; de uma vez, porque cada inserção refaz a lista.
+      if (n > 100000) return;
+      var d = s.ownerDocument, f = d.createDocumentFragment();
+      for (; have < n; have++) f.appendChild(d.createElement('option'));
+      s.appendChild(f);
     });
     getter(G.RadioNodeList.prototype, 'value', function () {
       for (var i = 0; i < this.length; i++) if (this[i].type === 'radio' && this[i].checked) return this[i].value;

@@ -2182,6 +2182,34 @@ pub(crate) fn num_arg(rt: &mut Runtime, args: &[Value], i: usize) -> Result<f64,
     rt.to_f64(arg(args, i)).map_err(|e| e.value)
 }
 
+/// Argumento `unsigned long` da Web IDL: `Infinity` e `NaN` valem 0, e `-1` é
+/// o maior número (com ele se diz "até o fim").
+fn u32_arg(rt: &mut Runtime, args: &[Value], i: usize) -> Result<usize, Value> {
+    let n = num_arg(rt, args, i)?;
+    Ok(if n.is_finite() {
+        n.trunc().rem_euclid(4_294_967_296.0) as u32 as usize
+    } else {
+        0
+    })
+}
+
+/// O trecho `[off, off + count)` de um texto de `len` unidades.
+fn data_range(
+    rt: &mut Runtime,
+    len: usize,
+    off: usize,
+    count: usize,
+) -> Result<std::ops::Range<usize>, Value> {
+    if off > len {
+        return Err(dom_err(
+            rt,
+            "IndexSizeError",
+            "The offset is larger than the data length.",
+        ));
+    }
+    Ok(off..off.saturating_add(count).min(len))
+}
+
 fn append_data(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let add = str_arg(rt, args, 0)?;
@@ -2194,20 +2222,12 @@ fn append_data(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 fn replace_data_impl(
     rt: &mut Runtime,
     id: NodeId,
-    off: f64,
-    count: f64,
+    off: usize,
+    count: usize,
     data: &str,
 ) -> Result<(), Value> {
     let mut u = char_units(rt, id);
-    let off = off.max(0.0) as usize;
-    if off > u.len() {
-        return Err(dom_err(
-            rt,
-            "IndexSizeError",
-            "The offset is larger than the data length.",
-        ));
-    }
-    let end = (off + count.max(0.0) as usize).min(u.len());
+    let end = data_range(rt, u.len(), off, count)?.end;
     u.splice(off..end, data.encode_utf16());
     with(|s| {
         let len = data.encode_utf16().count() as u32;
@@ -2219,24 +2239,24 @@ fn replace_data_impl(
 
 fn insert_data(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let off = num_arg(rt, args, 0)?;
+    let off = u32_arg(rt, args, 0)?;
     let d = str_arg(rt, args, 1)?;
-    replace_data_impl(rt, id, off, 0.0, &d)?;
+    replace_data_impl(rt, id, off, 0, &d)?;
     Ok(Value::Undefined)
 }
 
 fn delete_data(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let off = num_arg(rt, args, 0)?;
-    let c = num_arg(rt, args, 1)?;
+    let off = u32_arg(rt, args, 0)?;
+    let c = u32_arg(rt, args, 1)?;
     replace_data_impl(rt, id, off, c, "")?;
     Ok(Value::Undefined)
 }
 
 fn replace_data(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let off = num_arg(rt, args, 0)?;
-    let c = num_arg(rt, args, 1)?;
+    let off = u32_arg(rt, args, 0)?;
+    let c = u32_arg(rt, args, 1)?;
     let d = str_arg(rt, args, 2)?;
     replace_data_impl(rt, id, off, c, &d)?;
     Ok(Value::Undefined)
@@ -2244,25 +2264,18 @@ fn replace_data(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 
 fn substring_data(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let off = num_arg(rt, args, 0)?.max(0.0) as usize;
-    let c = num_arg(rt, args, 1)?.max(0.0) as usize;
+    let off = u32_arg(rt, args, 0)?;
+    let c = u32_arg(rt, args, 1)?;
     let u = char_units(rt, id);
-    let off = off.min(u.len());
-    let end = (off + c).min(u.len());
-    Ok(E::string_from_units(rt, u[off..end].to_vec()))
+    let r = data_range(rt, u.len(), off, c)?;
+    Ok(E::string_from_units(rt, u[r].to_vec()))
 }
 
 fn split_text(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let off = num_arg(rt, args, 0)?.max(0.0) as usize;
+    let off = u32_arg(rt, args, 0)?;
     let u = char_units(rt, id);
-    if off > u.len() {
-        return Err(dom_err(
-            rt,
-            "IndexSizeError",
-            "The offset is larger than the data length.",
-        ));
-    }
+    data_range(rt, u.len(), off, 0)?;
     let tail = String::from_utf16_lossy(&u[off..]);
     set_units(id, &u[..off]);
     let new = with(|s| s.doc.create(NodeData::Text(tail)));
