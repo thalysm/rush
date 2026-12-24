@@ -20,7 +20,9 @@
 //! Flex, grid, tabelas, colunas de texto e o contexto inline moram em módulos
 //! próprios.
 
+mod canvas;
 mod control;
+mod decoration;
 pub mod find;
 mod flex;
 mod grid;
@@ -28,16 +30,19 @@ mod inline;
 mod intrinsic;
 mod multicol;
 pub mod pins;
-pub mod probe;
 pub mod selection;
+pub mod snap;
+pub mod sticky;
 mod table;
 
 pub use control::{field_geom, FieldDate, FieldGeom, FieldRow, FieldText};
+pub use grid::{GridLines, Grids};
 pub use selection::{
     collect_text_runs, document_runs, extract_selected_text, hit_test_text, hit_test_text_strict,
     select_all_range, selection_rects, word_range_at, Origin, TextPiece, TextPos, TextRun,
     TextSource,
 };
+pub use sticky::StickyBox;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -53,7 +58,7 @@ use rush_gfx::{
 use rush_style::{
     Align, BgBox, BgImage, BgPos, BgSize, Clear, ClipPath, ComputedStyle, Display, Fit, Float,
     GradSpec, Justify, Len, ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles,
-    TextAlign, TextTransform, VAlign, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP,
+    TextAlign, TextTransform, VAlign, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, OVERLINE, RIGHT, TOP,
     UNDERLINE,
 };
 
@@ -161,34 +166,9 @@ pub struct LinkArea {
     pub node: Option<NodeId>,
     pub href: Box<str>,
     pub new_tab: bool,
-}
-
-/// Elemento `position: sticky`: acompanha a rolagem dentro de `bounds`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StickyBox {
-    pub node: NodeId,
-    /// Border box natural (no fluxo, antes do deslocamento sticky).
-    pub rect: Rect,
-    /// Bloco contêiner que limita o movimento do elemento.
-    pub bounds: Rect,
-    /// `[top, right, bottom, left]` resolvidos em px.
-    pub inset: [Option<f32>; 4],
-    /// Contêiner com `overflow: auto/scroll` que o contém (`None` = janela).
-    pub scroll_parent: Option<NodeId>,
-    /// Um `position: fixed` com conteúdo da página por cima: fica na lista da
-    /// página e acompanha a rolagem inteira.
-    pub pin: bool,
-}
-
-impl StickyBox {
-    /// [`Layer::owner`] da camada que o deslocamento move.
-    pub fn owner(&self) -> u32 {
-        if self.pin {
-            pins::owner(self.node)
-        } else {
-            self.node.0 + 1
-        }
-    }
+    /// Até onde vai o conteúdo de `node`, que passa da caixa dele (sai do
+    /// layout em [`LayoutTree::spills`]).
+    pub spill: bool,
 }
 
 /// Caixa com `overflow: auto` ou `scroll` cujo conteúdo excede a caixa.
@@ -222,12 +202,19 @@ pub struct LayoutTree {
     /// O fundo que o documento pediu, antes de cair no branco: translúcido
     /// (ou transparente) num `<iframe>`, deixa ver a página de fora.
     pub canvas: Color,
+    /// Área que posiciona as imagens de fundo da tela.
+    pub canvas_area: Rect,
     /// Itens cuja cor o motor troca sem layout (`ComputedStyle::paint_tag`).
     pub tags: Vec<PaintTag>,
     pub sticky: Vec<StickyBox>,
     pub scrolls: Vec<ScrollBox>,
     /// Origem no documento de cada texto pintado.
     pub texts: Vec<TextSource>,
+    /// Da ponta da caixa de um elemento até onde vão as linhas dele, quando
+    /// passam dela (mesmo cortadas por reticências ou `line-clamp`).
+    pub spills: Vec<(NodeId, Rect)>,
+    /// Trilhas usadas pelas grades (pode ter nós que já saíram).
+    pub grids: Grids,
 }
 
 /// Chave de reutilização de uma subárvore de bloco.
@@ -277,6 +264,8 @@ struct BoxOut {
 pub struct LayoutCache {
     widths: rush_dom::NodeMap<(f32, f32)>,
     blocks: rush_dom::NodeMap<CachedBlock>,
+    /// Quem sai de `blocks` mantém as trilhas do layout em que entrou.
+    grids: Grids,
 }
 
 impl LayoutCache {
@@ -388,6 +377,9 @@ pub enum TagProp {
     Svg(NodeId),
     /// `box-shadow` (índice da sombra na lista do elemento).
     BoxShadow(usize),
+    /// Uma camada do fundo com `background-attachment: fixed`, à espera dos
+    /// ladrilhos (não sai do layout; ver [`canvas`]).
+    FixedBg(u8),
 }
 
 /// Item da display list cuja cor segue uma propriedade de um elemento.
@@ -410,6 +402,7 @@ impl LinkArea {
             node: Some(node),
             href: Box::default(),
             new_tab: false,
+            spill: false,
         }
     }
 }
@@ -534,6 +527,10 @@ pub fn layout_with_cache(
         Some(c) => (std::mem::take(&mut c.widths), std::mem::take(&mut c.blocks)),
         None => (rush_dom::NodeMap::default(), rush_dom::NodeMap::default()),
     };
+    let grids = cache
+        .as_deref_mut()
+        .map(|c| std::mem::take(&mut c.grids))
+        .unwrap_or_default();
     let mut l = Lay {
         doc,
         st: styles,
@@ -571,22 +568,26 @@ pub fn layout_with_cache(
         order: tree_order(doc),
         frames,
         box_scrolls,
-        sticky_pend: Vec::new(),
+        canvas_from: None,
         scroll_stack: Vec::new(),
         sticky_out: Vec::new(),
         scrolls_out: Vec::new(),
         base_acc: None,
+        line_ext: [f32::MIN; 2],
         out: BoxOut::default(),
         volatile: 0,
         kept: 0,
         root_content: (0.0, 0.0),
         subgrids: Default::default(),
+        row_subgrids: Default::default(),
+        grids,
         break_log: None,
     };
     let t0 = std::time::Instant::now();
     let mut background = Color::WHITE;
     let mut canvas = Color::TRANSPARENT;
     let mut height = 0.0;
+    let mut root = Rect::default();
     if let Some(html) = doc.document_element() {
         if let Some(s) = l.style(html) {
             // O papel por baixo da página, no `color-scheme` da raiz.
@@ -596,20 +597,16 @@ pub fn layout_with_cache(
                 Color::WHITE
             };
             background = base;
-            let body_bg = doc.body().and_then(|b| l.style(b)).map(|b| b.background);
-            if !s.background.is_transparent() {
-                background = s.background;
-            } else if let Some(bg) = body_bg.filter(|c| !c.is_transparent()) {
-                background = bg;
-            }
-            if !s.background.is_transparent() || body_bg.is_some_and(|c| !c.is_transparent()) {
-                canvas = background;
-            }
-            if background.a < 255 {
-                background = base;
+            l.canvas_from = l.canvas_source(html);
+            if let Some(from) = l.canvas_from.and_then(|n| l.style(n)) {
+                if !from.background.is_transparent() {
+                    canvas = from.background;
+                    background = canvas.over(base);
+                }
             }
             if s.display != Display::None {
                 height = l.block(html, 0.0, 0.0, viewport_w);
+                root = l.out.rect;
                 l.root_content.1 = l.root_content.1.max(l.out.content_h);
                 // Absolutos sem ancestral posicionado e fixos: bloco contêiner inicial.
                 for _ in 0..8 {
@@ -650,16 +647,8 @@ pub fn layout_with_cache(
     }
     let page_h = height.max(viewport_h);
     let page_bounds = Rect::new(0.0, 0.0, scroll_width, page_h);
-    for p in l.sticky_pend.drain(..) {
-        l.sticky_out.push(StickyBox {
-            node: p.node,
-            rect: p.rect,
-            bounds: page_bounds,
-            inset: p.inset,
-            scroll_parent: p.scroll_parent,
-            pin: false,
-        });
-    }
+    let canvas_area = l.paint_canvas(root, page_bounds);
+    l.close_sticky(0, page_bounds);
     if std::env::var_os("RUSH_LAYOUT_STATS").is_some_and(|v| v != "0") {
         let s = &l.stats;
         eprintln!(
@@ -683,9 +672,19 @@ pub fn layout_with_cache(
         }
         c.widths = widths;
         c.blocks = blocks_c;
+        c.grids = l.grids.clone();
     }
-    let links = std::mem::take(&mut l.links);
-    let mut sticky = std::mem::take(&mut l.sticky_out);
+    let mut links = std::mem::take(&mut l.links);
+    let mut spills = Vec::new();
+    links.retain(|l| {
+        if let Some(n) = l.node.filter(|_| l.spill) {
+            spills.push((n, l.rect));
+        }
+        !l.spill
+    });
+    let grids = std::mem::take(&mut l.grids);
+    let mut sticky = l.take_sticky();
+    l.pin_backgrounds(&mut sticky);
     let scrolls = std::mem::take(&mut l.scrolls_out);
     let (items, fixed, tags, texts) = l.finish(&mut sticky, page_h);
     let mut tree = LayoutTree {
@@ -697,13 +696,16 @@ pub fn layout_with_cache(
         scroll_width,
         background,
         canvas,
+        canvas_area,
         tags,
         sticky,
         scrolls,
         texts,
+        spills,
+        grids,
     };
     if view_scroll[0] != 0.0 || view_scroll[1] != 0.0 {
-        apply_sticky(
+        sticky::apply(
             &mut tree,
             Rect::new(view_scroll[0], view_scroll[1], viewport_w, viewport_h),
         );
@@ -734,73 +736,6 @@ fn with_counters(doc: &Document, styles: &Styles, first: usize) -> rush_dom::Nod
         }
     }
     out
-}
-
-/// Deslocamento `(dx, dy)` de um elemento `sticky` dada a área visível `view`
-/// e as caixas roláveis `scrolls`.
-pub fn sticky_offset(sb: &StickyBox, view: Rect, scrolls: &[ScrollBox]) -> (f32, f32) {
-    if sb.pin {
-        return (view.x, view.y);
-    }
-    let port = sb
-        .scroll_parent
-        .and_then(|id| scrolls.iter().find(|s| s.node == id))
-        .map_or(view, |sc| {
-            Rect::new(
-                sc.rect.x + sc.scroll[0],
-                sc.rect.y + sc.scroll[1],
-                sc.rect.w,
-                sc.rect.h,
-            )
-        });
-    let dx = match (sb.inset[LEFT], sb.inset[RIGHT]) {
-        (Some(l), _) if sb.rect.x < port.x + l => {
-            let max_move = (sb.bounds.right() - sb.rect.w - sb.rect.x).max(0.0);
-            (port.x + l - sb.rect.x).min(max_move)
-        }
-        (_, Some(r)) if sb.rect.right() > port.right() - r => {
-            let min_move = (sb.bounds.x - sb.rect.x).min(0.0);
-            (port.right() - r - sb.rect.w - sb.rect.x).max(min_move)
-        }
-        _ => 0.0,
-    };
-    let dy = match (sb.inset[TOP], sb.inset[BOTTOM]) {
-        (Some(t), _) if sb.rect.y < port.y + t => {
-            let max_move = (sb.bounds.bottom() - sb.rect.h - sb.rect.y).max(0.0);
-            (port.y + t - sb.rect.y).min(max_move)
-        }
-        (_, Some(b)) if sb.rect.bottom() > port.bottom() - b => {
-            let min_move = (sb.bounds.y - sb.rect.y).min(0.0);
-            (port.bottom() - b - sb.rect.h - sb.rect.y).max(min_move)
-        }
-        _ => 0.0,
-    };
-    (dx, dy)
-}
-
-fn apply_sticky(tree: &mut LayoutTree, view: Rect) {
-    if tree.sticky.is_empty() {
-        return;
-    }
-    let scrolls = tree.scrolls.clone();
-    for sb in &tree.sticky {
-        let (dx, dy) = sticky_offset(sb, view, &scrolls);
-        if dx == 0.0 && dy == 0.0 {
-            continue;
-        }
-        let owner = sb.owner();
-        for it in &mut tree.items {
-            if let DisplayItem::PushLayer(l) = it {
-                if l.owner == owner {
-                    let t = Affine::translate(dx, dy);
-                    l.transform = Some(match l.transform {
-                        Some(m) => t.then(&m),
-                        None => t,
-                    });
-                }
-            }
-        }
-    }
 }
 
 // ------------------------------------------------------------------ tipos
@@ -1048,8 +983,9 @@ fn dissolve_plain(items: &mut [It], nodes: &mut [LNode], dead: &mut [bool]) {
     let mut gone = vec![false; n + 1];
     for id in 1..=n {
         let l = &mut nodes[id - 1].l;
-        if l.round_clip.is_some() && !touched[id] {
-            // Nada chega aos cantos: o recorte retangular basta.
+        if l.round_clip.is_some() && !touched[id] && !pins::holds(l.owner) {
+            // Nada chega aos cantos: o recorte retangular basta. (O que
+            // acompanha a janela chega a eles quando a página rola.)
             l.round_clip = None;
         }
         gone[id] = !dead[id] && l.is_plain() && !blend_kid[id];
@@ -1302,12 +1238,16 @@ struct Lay<'a> {
     numbers: RefCell<rush_dom::NodeMap<i64>>,
     frames: Option<&'a Frames>,
     box_scrolls: &'a rush_dom::NodeMap<[f32; 2]>,
-    sticky_pend: Vec<PendingSticky>,
-    scroll_stack: Vec<NodeId>,
-    sticky_out: Vec<StickyBox>,
+    /// Quem deu o fundo à tela (`<html>` ou `<body>`): não o pinta de novo.
+    canvas_from: Option<NodeId>,
+    /// Contêineres de rolagem abertos em volta do que se diagrama.
+    scroll_stack: Vec<sticky::Scroller>,
+    sticky_out: Vec<sticky::Draft>,
     scrolls_out: Vec<ScrollBox>,
     /// Primeira e última linhas de base do bloco em construção (na página).
     base_acc: Option<(f32, f32)>,
+    /// Até onde vão (direita e embaixo) as linhas do bloco atual, inteiras.
+    line_ext: [f32; 2],
     /// Resultado do último bloco diagramado.
     out: BoxOut,
     /// Elementos com `counter()` dentro: o número muda com o que vem antes
@@ -1323,15 +1263,10 @@ struct Lay<'a> {
     root_content: (f32, f32),
     /// Trilhas do grid pai para os itens com `subgrid`: (larguras, espaço).
     subgrids: rush_dom::NodeMap<(Vec<f32>, f32)>,
+    row_subgrids: rush_dom::NodeMap<grid::Sub>,
+    grids: Grids,
     /// Trechos indivisíveis do fluxo em colunas em construção.
     break_log: Option<Vec<(f32, f32)>>,
-}
-
-struct PendingSticky {
-    node: NodeId,
-    rect: Rect,
-    inset: [Option<f32>; 4],
-    scroll_parent: Option<NodeId>,
 }
 
 /// Caixa de margem de um `float` já posicionado.
@@ -1590,7 +1525,7 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
     if pos[n - 1].is_none() {
         pos[n - 1] = Some(if n == 1 { 0.0 } else { 1.0 });
     }
-    let mut last = 0.0f32;
+    let mut last = f32::NEG_INFINITY;
     for p in pos.iter_mut().flatten() {
         *p = p.max(last);
         last = *p;
@@ -1621,7 +1556,29 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
     if stops.len() == 1 {
         stops.push((stops[0].0, 1.0));
     }
-    Some(Gradient { kind, stops })
+    let mut g = Gradient {
+        kind,
+        stops,
+        repeating: g.repeating,
+    };
+    let (from, period) = g.period();
+    let radial = matches!(g.kind, GradientKind::Radial { .. });
+    if g.repeating && period * line < 0.01 {
+        // Sem comprimento para repetir: a cor da última parada.
+        let c = g.stops[g.stops.len() - 1].0;
+        g.stops = vec![(c, 0.0), (c, 1.0)];
+        g.repeating = false;
+    } else if g.repeating && from <= 0.0 && from + period >= 1.0 && !radial {
+        // Uma volta só cobre a linha toda (o raio pode acabar antes do canto).
+        g.repeating = false;
+    }
+    if !g.repeating && from < 0.0 {
+        // Paradas antes do começo: a linha começa na cor que há em 0.
+        let c = g.at(0.0);
+        g.stops.retain(|s| s.1 > 0.0);
+        g.stops.insert(0, (c, 0.0));
+    }
+    Some(g)
 }
 
 /// Sombras de `box-shadow` de uma caixa: (externas, internas), já na ordem
@@ -1844,6 +1801,20 @@ fn static_align(s: &ComputedStyle, cs: &ComputedStyle) -> [f32; 2] {
     }
 }
 
+/// As caixas de padding e de conteúdo de uma caixa de borda `rect`.
+fn inner_boxes(s: &ComputedStyle, rect: Rect) -> (Rect, Rect) {
+    let inset = |r: Rect, v: [f32; 4]| {
+        Rect::new(
+            r.x + v[LEFT],
+            r.y + v[TOP],
+            (r.w - v[LEFT] - v[RIGHT]).max(0.0),
+            (r.h - v[TOP] - v[BOTTOM]).max(0.0),
+        )
+    };
+    let pad = inset(rect, s.border_width);
+    (pad, inset(pad, s.padding.map(|p| p.or_zero(rect.w))))
+}
+
 /// `background-size` efetivo de uma imagem: sem medidas próprias, `auto` vale
 /// `contain`.
 fn image_size(pic: &Picture, size: BgSize) -> BgSize {
@@ -1853,24 +1824,11 @@ fn image_size(pic: &Picture, size: BgSize) -> BgSize {
     }
 }
 
-/// Ladrilhos de uma camada de fundo / máscara que tocam `r` (com
-/// `background-size`, `-position` e `-repeat`), no máximo `cap`.
-fn bg_tiles(
-    natural: Option<(f32, f32)>,
-    r: Rect,
-    size: BgSize,
-    pos: [BgPos; 2],
-    repeat: [bool; 2],
-    cap: usize,
-    slack: bool,
-) -> Vec<Rect> {
-    bg_tiles_in(natural, r, r, size, pos, repeat, cap, slack)
-}
-
-/// Como [`bg_tiles`], posicionando em `r` (`background-origin`) e cobrindo
-/// `cover` (`background-clip`).
+/// Ladrilhos de uma camada de fundo ou máscara posicionada em `r`
+/// (`background-origin`) que tocam `cover` (`background-clip`), no máximo
+/// `cap`.
 #[allow(clippy::too_many_arguments)]
-fn bg_tiles_in(
+fn bg_tiles(
     natural: Option<(f32, f32)>,
     r: Rect,
     cover: Rect,
@@ -1988,8 +1946,10 @@ impl<'a> Lay<'a> {
         }
         let s_end = to.sticky.min(self.sticky_out.len());
         for s in &mut self.sticky_out[from.sticky.min(s_end)..s_end] {
-            s.rect = s.rect.translate(dx, dy);
-            s.bounds = s.bounds.translate(dx, dy);
+            let b = &mut s.b;
+            b.rect = b.rect.translate(dx, dy);
+            b.bounds = b.bounds.translate(dx, dy);
+            b.port = b.port.map(|p| p.translate(dx, dy));
         }
         let sc_end = to.scrolls.min(self.scrolls_out.len());
         for sc in &mut self.scrolls_out[from.scrolls.min(sc_end)..sc_end] {
@@ -2596,7 +2556,8 @@ impl<'a> Lay<'a> {
             && (bfc || !self.floats_below(y))
             && !s.has_transform()
             && !s.will_animate
-            && !s.grid_cols.as_ref().is_some_and(|g| g.subgrid);
+            && !s.grid_cols.as_ref().is_some_and(|g| g.subgrid)
+            && !s.grid_rows.as_ref().is_some_and(|g| g.subgrid);
         let bkey = BlockKey {
             cb_w: cb_w.to_bits(),
             cb_h: self.cb_h.map(f32::to_bits),
@@ -2661,6 +2622,7 @@ impl<'a> Lay<'a> {
         let entry_kept = self.kept;
         let outer_asked = self.asked.replace(f32::INFINITY);
         let outer_base = self.base_acc.take();
+        let outer_ext = std::mem::replace(&mut self.line_ext, [f32::MIN; 2]);
         let (saved, box_key) = self.enter(node, s);
         let parent_cb_h = self.cb_h;
         let replaced = self.is_replaced(node);
@@ -2803,7 +2765,6 @@ impl<'a> Lay<'a> {
             }
         }
         let content_mark = self.mark();
-        let sticky_pend_mark = self.sticky_pend.len();
         let is_canvas = matches!(self.doc.tag(node), Some("html") | Some("body"));
         let is_scroller = !is_canvas
             && !replaced
@@ -2811,8 +2772,14 @@ impl<'a> Lay<'a> {
             // `overflow` não rola tabelas.
             && !table
             && (s.overflow_scroll[0] || s.overflow_scroll[1]);
-        if is_scroller {
-            self.scroll_stack.push(node);
+        // `hidden` também é contêiner de rolagem (`clip` não): o sticky de
+        // dentro se prende a ele, não à janela.
+        let is_port = is_scroller
+            || (!is_canvas && !replaced && control.is_none() && !table && s.scroll_container());
+        if is_port {
+            let h = hd.def.or(Some(hd.max).filter(|h| h.is_finite()));
+            let size = [Some(hz.w + hz.pl + hz.pr), h.map(|h| h + pt + pb)];
+            self.scroll_stack.push((node, size));
         }
         // `overflow` com cantos arredondados: o conteúdo vai numa camada com
         // recorte arredondado (desfeita em `finish` se nada chegar aos cantos).
@@ -2850,9 +2817,18 @@ impl<'a> Lay<'a> {
         } else {
             let asked = self.asked.get();
             let outer = bfc.then(|| std::mem::take(&mut self.floats));
+            // Altura vinda da proporção: é o mínimo, o conteúdo a faz crescer.
+            let room = match hd.def {
+                Some(h) if grows => HDef {
+                    def: None,
+                    min: h,
+                    ..hd
+                },
+                _ => hd,
+            };
             let mut h = match s.display {
-                d if d.is_flex() => self.flex(node, s, cx, cy, hz.w, hd),
-                d if d.is_grid() => self.grid(node, s, cx, cy, hz.w, hd),
+                d if d.is_flex() => self.flex(node, s, cx, cy, hz.w, room),
+                d if d.is_grid() => self.grid(node, s, cx, cy, hz.w, room),
                 _ if table => self.table(node, s, &table_cols, cx, cy, hz.w, hd),
                 _ => match columns_of(s) {
                     Some(c) => self.columns(node, s, c, cx, cy, hz.w, hd),
@@ -2891,9 +2867,6 @@ impl<'a> Lay<'a> {
                 let x = if s.inh().rtl { cx + hz.w - m.w } else { cx };
                 self.paint_marker(s, m, x, cy + base);
             }
-        }
-        if is_scroller {
-            self.scroll_stack.pop();
         }
         let raw_ch = ch;
         let content_w = if is_scroller && s.overflow_scroll[0] {
@@ -2975,28 +2948,39 @@ impl<'a> Lay<'a> {
         let rect = Rect::new(bx, y, bw, bh);
         let pad = Rect::new(bx + hz.bl, y + bt, hz.w + hz.pl + hz.pr, ch + pt + pb);
 
-        if sticky_pend_mark < self.sticky_pend.len() {
-            let bounds = if is_scroller {
-                Rect::new(pad.x, pad.y, content_w.max(pad.w), content_h.max(pad.h))
-            } else {
-                pad
-            };
-            for p in self.sticky_pend.drain(sticky_pend_mark..) {
-                self.sticky_out.push(StickyBox {
-                    node: p.node,
-                    rect: p.rect,
-                    bounds,
-                    inset: p.inset,
-                    scroll_parent: p.scroll_parent,
-                    pin: false,
+        let ext = std::mem::replace(&mut self.line_ext, outer_ext);
+        if self.wants_box(node, s) && !is_canvas {
+            let mut end = [ext[0], ext[1] + dy];
+            if s.scroll_container() {
+                // Numa caixa que rola (mesmo só por script), a margem de
+                // dentro do fim também conta.
+                end = [end[0] + hz.pr, (end[1] + pb).max(pad.y + content_h)];
+            }
+            if end[0] > pad.right() + 0.01 || end[1] > pad.bottom() + 0.01 {
+                let (r, b) = (end[0].max(pad.right()), end[1].max(pad.bottom()));
+                self.links.push(LinkArea {
+                    spill: true,
+                    ..LinkArea::of(node, Rect::new(bx, y, r - bx, b - y))
                 });
             }
+        }
+        if self.sticky_out.len() > content_mark.sticky {
+            let (w, h) = if is_scroller {
+                (content_w.max(pad.w), content_h.max(pad.h))
+            } else {
+                (pad.w, pad.h)
+            };
+            let content = Rect::new(pad.x + hz.pl, pad.y + pt, w - hz.pl - hz.pr, h - pt - pb);
+            self.close_sticky(content_mark.sticky, content);
         }
 
         // Absolutos que têm este elemento como bloco contêiner.
         // Transformações e filtros também contêm os `fixed` descendentes.
         if s.is_positioned() || s.contains_fixed() {
             self.place_pending_ex(start.pend, pad, false, s.contains_fixed());
+        }
+        if is_port {
+            self.scroll_stack.pop();
         }
         if is_scroller {
             let max_x = if s.overflow_scroll[0] {
@@ -3035,6 +3019,9 @@ impl<'a> Lay<'a> {
                 self.paint_scrollbar(s, pad, content_w, content_h, sx, sy, max_x, max_y);
             }
         }
+        if is_port {
+            self.port_sticky(content_mark.sticky, node, pad);
+        }
         if s.clips() && !is_canvas {
             let clip = Rect::new(
                 if s.overflow[0] { pad.x } else { -1e7 },
@@ -3056,11 +3043,15 @@ impl<'a> Lay<'a> {
                 }
             }
         }
-        if !is_canvas {
+        if !is_canvas || self.paints_own_box(node, s) {
             let mut bg = match legend {
                 Some((l, _)) => self.fieldset_items(s, rect, l, box_key),
+                None if self.canvas_from == Some(node) => {
+                    self.box_items(&canvas::without_background(s), rect, box_key)
+                }
                 None => self.box_items(s, rect, box_key),
             };
+            canvas::own(&mut bg, node);
             if s.bg_clip_text() && s.visible {
                 // Glifos do conteúdo (na camada do elemento) como máscara.
                 let own = self.layer;
@@ -3105,6 +3096,7 @@ impl<'a> Lay<'a> {
                         node: None,
                         href: href.into(),
                         new_tab,
+                        spill: false,
                     });
                 }
             }
@@ -3162,7 +3154,7 @@ impl<'a> Lay<'a> {
         }
         if saved.own != 0 {
             if let Some(m) = s.mask.as_deref().filter(|m| m.is_active()) {
-                let mask = self.resolve_mask(m, rect).map(Box::new);
+                let mask = self.resolve_mask(m, s, rect).map(Box::new);
                 self.layers[saved.own as usize - 1].l.mask = mask;
             }
             if let Some(cp) = s.ext.as_deref().and_then(|e| e.clip_path.as_deref()) {
@@ -3177,18 +3169,7 @@ impl<'a> Lay<'a> {
         // O deslocamento é só visual: não muda onde as colunas são cortadas.
         self.shift_breaks(start, self.mark(), -dy);
         if s.position == Position::Sticky {
-            let inset = [
-                resolve_h(s.inset[TOP], parent_cb_h),
-                s.inset[RIGHT].resolve(cb_w),
-                resolve_h(s.inset[BOTTOM], parent_cb_h),
-                s.inset[LEFT].resolve(cb_w),
-            ];
-            self.sticky_pend.push(PendingSticky {
-                node,
-                rect: rect.translate(dx, dy),
-                inset,
-                scroll_parent: self.scroll_stack.last().copied(),
-            });
+            self.note_sticky(node, s, rect.translate(dx, dy));
         }
         self.leave(saved);
         self.out = BoxOut {
@@ -3229,7 +3210,6 @@ impl<'a> Lay<'a> {
             && self.pend.len() == start.pend
             && self.layers.len() == start.layers
             && self.sticky_out.len() == start.sticky
-            && self.sticky_pend.len() == sticky_pend_mark
             && self.scrolls_out.len() == start.scrolls
             && self.items[start.items..]
                 .iter()
@@ -3328,7 +3308,13 @@ impl<'a> Lay<'a> {
     /// `mask-*` resolvido contra a border box `rect` (origem e recorte da
     /// máscara). Imagens ainda não carregadas e camadas `none` ficam de
     /// fora; sem nenhuma camada, sem máscara.
-    fn resolve_mask(&self, m: &MaskSpec, rect: Rect) -> Option<Mask> {
+    fn resolve_mask(&self, m: &MaskSpec, s: &ComputedStyle, rect: Rect) -> Option<Mask> {
+        let (pad, content) = inner_boxes(s, rect);
+        let boxed = |b: BgBox| match b {
+            BgBox::Padding => pad,
+            BgBox::Content => content,
+            BgBox::Border | BgBox::Text => rect,
+        };
         fn nth<T: Copy>(v: &[T], i: usize, def: T) -> T {
             if v.is_empty() {
                 def
@@ -3344,9 +3330,11 @@ impl<'a> Lay<'a> {
             let pos = nth(&m.positions, i, [BgPos::default(); 2]);
             let rep = nth(&m.repeats, i, [true, true]);
             let mut size = size;
+            let area = boxed(nth(&m.origins, i, BgBox::Border));
+            let clip = boxed(nth(&m.clips, i, BgBox::Border));
             let (image, natural) = match img {
                 BgImage::Gradient(g) => {
-                    let (tw, th) = tile_size(None, rect, size);
+                    let (tw, th) = tile_size(None, area, size);
                     let Some(gr) = resolve_gradient(g, Rect::new(0.0, 0.0, tw, th)) else {
                         continue;
                     };
@@ -3375,8 +3363,8 @@ impl<'a> Lay<'a> {
             };
             layers.push(MaskLayer {
                 image,
-                tiles: bg_tiles(natural, rect, size, pos, rep, BG_TILE_CAP, false),
-                clip: rect,
+                tiles: bg_tiles(natural, area, clip, size, pos, rep, BG_TILE_CAP, false),
+                clip,
                 composite: nth(&m.composites, i, Default::default()),
                 luminance: nth(&m.luminance, i, false),
             });
@@ -3392,21 +3380,7 @@ impl<'a> Lay<'a> {
         let mut out = Vec::new();
         let lists = s.bg_lists();
         let n = s.bg_layers.as_ref().map_or(1, |l| l.len().max(1));
-        // Caixas: borda, padding e conteúdo.
-        let bw = s.border_width;
-        let pad = Rect::new(
-            rect.x + bw[LEFT],
-            rect.y + bw[TOP],
-            (rect.w - bw[LEFT] - bw[RIGHT]).max(0.0),
-            (rect.h - bw[TOP] - bw[BOTTOM]).max(0.0),
-        );
-        let p = |i: usize| s.padding[i].or_zero(rect.w);
-        let content = Rect::new(
-            pad.x + p(LEFT),
-            pad.y + p(TOP),
-            (pad.w - p(LEFT) - p(RIGHT)).max(0.0),
-            (pad.h - p(TOP) - p(BOTTOM)).max(0.0),
-        );
+        let (pad, content) = inner_boxes(s, rect);
         let boxed = |b: BgBox| -> (Rect, Radii) {
             let inner = match b {
                 BgBox::Border | BgBox::Text => return (rect, radii),
@@ -3448,68 +3422,87 @@ impl<'a> Lay<'a> {
         let pos_tag = tag_of(s, TagProp::BgPosition);
         let slack = pos_tag.is_some();
         for (i, layer) in layers.iter().enumerate().rev() {
-            let (size, pos, rep) = match lists {
-                Some(l) => (
-                    l.size(i, s.bg_size),
-                    l.position(i, s.bg_position),
-                    l.repeat(i, s.bg_repeat),
-                ),
-                None => (s.bg_size, s.bg_position, s.bg_repeat),
-            };
             let (clip, cradii) = boxed(lists.map_or(BgBox::Border, |l| l.clip(i)));
-            let mut area = boxed(lists.map_or(BgBox::Padding, |l| l.origin(i))).0;
             if lists.is_some_and(|l| l.is_fixed(i)) {
-                // `background-attachment: fixed`: a área é a janela.
-                area = Rect::new(rect.x, rect.y, self.viewport.w, self.viewport.h);
+                // Os ladrilhos são da janela: entram no fim, em `finish`.
+                out.push((
+                    DisplayItem::Image {
+                        rect: clip,
+                        clip,
+                        radii: cradii,
+                        image: canvas::blank(),
+                        alpha: 1.0,
+                    },
+                    Some((canvas::UNOWNED, TagProp::FixedBg(i as u8))),
+                ));
+                continue;
             }
-            match layer {
-                BgImage::Gradient(g) => {
-                    let tiles = bg_tiles_in(None, area, clip, size, pos, rep, BG_TILE_CAP, slack);
-                    // O degradê é relativo ao ladrilho: resolve uma vez
-                    // (todos têm o mesmo tamanho).
-                    let Some(first) = tiles.first() else {
-                        continue;
-                    };
-                    let Some(gr) = resolve_gradient(g, Rect::new(0.0, 0.0, first.w, first.h))
-                    else {
-                        continue;
-                    };
-                    let gr = Arc::new(gr);
-                    for t in tiles {
-                        out.push((
-                            DisplayItem::Gradient {
-                                rect: t,
-                                clip,
-                                radii: cradii,
-                                gradient: gr.clone(),
-                                alpha: 1.0,
-                            },
-                            pos_tag,
-                        ));
-                    }
-                }
-                BgImage::Url(u) => {
-                    if let Some(pic) = self.images.get(&**u) {
-                        let nat = Some((pic.width, pic.height));
-                        let size = image_size(pic, size);
-                        for dest in bg_tiles_in(nat, area, clip, size, pos, rep, BG_TILE_CAP, slack)
-                        {
-                            out.push((
-                                DisplayItem::Image {
-                                    rect: dest,
-                                    clip,
-                                    radii: cradii,
-                                    image: pic.image.clone(),
-                                    alpha: 1.0,
-                                },
-                                pos_tag,
-                            ));
-                        }
-                    }
-                }
+            let area = boxed(lists.map_or(BgBox::Padding, |l| l.origin(i))).0;
+            for d in self.bg_layer((s, i, layer), area, (clip, cradii), slack, BG_TILE_CAP) {
+                out.push((d, pos_tag));
             }
         }
         out
+    }
+
+    /// Ladrilhos da camada `i` do fundo de `s`, posicionada em `area` e
+    /// pintada em `clip`.
+    fn bg_layer(
+        &self,
+        (s, i, layer): (&ComputedStyle, usize, &BgImage),
+        area: Rect,
+        (clip, radii): (Rect, Radii),
+        slack: bool,
+        cap: usize,
+    ) -> Vec<DisplayItem> {
+        let (size, pos, rep) = match s.bg_lists() {
+            Some(l) => (
+                l.size(i, s.bg_size),
+                l.position(i, s.bg_position),
+                l.repeat(i, s.bg_repeat),
+            ),
+            None => (s.bg_size, s.bg_position, s.bg_repeat),
+        };
+        match layer {
+            BgImage::Gradient(g) => {
+                let tiles = bg_tiles(None, area, clip, size, pos, rep, cap, slack);
+                // O degradê é relativo ao ladrilho: resolve uma vez (todos
+                // têm o mesmo tamanho).
+                let gradient = tiles
+                    .first()
+                    .and_then(|t| resolve_gradient(g, Rect::new(0.0, 0.0, t.w, t.h)))
+                    .map(Arc::new);
+                let Some(gradient) = gradient else {
+                    return Vec::new();
+                };
+                let item = |rect| DisplayItem::Gradient {
+                    rect,
+                    clip,
+                    radii,
+                    gradient: gradient.clone(),
+                    alpha: 1.0,
+                };
+                tiles.into_iter().map(item).collect()
+            }
+            BgImage::Url(u) => {
+                let Some(pic) = self.images.get(&**u) else {
+                    return Vec::new();
+                };
+                let nat = Some((pic.width, pic.height));
+                let size = image_size(pic, size);
+                let item = |rect| DisplayItem::Image {
+                    rect,
+                    clip,
+                    radii,
+                    image: pic.image.clone(),
+                    alpha: 1.0,
+                };
+                bg_tiles(nat, area, clip, size, pos, rep, cap, slack)
+                    .into_iter()
+                    .map(item)
+                    .collect()
+            }
+        }
     }
 
     /// `background-clip: text`: o fundo de `s` sobre `rect` numa camada

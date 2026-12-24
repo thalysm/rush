@@ -24,6 +24,17 @@ impl Color {
     pub const BLACK: Color = Color::rgb(0, 0, 0);
     pub const WHITE: Color = Color::rgb(255, 255, 255);
 
+    /// Esta cor pintada sobre `under`, que é opaca.
+    pub fn over(self, under: Color) -> Color {
+        let a = self.a as u32;
+        let mix = |c: u8, u: u8| ((c as u32 * a + u as u32 * (255 - a) + 127) / 255) as u8;
+        Color::rgb(
+            mix(self.r, under.r),
+            mix(self.g, under.g),
+            mix(self.b, under.b),
+        )
+    }
+
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
@@ -737,6 +748,8 @@ pub struct FontSpec {
     pub families: [u32; 4],
     /// `letter-spacing` em px, somado depois de cada caractere.
     pub letter_spacing: f32,
+    /// `word-spacing` em px, somado a cada espaço.
+    pub word_spacing: f32,
     /// Recursos OpenType, variações e síntese (`font-feature-settings`,
     /// `font-variant-*`, `font-kerning`, `font-variation-settings`,
     /// `font-optical-sizing`, `font-synthesis`), já combinados.
@@ -888,6 +901,7 @@ impl FontSpec {
             weight: 400,
             families: [0; 4],
             letter_spacing: 0.0,
+            word_spacing: 0.0,
             features: FontFeatures::DEFAULT,
         }
     }
@@ -911,6 +925,7 @@ impl FontSpec {
         FontSpec {
             size: self.size * s,
             letter_spacing: self.letter_spacing * s,
+            word_spacing: self.word_spacing * s,
             ..*self
         }
     }
@@ -1170,11 +1185,20 @@ pub enum GradientKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     pub kind: GradientKind,
-    /// Paradas com posição 0..1, em ordem crescente.
+    /// Paradas com posição 0..1, em ordem crescente. Com `repeating` podem
+    /// ficar em qualquer lugar: o trecho entre elas se repete nos dois lados.
     pub stops: Vec<(Color, f32)>,
+    pub repeating: bool,
 }
 
 impl Gradient {
+    /// Primeira parada e comprimento do trecho das paradas.
+    pub fn period(&self) -> (f32, f32) {
+        let first = self.stops.first().map_or(0.0, |s| s.1);
+        let last = self.stops.last().map_or(0.0, |s| s.1);
+        (first, last - first)
+    }
+
     /// Cor no ponto `t` (0..1) da linha do degradê.
     pub fn at(&self, t: f32) -> Color {
         let s = &self.stops;

@@ -1,10 +1,31 @@
 //! Grid: linhas nomeadas, áreas, trilhas implícitas, `repeat(auto-fit)`,
-//! fluxo por coluna, `dense`, `minmax`/`fit-content`/`fr` e `subgrid` de
-//! colunas.
+//! fluxo por coluna, `dense`, `minmax`/`fit-content`/`fr` e `subgrid`.
 
 use super::flex::{justify, Act, Placed};
 use super::*;
 use rush_style::{GridTracks, Track, TrackSize};
+
+/// Trilhas de uma grade: `(início, tamanho)` em px, a partir do canto da
+/// caixa de conteúdo, e os nomes das linhas (índice a partir de 0).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridLines {
+    pub cols: Vec<(f32, f32)>,
+    pub rows: Vec<(f32, f32)>,
+    pub col_names: Vec<(usize, Arc<str>)>,
+    pub row_names: Vec<(usize, Arc<str>)>,
+}
+
+/// As trilhas usadas por cada grade do documento.
+pub type Grids = Arc<rush_dom::NodeMap<Arc<GridLines>>>;
+
+/// O que um `subgrid` recebe do pai num eixo: quantas trilhas ocupa, o vão
+/// entre elas e os tamanhos (`None`: o pai ainda pergunta quanto precisam).
+#[derive(Clone, Debug)]
+pub(crate) struct Sub {
+    count: usize,
+    gap: f32,
+    sizes: Option<Vec<f32>>,
+}
 
 /// Trilhas de um eixo já expandidas.
 #[derive(Default)]
@@ -211,8 +232,8 @@ fn size_tracks(
         TrackSize::MinContent => i.min,
         _ => i.max,
     };
-    let fit = |t: &Track, base: f32, v: f32| match t.fit.and_then(|l| l.resolve(def.unwrap_or(0.0)))
-    {
+    // Percentual sem espaço definido não limita nada.
+    let fit = |t: &Track, base: f32, v: f32| match t.fit.and_then(|l| len(TrackSize::Len(l))) {
         Some(f) => v.min(f.max(base)),
         None => v,
     };
@@ -703,6 +724,30 @@ impl<'a> Lay<'a> {
             }
         }
         let mut rows = self.grid_axis(s, true, hd.def);
+        let mut row_gap = s.row_gap;
+        let sub = s.grid_rows.as_ref().filter(|g| g.subgrid);
+        if let Some(sub) = sub.and_then(|_| self.row_subgrids.get(&node).cloned()) {
+            // Descontando a borda e o padding deste elemento.
+            let edge = [TOP, BOTTOM].map(|i| s.border_width[i] + s.padding[i].or_zero(w));
+            rows.tracks = match sub.sizes {
+                None => vec![Track::AUTO; sub.count],
+                Some(sizes) => (0..sizes.len())
+                    .map(|i| {
+                        let first = if i == 0 { edge[0] } else { 0.0 };
+                        let last = if i + 1 == sizes.len() { edge[1] } else { 0.0 };
+                        let l = TrackSize::Len(Len::Px((sizes[i] - first - last).max(0.0)));
+                        Track {
+                            min: l,
+                            max: l,
+                            fit: None,
+                        }
+                    })
+                    .collect(),
+            };
+            if s.row_gap_normal {
+                row_gap = sub.gap;
+            }
+        }
         let mut cells = self.grid_cells(s, &items, &cols, &rows);
         self.fill_axis(s, &mut cols, &mut cells, false);
         self.fill_axis(s, &mut rows, &mut cells, true);
@@ -751,6 +796,14 @@ impl<'a> Lay<'a> {
                 let sizes = col_w[c.col.0..=last].to_vec();
                 self.subgrids.insert(it.node, (sizes, col_gap));
             }
+            if spans_rows(it) {
+                let sub = Sub {
+                    count: c.row.1,
+                    gap: row_gap,
+                    sizes: None,
+                };
+                self.row_subgrids.insert(it.node, sub);
+            }
             let ix = x + col_x[l] + ox;
             placed.push(self.place_item(it, node, s, ix, y + m[TOP], bw, aw, None));
             let al = it.s.and_then(|cs| cs.align_self).unwrap_or(s.align_items);
@@ -773,24 +826,36 @@ impl<'a> Lay<'a> {
                 0.0
             }
         };
-        let contribs: Vec<Contrib> = placed
-            .iter()
-            .zip(&meta)
-            .zip(&cells)
-            .map(|((p, (m, al)), c)| {
-                let h = p.h + m[TOP] + m[BOTTOM] + shim(p, m, *al, c);
-                Contrib {
-                    at: c.row.0,
-                    span: c.row.1,
+        let mut contribs: Vec<Contrib> = Vec::with_capacity(placed.len());
+        for (((p, (m, al)), c), it) in placed.iter().zip(&meta).zip(&cells).zip(&items) {
+            let mut add = |at, span, h| {
+                contribs.push(Contrib {
+                    at,
+                    span,
                     auto_min: h,
                     min: h,
                     max: h,
+                })
+            };
+            let inner = self.grids.get(&it.node).filter(|_| spans_rows(it));
+            if let (Some(lines), Some(cs)) = (inner, it.s) {
+                // Num `subgrid`, quem pede altura são os itens dele, cada um
+                // na sua trilha.
+                let edge = |i: usize| m[i] + cs.border_width[i] + cs.padding[i].or_zero(p.cb_w);
+                let last = lines.rows.len().saturating_sub(1);
+                for (i, (_, h)) in lines.rows.iter().enumerate().take(c.row.1) {
+                    let top = if i == 0 { edge(TOP) } else { 0.0 };
+                    let bottom = if i == last { edge(BOTTOM) } else { 0.0 };
+                    add(c.row.0 + i, 1, h + top + bottom);
                 }
-            })
-            .collect();
+                continue;
+            }
+            let h = p.h + m[TOP] + m[BOTTOM] + shim(p, m, *al, c);
+            add(c.row.0, c.row.1, h);
+        }
         let stretch = s.align_content == Justify::Stretch;
-        let size = |room| size_tracks(&rows.tracks, &contribs, s.row_gap, room, stretch);
-        let sum = |v: &[f32]| v.iter().sum::<f32>() + s.row_gap * v.len().saturating_sub(1) as f32;
+        let size = |room| size_tracks(&rows.tracks, &contribs, row_gap, room, stretch);
+        let sum = |v: &[f32]| v.iter().sum::<f32>() + row_gap * v.len().saturating_sub(1) as f32;
         let (row_h, inner) = match hd.def {
             Some(h) => (size(Room::Def(h)), h),
             None => {
@@ -804,14 +869,19 @@ impl<'a> Lay<'a> {
                 }
             }
         };
-        let row_y = track_offsets(&row_h, s.row_gap, s.align_content, Some(inner));
+        let row_y = track_offsets(&row_h, row_gap, s.align_content, Some(inner));
 
         let tracks =
             |at: &[f32], size: &[f32]| at.iter().copied().zip(size.iter().copied()).collect();
-        crate::probe::record(node, || crate::probe::GridLines {
+        let lines = GridLines {
             cols: tracks(&col_x, &col_w),
             rows: tracks(&row_y, &row_h),
-        });
+            col_names: cols.names,
+            row_names: rows.names,
+        };
+        if self.grids.get(&node).map(|g| &**g) != Some(&lines) {
+            Arc::make_mut(&mut self.grids).insert(node, Arc::new(lines));
+        }
 
         let mut acts = Vec::with_capacity(placed.len());
         for (((p, (m, al)), c), it) in placed.iter().zip(&meta).zip(&cells).zip(&items) {
@@ -820,6 +890,22 @@ impl<'a> Lay<'a> {
             let top = y + row_y[c.row.0] + m[TOP];
             let free = ah - p.h - m[TOP] - m[BOTTOM];
             let mut dy = top - p.y;
+            if spans_rows(it) {
+                let sub = Sub {
+                    count: c.row.1,
+                    gap: row_gap,
+                    sizes: Some(row_h[c.row.0..=last].to_vec()),
+                };
+                self.row_subgrids.insert(it.node, sub);
+                acts.push(Act::Relayout {
+                    x: p.x,
+                    y: top,
+                    w: p.w,
+                    h: Some((ah - m[TOP] - m[BOTTOM]).max(0.0)),
+                    dy: 0.0,
+                });
+                continue;
+            }
             if let Some(cs) = it.s {
                 let (mt, mb) = (cs.margin[TOP].is_auto(), cs.margin[BOTTOM].is_auto());
                 // Altura em `%` da área.
@@ -899,6 +985,12 @@ impl<'a> Lay<'a> {
         }
         inner
     }
+}
+
+/// O item é um grid que usa as linhas do pai (`grid-template-rows: subgrid`)?
+fn spans_rows(it: &FItem) -> bool {
+    let sub = |s: &ComputedStyle| s.grid_rows.as_deref().is_some_and(|g| g.subgrid);
+    it.s.is_some_and(|s| s.display.is_grid() && sub(s))
 }
 
 fn auto_track(auto: Option<&rush_style::GridAuto>, rows: bool, k: usize) -> Track {

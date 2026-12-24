@@ -3140,6 +3140,8 @@
     scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); onScrollGeo(); },
     // Uma caixa com rolagem própria: o evento não sobe.
     boxScrolled: function (el) { dispatch(el, trusted(Event, 'scroll', {})); onScrollGeo(); },
+    // A rolagem parou (`null`: a da janela).
+    scrollEnded: function (el) { dispatch(el || D, trusted(Event, 'scrollend', { bubbles: !el })); },
     rejection: function (promise, reason) {
       var e = trusted(G.PromiseRejectionEvent, 'unhandledrejection', { cancelable: true, promise: promise, reason: reason });
       if (dispatch(G, e)) N.error('Uncaught (in promise) ' + errText(reason), reason);

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::computed::*;
+use crate::BgBox;
 use rush_css::{parse_color, Value};
 use rush_gfx::{Color, Line};
 
@@ -995,6 +996,14 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
             _ => return None,
         })
     };
+    let boxed = |v: &Value| -> Option<BgBox> {
+        Some(match v.ident()?.to_ascii_lowercase().as_str() {
+            "border-box" | "border" | "stroke-box" | "view-box" => BgBox::Border,
+            "padding-box" | "padding" => BgBox::Padding,
+            "content-box" | "content" | "fill-box" => BgBox::Content,
+            _ => return None,
+        })
+    };
     if name == "mask" && vals.len() == 1 && vals[0].is_ident("none") {
         s.mask = None;
         return true;
@@ -1025,6 +1034,15 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
         "mask-mode" => per_layer(vals, |l| mode(one(l)?))
             .map(|v| m.luminance = v)
             .is_some(),
+        "mask-clip" => per_layer(vals, |l| {
+            let v = one(l)?;
+            boxed(v).or(v.is_ident("no-clip").then_some(BgBox::Border))
+        })
+        .map(|v| m.clips = v)
+        .is_some(),
+        "mask-origin" => per_layer(vals, |l| boxed(one(l)?))
+            .map(|v| m.origins = v)
+            .is_some(),
         "mask" => {
             // Atalho: cada camada traz imagem, posição / tamanho, repetição,
             // composição e modo; o que falta volta ao inicial.
@@ -1033,6 +1051,8 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
                 let mut image = None;
                 let (mut pos, mut size, mut rep) = (Vec::new(), Vec::new(), Vec::new());
                 let (mut comp, mut lum) = (MaskComposite::Add, false);
+                // Uma caixa vale para a origem e o recorte; duas, um cada.
+                let mut boxes = Vec::new();
                 let mut after_slash = false;
                 for v in layer {
                     if let Some(img) = bg_image(v, mask_style(), c) {
@@ -1043,6 +1063,8 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
                         comp = k;
                     } else if let Some(l) = mode(v) {
                         lum = l;
+                    } else if let Some(b) = boxed(v) {
+                        boxes.push(b);
                     } else if bg_repeat(std::slice::from_ref(v)).is_some() {
                         rep.push(v.clone());
                     } else if after_slash {
@@ -1067,6 +1089,9 @@ fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> 
                 spec.repeats.push(bg_repeat(&rep).unwrap_or([true, true]));
                 spec.composites.push(comp);
                 spec.luminance.push(lum);
+                let origin = boxes.first().copied().unwrap_or_default();
+                spec.origins.push(origin);
+                spec.clips.push(boxes.get(1).copied().unwrap_or(origin));
             }
             *m = spec;
             true
@@ -1915,28 +1940,31 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
         ),
         "overflow" | "overflow-x" | "overflow-y" => {
+            // (recorta, rola, é `clip`)
             let mode = |v: &Value| match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
-                Some("visible") => Some((false, false)),
-                Some("hidden" | "clip") => Some((true, false)),
-                Some("auto" | "scroll" | "overlay") => Some((true, true)),
+                Some("visible") => Some((false, false, false)),
+                Some("hidden") => Some((true, false, false)),
+                Some("clip") => Some((true, false, true)),
+                Some("auto" | "scroll" | "overlay") => Some((true, true, false)),
                 _ => None,
             };
-            let Some((c0, s0)) = mode(v0) else {
+            let Some(m0) = mode(v0) else {
                 return false;
             };
-            match name {
-                "overflow-x" => {
-                    s.overflow[0] = c0;
-                    s.overflow_scroll[0] = s0;
-                }
-                "overflow-y" => {
-                    s.overflow[1] = c0;
-                    s.overflow_scroll[1] = s0;
-                }
-                _ => {
-                    let (c1, s1) = vals.get(1).and_then(mode).unwrap_or((c0, s0));
-                    s.overflow = [c0, c1];
-                    s.overflow_scroll = [s0, s1];
+            let m1 = vals.get(1).and_then(mode).unwrap_or(m0);
+            for (i, m, on) in [
+                (0, m0, name != "overflow-y"),
+                (
+                    1,
+                    if name == "overflow" { m1 } else { m0 },
+                    name != "overflow-x",
+                ),
+            ] {
+                if on {
+                    s.overflow[i] = m.0;
+                    s.overflow_scroll[i] = m.1;
+                    let bit = crate::computed::HINT_CLIP[i];
+                    crate::ext::set_hints(s, bit, if m.2 { bit } else { 0 });
                 }
             }
             true
@@ -2151,15 +2179,30 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         ),
         "text-decoration" | "text-decoration-line" => {
             let mut d = 0;
+            let mut deco = crate::ext::Deco::default();
             for v in vals {
                 match v.ident() {
                     Some("underline") => d |= UNDERLINE,
                     Some("line-through") => d |= LINE_THROUGH,
-                    _ => {}
+                    Some("overline") => d |= OVERLINE,
+                    Some("none" | "blink") => {}
+                    _ if name == "text-decoration" && deco.read(v, c) => {}
+                    _ => return false,
                 }
             }
-            if vals.iter().any(|v| v.is_ident("none")) || d != 0 {
-                s.decoration = d;
+            s.decoration = d | (s.decoration & DECORATED);
+            if name == "text-decoration" && s.ext().deco != deco {
+                s.ext_mut().deco = deco;
+            }
+            true
+        }
+        "text-decoration-style" | "text-decoration-color" | "text-decoration-thickness" => {
+            let mut deco = s.ext().deco;
+            if !deco.read(v0, c) {
+                return false;
+            }
+            if s.ext().deco != deco {
+                s.ext_mut().deco = deco;
             }
             true
         }
@@ -2522,6 +2565,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 (Some(r), Some(cg)) => {
                     s.row_gap = r;
                     s.col_gap = cg;
+                    s.row_gap_normal = v0.is_ident("normal");
                     s.col_gap_normal = vals[vals.len() - 1].is_ident("normal");
                     true
                 }
@@ -2530,6 +2574,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         }
         "row-gap" | "grid-row-gap" if kw == "normal" => {
             s.row_gap = 0.0;
+            s.row_gap_normal = true;
             true
         }
         "column-gap" | "grid-column-gap" if kw == "normal" => {
@@ -2537,7 +2582,11 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             s.col_gap_normal = true;
             true
         }
-        "row-gap" | "grid-row-gap" => set!(s.row_gap, px(v0, c)),
+        "row-gap" | "grid-row-gap" => {
+            let ok = set!(s.row_gap, px(v0, c));
+            s.row_gap_normal &= !ok;
+            ok
+        }
         "column-gap" | "grid-column-gap" => {
             let ok = set!(s.col_gap, px(v0, c));
             s.col_gap_normal &= !ok;

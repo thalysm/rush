@@ -11,6 +11,7 @@ use rush_js::{Runtime, Value};
 
 use crate::dom::{arg, js_str, num_arg, rt_bool, str_arg, to_str, R};
 use crate::encoding::Encoding;
+use crate::motion::Behavior;
 use crate::state::{with, HistoryOp, NavRequest, Purpose, State, Timer, WindowOp};
 use crate::url::{self, Url};
 use crate::wrap::{node_of, wrap_opt};
@@ -562,7 +563,7 @@ fn to_fragment(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     with(|s| {
         crate::geom::mark_target(s);
         if !mark_only {
-            crate::geom::to_fragment(s);
+            crate::geom::to_fragment(s, Behavior::Auto);
         }
     });
     Ok(Value::Undefined)
@@ -1153,24 +1154,31 @@ fn window_op(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 fn scroll_to(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let cur = with(|s| s.scroll);
-    let (x, y) = crate::geom::scroll_args(rt, args, cur)?;
-    let changed = with(|s| {
-        let before = s.scroll;
-        crate::geom::request_scroll(s, x, y);
-        s.scroll != before
-    });
+    let (x, y, how) = crate::geom::scroll_args(rt, args, cur)?;
+    let changed = with(|s| scroll_page(s, [x, y], how, false));
     if changed {
         crate::dom::call_hook(rt, "scrolled", &[]);
     }
     Ok(Value::Undefined)
 }
 
+/// Rola a janela até `to`; `false` se ela (ainda) não saiu do lugar.
+fn scroll_page(s: &mut State, to: [f32; 2], how: Behavior, by: bool) -> bool {
+    let before = s.scroll;
+    match s.doc.document_element() {
+        Some(root) => {
+            crate::motion::go(s, root, to, how, by);
+        }
+        None => crate::geom::request_scroll(s, to[0], to[1]),
+    }
+    s.scroll != before
+}
+
 fn scroll_by(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let (dx, dy) = crate::geom::scroll_args(rt, args, (0.0, 0.0))?;
+    let (dx, dy, how) = crate::geom::scroll_args(rt, args, (0.0, 0.0))?;
     let changed = with(|s| {
-        let before = s.scroll;
-        crate::geom::request_scroll(s, before.0 + dx, before.1 + dy);
-        s.scroll != before
+        let to = [s.scroll.0 + dx, s.scroll.1 + dy];
+        scroll_page(s, to, how, true)
     });
     if changed {
         crate::dom::call_hook(rt, "scrolled", &[]);

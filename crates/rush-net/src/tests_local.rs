@@ -685,11 +685,42 @@ fn stalled_request_is_retried_before_total_timeout() {
     let b = net.request(&img("/b.png")).unwrap();
     let took = t0.elapsed();
     assert_eq!(b.body, b"/b.png@1");
-    // "Parado" de imagens: 5 s (o total é 12 s).
+    // A conexão reaproveitada que se cala por 5 s é dada como morta.
     assert!(
         took >= Duration::from_millis(4500) && took < Duration::from_secs(9),
         "{took:?}"
     );
+}
+
+/// Rede ruim: a resposta demora a começar e depois vem aos poucos, por mais
+/// tempo do que qualquer prazo antigo (12 s). Nada se perde nem é pedido duas
+/// vezes.
+#[test]
+fn a_slow_answer_is_waited_for() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let n = asked.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            n.fetch_add(1, Ordering::SeqCst);
+            let _ = s.read(&mut [0; 4096]);
+            std::thread::sleep(Duration::from_secs(6));
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n");
+            for _ in 0..16 {
+                let _ = s.write_all(b"x");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/a.css");
+    let r = loader(false)
+        .request(&Request::subresource(&url, Destination::Style, None))
+        .unwrap();
+    assert_eq!(r.body, [b'x'; 16]);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 #[test]

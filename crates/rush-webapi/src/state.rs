@@ -557,6 +557,9 @@ pub struct BoxRect {
     pub fixed: bool,
 }
 
+/// [`rush_layout::LayoutTree::spills`], por elemento.
+pub(crate) type Spills = rush_dom::NodeMap<rush_gfx::Rect>;
+
 /// Rolagem própria de uma caixa (`overflow: auto/scroll`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BoxScroll {
@@ -660,6 +663,11 @@ pub(crate) struct State {
     pub scroll_request: Option<(f32, f32)>,
     /// Caixas com rolagem própria (`overflow: auto/scroll`), do último layout.
     pub box_scrolls: rush_dom::NodeMap<BoxScroll>,
+    /// Os elementos `sticky` do layout das caixas.
+    pub stuck: std::cell::RefCell<crate::geom::StuckAt>,
+    pub spills: Spills,
+    pub grids: rush_layout::Grids,
+    pub motion: crate::motion::Motion,
     /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
     pub box_scroll_requests: rush_dom::NodeMap<[f32; 2]>,
     /// Caixas que rolaram e ainda não receberam o evento `scroll`.
@@ -955,6 +963,10 @@ impl State {
             scroll: (0.0, 0.0),
             scroll_request: None,
             box_scrolls: rush_dom::NodeMap::default(),
+            stuck: Default::default(),
+            spills: Default::default(),
+            grids: Default::default(),
+            motion: Default::default(),
             box_scroll_requests: rush_dom::NodeMap::default(),
             box_scrolled: Vec::new(),
             dark: false,

@@ -197,7 +197,7 @@ const GRAD_LUT: usize = 1024;
 const GRAD_LUT_CACHE: usize = 32;
 
 /// Paradas de um degradê e a tabela de cores delas.
-type LutEntry = (Vec<(Color, f32)>, std::rc::Rc<[u32]>);
+type LutEntry = (Vec<(Color, f32)>, bool, std::rc::Rc<[u32]>);
 
 thread_local! {
     /// Tabelas de degradê já calculadas, a mais recente no fim. Um padrão
@@ -211,9 +211,10 @@ thread_local! {
 fn gradient_lut(g: &Gradient) -> std::rc::Rc<[u32]> {
     GRAD_LUTS.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(i) = c.iter().rposition(|(stops, _)| *stops == g.stops) {
+        let same = |e: &LutEntry| e.0 == g.stops && e.1 == g.repeating;
+        if let Some(i) = c.iter().rposition(same) {
             let e = c.remove(i);
-            let lut = e.1.clone();
+            let lut = e.2.clone();
             c.push(e);
             return lut;
         }
@@ -221,16 +222,18 @@ fn gradient_lut(g: &Gradient) -> std::rc::Rc<[u32]> {
         if c.len() >= GRAD_LUT_CACHE {
             c.remove(0);
         }
-        c.push((g.stops.clone(), lut.clone()));
+        c.push((g.stops.clone(), g.repeating, lut.clone()));
         lut
     })
 }
 
-/// Tabela pré-multiplicada (0xAARRGGBB) das cores de `g` em `t` = 0..1.
+/// Tabela pré-multiplicada (0xAARRGGBB) das cores de `g` em `t` = 0..1 (num
+/// degradê que se repete, uma volta).
 fn build_gradient_lut(g: &Gradient) -> Vec<u32> {
+    let (from, len) = if g.repeating { g.period() } else { (0.0, 1.0) };
     (0..GRAD_LUT)
         .map(|i| {
-            let c = g.at(i as f32 / (GRAD_LUT - 1) as f32);
+            let c = g.at(from + len * i as f32 / (GRAD_LUT - 1) as f32);
             let a = c.a as u32;
             let pm = |v: u8| (v as u32 * a + 127) / 255;
             (a << 24) | (pm(c.r) << 16) | (pm(c.g) << 8) | pm(c.b)
@@ -1104,6 +1107,43 @@ impl<'a> Canvas<'a> {
             GradientKind::Radial { .. } | GradientKind::Conic { .. } => ((0.0, 0.0), 1.0),
         };
         let (mx, my) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        if g.repeating {
+            let (from, period) = g.period();
+            let k = 1.0 / period.max(1e-6);
+            for y in b.y0..b.y1 {
+                let py = y as f32 + 0.5;
+                let row = y as usize * w;
+                let corner_row = corners.row(py);
+                for x in b.x0..b.x1 {
+                    let px = x as f32 + 0.5;
+                    let t = match g.kind {
+                        GradientKind::Linear { .. } => {
+                            ((px - mx) * dir.0 + (py - my) * dir.1) / len + 0.5
+                        }
+                        GradientKind::Radial { cx, cy, rx, ry } => {
+                            let u = (px - r.x - cx) / rx.max(1e-3);
+                            let v = (py - r.y - cy) / ry.max(1e-3);
+                            (u * u + v * v).sqrt()
+                        }
+                        GradientKind::Conic { cx, cy, from_deg } => {
+                            let a = (px - r.x - cx).atan2(r.y + cy - py) - from_deg.to_radians();
+                            (a / std::f32::consts::TAU).rem_euclid(1.0)
+                        }
+                    };
+                    let src = lut[(((t - from) * k).rem_euclid(1.0) * top + 0.5) as usize];
+                    if src == 0 {
+                        continue;
+                    }
+                    let a = if corner_row {
+                        (corners.cov(px, py) * ka as f32) as u32
+                    } else {
+                        ka
+                    };
+                    self.put_pm(row + x as usize, src, a);
+                }
+            }
+            return;
+        }
         let x0 = b.x0 as f32 + 0.5;
         for y in b.y0..b.y1 {
             let py = y as f32 + 0.5;
@@ -1468,6 +1508,7 @@ impl<'a> Canvas<'a> {
                                 ry: ry * scale,
                             },
                             stops: gradient.stops.clone(),
+                            repeating: gradient.repeating,
                         };
                         self.fill_gradient_in(map(rect), clip, &radii, &g, *alpha);
                     } else if let GradientKind::Conic { cx, cy, from_deg } = gradient.kind {
@@ -1478,6 +1519,7 @@ impl<'a> Canvas<'a> {
                                 from_deg,
                             },
                             stops: gradient.stops.clone(),
+                            repeating: gradient.repeating,
                         };
                         self.fill_gradient_in(map(rect), clip, &radii, &g, *alpha);
                     } else {
@@ -3045,6 +3087,7 @@ fn font_key(f: &FontSpec) -> u64 {
     std::hash::Hash::hash(&f.weight, &mut h);
     std::hash::Hash::hash(&f.families, &mut h);
     std::hash::Hash::hash(&f.letter_spacing.to_bits(), &mut h);
+    std::hash::Hash::hash(&f.word_spacing.to_bits(), &mut h);
     std::hash::Hash::hash(&f.features.mask, &mut h);
     std::hash::Hash::hash(&f.features.extra, &mut h);
     std::hash::Hash::hash(&f.features.variations, &mut h);
@@ -3265,6 +3308,29 @@ mod tests {
     }
 
     #[test]
+    fn repeating_gradient_repeats_both_ways() {
+        let (red, blue) = (Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));
+        // Listras de 4px a partir de 8px, numa linha de 32px.
+        let g = Gradient {
+            kind: GradientKind::Linear { angle: 90.0 },
+            stops: vec![(red, 0.25), (red, 0.375), (blue, 0.375), (blue, 0.5)],
+            repeating: true,
+        };
+        let r = Rect::new(0.0, 0.0, 32.0, 2.0);
+        let px = canvas_px(32, 2, |c| {
+            c.clear(Color::WHITE);
+            c.fill_gradient(r, &Radii::ZERO, &g, 1.0);
+        });
+        for (x, p) in px.iter().take(32).enumerate() {
+            // Longe da emenda, a cor é exata.
+            if x % 4 == 1 || x % 4 == 2 {
+                let want = if x / 4 % 2 == 0 { 0xff0000 } else { 0x0000ff };
+                assert_eq!(*p, want, "x = {x}");
+            }
+        }
+    }
+
+    #[test]
     fn fill_and_clip() {
         let px = canvas_px(4, 4, |c| {
             c.clear(Color::WHITE);
@@ -3354,6 +3420,7 @@ mod tests {
                     gradient: std::sync::Arc::new(Gradient {
                         kind: GradientKind::Linear { angle: 180.0 },
                         stops: vec![(Color::TRANSPARENT, 0.0), (Color::rgba(0, 0, 0, 200), 1.0)],
+                        repeating: false,
                     }),
                     alpha: 1.0,
                 },
@@ -3600,10 +3667,12 @@ mod tests {
         let fade = std::sync::Arc::new(Gradient {
             kind: GradientKind::Linear { angle: 90.0 },
             stops: vec![(Color::TRANSPARENT, 0.0), (Color::BLACK, 1.0)],
+            repeating: false,
         });
         let solid = std::sync::Arc::new(Gradient {
             kind: GradientKind::Linear { angle: 180.0 },
             stops: vec![(Color::BLACK, 0.0), (Color::BLACK, 1.0)],
+            repeating: false,
         });
         let bx = Rect::new(0.0, 0.0, 40.0, 20.0);
         let mut l = Layer::new(bx);

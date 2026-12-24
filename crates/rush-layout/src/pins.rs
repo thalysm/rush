@@ -5,8 +5,9 @@
 //! fica acima deles. Um fundo fixo com `z-index: -1` ou o véu de um menu com
 //! o botão em destaque voltam para a lista da página, no lugar deles na
 //! ordem de pintura, dentro de uma camada que acompanha a rolagem como a de
-//! um `sticky` ([`crate::StickyBox::pin`]).
+//! um `sticky` ([`StickyBox::pin`]).
 
+use super::sticky::StickyBox;
 use super::*;
 
 /// Marca, no dono da camada, que ela é a de um fixo na lista da página (o
@@ -183,6 +184,9 @@ pub(crate) fn settle(
             bounds: viewport,
             inset: [None; 4],
             scroll_parent: None,
+            port: None,
+            outer: None,
+            fixed: false,
             pin: true,
         });
     }
