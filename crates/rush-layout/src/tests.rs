@@ -4,6 +4,7 @@ use rush_gfx::LineMetrics;
 use rush_style::{compute_styles, StyleContext};
 
 mod canvas;
+mod grid;
 mod sticky;
 
 /// Fonte monoespaçada fictícia: cada caractere mede metade do tamanho.

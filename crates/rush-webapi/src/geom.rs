@@ -719,6 +719,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     let stuck = rush_layout::sticky::Stuck::new(&s.doc, &tree.sticky);
     s.stuck = std::cell::RefCell::new(stuck.into());
     s.spills = tree.spills.iter().copied().collect();
+    s.grids = std::mem::take(&mut tree.grids);
     // As medidas de texto daqui podem ser aproximadas: valem os limites, mas quem
     // diz a posição (e se houve rolagem) é o layout do motor.
     for sc in &tree.scrolls {

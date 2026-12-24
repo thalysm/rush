@@ -29,12 +29,12 @@ mod inline;
 mod intrinsic;
 mod multicol;
 pub mod pins;
-pub mod probe;
 pub mod selection;
 pub mod sticky;
 mod table;
 
 pub use control::{field_geom, FieldDate, FieldGeom, FieldRow, FieldText};
+pub use grid::{GridLines, Grids};
 pub use selection::{
     collect_text_runs, document_runs, extract_selected_text, hit_test_text, hit_test_text_strict,
     select_all_range, selection_rects, word_range_at, Origin, TextPiece, TextPos, TextRun,
@@ -209,6 +209,8 @@ pub struct LayoutTree {
     /// Da ponta da caixa de um elemento até onde vão as linhas dele, quando
     /// passam dela (mesmo cortadas por reticências ou `line-clamp`).
     pub spills: Vec<(NodeId, Rect)>,
+    /// Trilhas usadas pelas grades (pode ter nós que já saíram).
+    pub grids: Grids,
 }
 
 /// Chave de reutilização de uma subárvore de bloco.
@@ -258,6 +260,8 @@ struct BoxOut {
 pub struct LayoutCache {
     widths: rush_dom::NodeMap<(f32, f32)>,
     blocks: rush_dom::NodeMap<CachedBlock>,
+    /// Quem sai de `blocks` mantém as trilhas do layout em que entrou.
+    grids: Grids,
 }
 
 impl LayoutCache {
@@ -519,6 +523,10 @@ pub fn layout_with_cache(
         Some(c) => (std::mem::take(&mut c.widths), std::mem::take(&mut c.blocks)),
         None => (rush_dom::NodeMap::default(), rush_dom::NodeMap::default()),
     };
+    let grids = cache
+        .as_deref_mut()
+        .map(|c| std::mem::take(&mut c.grids))
+        .unwrap_or_default();
     let mut l = Lay {
         doc,
         st: styles,
@@ -567,6 +575,8 @@ pub fn layout_with_cache(
         kept: 0,
         root_content: 0.0,
         subgrids: Default::default(),
+        row_subgrids: Default::default(),
+        grids,
         break_log: None,
     };
     let t0 = std::time::Instant::now();
@@ -647,6 +657,7 @@ pub fn layout_with_cache(
         }
         c.widths = widths;
         c.blocks = blocks_c;
+        c.grids = l.grids.clone();
     }
     let mut links = std::mem::take(&mut l.links);
     let mut spills = Vec::new();
@@ -656,6 +667,7 @@ pub fn layout_with_cache(
         }
         !l.spill
     });
+    let grids = std::mem::take(&mut l.grids);
     let mut sticky = l.take_sticky();
     l.pin_backgrounds(&mut sticky);
     let scrolls = std::mem::take(&mut l.scrolls_out);
@@ -674,6 +686,7 @@ pub fn layout_with_cache(
         scrolls,
         texts,
         spills,
+        grids,
     };
     if view_scroll[0] != 0.0 || view_scroll[1] != 0.0 {
         sticky::apply(
@@ -1232,6 +1245,8 @@ struct Lay<'a> {
     root_content: f32,
     /// Trilhas do grid pai para os itens com `subgrid`: (larguras, espaço).
     subgrids: rush_dom::NodeMap<(Vec<f32>, f32)>,
+    row_subgrids: rush_dom::NodeMap<grid::Sub>,
+    grids: Grids,
     /// Trechos indivisíveis do fluxo em colunas em construção.
     break_log: Option<Vec<(f32, f32)>>,
 }
@@ -2483,7 +2498,8 @@ impl<'a> Lay<'a> {
             && (bfc || !self.floats_below(y))
             && !s.has_transform()
             && !s.will_animate
-            && !s.grid_cols.as_ref().is_some_and(|g| g.subgrid);
+            && !s.grid_cols.as_ref().is_some_and(|g| g.subgrid)
+            && !s.grid_rows.as_ref().is_some_and(|g| g.subgrid);
         let bkey = BlockKey {
             cb_w: cb_w.to_bits(),
             cb_h: self.cb_h.map(f32::to_bits),
@@ -2743,9 +2759,18 @@ impl<'a> Lay<'a> {
         } else {
             let asked = self.asked.get();
             let outer = bfc.then(|| std::mem::take(&mut self.floats));
+            // Altura vinda da proporção: é o mínimo, o conteúdo a faz crescer.
+            let room = match hd.def {
+                Some(h) if grows => HDef {
+                    def: None,
+                    min: h,
+                    ..hd
+                },
+                _ => hd,
+            };
             let mut h = match s.display {
-                d if d.is_flex() => self.flex(node, s, cx, cy, hz.w, hd),
-                d if d.is_grid() => self.grid(node, s, cx, cy, hz.w, hd),
+                d if d.is_flex() => self.flex(node, s, cx, cy, hz.w, room),
+                d if d.is_grid() => self.grid(node, s, cx, cy, hz.w, room),
                 _ if table => self.table(node, s, &table_cols, cx, cy, hz.w, hd),
                 _ => match columns_of(s) {
                     Some(c) => self.columns(node, s, c, cx, cy, hz.w, hd),

@@ -726,6 +726,8 @@ pub struct ComputedStyle {
     pub col_gap: f32,
     /// `column-gap: normal` (0 em flex/grid, 1em entre colunas de texto).
     pub col_gap_normal: bool,
+    /// Idem, `row-gap`.
+    pub row_gap_normal: bool,
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Len,
@@ -865,6 +867,7 @@ impl ComputedStyle {
             row_gap: 0.0,
             col_gap: 0.0,
             col_gap_normal: true,
+            row_gap_normal: true,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Len::Auto,

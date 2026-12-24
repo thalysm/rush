@@ -323,7 +323,7 @@ impl Renderer {
                     self.devtools.overlays.push(n);
                 }
                 if on != had {
-                    self.devtools_overlays_changed();
+                    self.full = true;
                 }
                 Ok(on.to_string())
             }
@@ -412,7 +412,7 @@ impl Renderer {
     fn devtools_clear_marks(&mut self) {
         if !self.devtools.overlays.is_empty() {
             self.devtools.overlays.clear();
-            self.devtools_overlays_changed();
+            self.full = true;
         }
         if rush_style::state::clear_forced() {
             if let Some(l) = self.page.as_mut().and_then(|p| p.live.as_mut()) {
@@ -420,16 +420,6 @@ impl Renderer {
             }
             self.full = true;
         }
-    }
-
-    /// As trilhas das grades só são anotadas com algum realce ligado, e num
-    /// layout feito depois disso.
-    fn devtools_overlays_changed(&mut self) {
-        rush_layout::probe::watch_grids(!self.devtools.overlays.is_empty());
-        if let Some(l) = self.page.as_mut().and_then(|p| p.live.as_mut()) {
-            l.invalidate_dom();
-        }
-        self.full = true;
     }
 
     fn devtools_highlight(&mut self, n: Option<NodeId>) {

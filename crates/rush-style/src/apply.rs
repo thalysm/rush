@@ -2525,6 +2525,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 (Some(r), Some(cg)) => {
                     s.row_gap = r;
                     s.col_gap = cg;
+                    s.row_gap_normal = v0.is_ident("normal");
                     s.col_gap_normal = vals[vals.len() - 1].is_ident("normal");
                     true
                 }
@@ -2533,6 +2534,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         }
         "row-gap" | "grid-row-gap" if kw == "normal" => {
             s.row_gap = 0.0;
+            s.row_gap_normal = true;
             true
         }
         "column-gap" | "grid-column-gap" if kw == "normal" => {
@@ -2540,7 +2542,11 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             s.col_gap_normal = true;
             true
         }
-        "row-gap" | "grid-row-gap" => set!(s.row_gap, px(v0, c)),
+        "row-gap" | "grid-row-gap" => {
+            let ok = set!(s.row_gap, px(v0, c));
+            s.row_gap_normal &= !ok;
+            ok
+        }
         "column-gap" | "grid-column-gap" => {
             let ok = set!(s.col_gap, px(v0, c));
             s.col_gap_normal &= !ok;

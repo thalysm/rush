@@ -3588,9 +3588,13 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "gap" | "grid-gap" => {
             s.row_gap = src.row_gap;
             s.col_gap = src.col_gap;
+            s.row_gap_normal = src.row_gap_normal;
             s.col_gap_normal = src.col_gap_normal;
         }
-        "row-gap" | "grid-row-gap" => s.row_gap = src.row_gap,
+        "row-gap" | "grid-row-gap" => {
+            s.row_gap = src.row_gap;
+            s.row_gap_normal = src.row_gap_normal;
+        }
         "column-gap" | "grid-column-gap" => {
             s.col_gap = src.col_gap;
             s.col_gap_normal = src.col_gap_normal;

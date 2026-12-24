@@ -1848,3 +1848,29 @@ fn scroll_size_counts_cut_lines() {
     assert_eq!(size("f"), "100x20");
     assert_eq!(size("g"), "100x20");
 }
+
+#[test]
+fn grid_template_is_resolved_to_used_tracks() {
+    let (mut page, mut web) = page_with(
+        r#"<style>body{margin:0} div{display:grid;width:400px}
+           #a{grid-template-columns:[ini] 1fr [meio] 3fr [fim];gap:0}
+           #b{grid-template-columns:repeat(auto-fill,minmax(90px,1fr));column-gap:10px;grid-auto-rows:30px}
+           #c{display:none;grid-template-columns:1fr 2fr}</style>
+           <div id=a><i></i></div><div id=b><i></i><i></i></div><div id=c></div>
+           <div id=d></div>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    let mut get = |id: &str, prop: &str| {
+        let js = format!("getComputedStyle(document.getElementById('{id}')).{prop}");
+        eval(&mut page, &mut web, &js)
+    };
+    let cols = "gridTemplateColumns";
+    assert_eq!(get("a", cols), "[ini] 100px [meio] 300px [fim]");
+    assert_eq!(get("b", cols), "92.5px 92.5px 92.5px 92.5px");
+    assert_eq!(get("b", "gridTemplateRows"), "30px");
+    // Sem caixa, vale o que foi declarado.
+    assert_eq!(get("c", cols), "1fr 2fr");
+    assert_eq!(get("d", cols), "none");
+}
