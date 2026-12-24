@@ -37,6 +37,7 @@ mod encoding;
 mod fields;
 pub mod frames;
 mod geom;
+mod icu;
 pub mod idna;
 mod importmap;
 mod keyfmt;
@@ -74,6 +75,7 @@ use rush_style::{Position, StyleContext};
 
 pub use autofill::{Polled, Visible};
 pub use fields::PickerAsk;
+pub use icu::{set_local_zone, system_zone_name};
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
@@ -244,7 +246,10 @@ impl WarmRuntime {
         s.platform.service_worker = opts.service_worker;
         s.worker_side = side;
         s.frames = frames::FrameState::new(opts.frame);
+        icu::install();
         let mut rt = Runtime::new();
+        // O mesmo de `navigator.language`.
+        rt.set_default_locale("pt-BR");
         rt.set_auto_microtasks(false);
         rt.set_console(|level, msg| {
             let tag = match level {

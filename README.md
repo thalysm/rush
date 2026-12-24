@@ -322,7 +322,8 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
   ([ADR 0006](docs/adr/0006-renderizacao-por-cpu.md)).
 - WebGL roda na CPU: cenas leves vão bem, PBR e jogos em tela cheia ficam
   abaixo de 60 fps; sem MSAA nem texturas comprimidas por enquanto.
-- `Intl` cobre só alguns idiomas (en-US e pt-BR); `Intl.Segmenter` ainda não existe.
+- `Intl`: en-US e pt-BR são do próprio motor; os outros idiomas e os fusos vêm
+  do Windows (10 versão 1903 em diante). `Intl.Segmenter` ainda não existe.
 - `<iframe>`: na impressão e no PDF saem vazios, e um quadro da mesma origem da
   página não dá acesso ao documento dele.
 - Sem extensões e sem sincronização de contas.
