@@ -491,7 +491,8 @@
          placeholder: 'https://exemplo.com/busca?q=%s', width: '340px', show: function () { return S.search.engine === 'custom'; } }]
     ] },
     { id: 'conteudo', key: 'content', ico: 'C', title: 'Conteúdo', lead: 'Como as páginas são mostradas e o que elas podem fazer.', groups: [
-      [{ key: 'content.default_zoom', type: 'slider', min: 50, max: 250, step: 10, unit: '%', label: 'Zoom padrão', desc: 'Para abas novas; Ctrl + e Ctrl − ajustam cada aba.' },
+      [{ key: 'content.default_zoom', type: 'slider', min: 50, max: 250, step: 10, unit: '%', label: 'Zoom padrão', desc: 'Para os sites sem zoom próprio. Ctrl + e Ctrl −, ou Ctrl e a roda do mouse, mudam o do site aberto.' },
+       { type: 'zooms', label: 'Zoom por site', desc: 'tamanho ampliar reduzir restaurar lista' },
        { key: 'content.min_font_size', type: 'slider', min: 0, max: 24, step: 1, unit: ' px', label: 'Tamanho mínimo de fonte',
          desc: 'Texto menor que isso cresce. 0 desliga.', fmt: function (v) { return v ? v + ' px' : 'Desligado'; } }],
       [{ key: 'content.font_sans', type: 'font', label: 'Fonte sem serifa', desc: 'Para sans-serif.' },
@@ -733,6 +734,29 @@
     return { el: el, update: function () {} };
   }
 
+  // Sites com zoom próprio (zoom.json); o × volta o site ao padrão.
+  function siteZooms() {
+    var chips = h('div', { class: 'chips' });
+    var note = h('span', {});
+    var el = h('div', { class: 'row col' }, [
+      h('div', { class: 'label' }, [h('b', { text: 'Zoom por site' }), note]), chips]);
+    function got(r) {
+      if (!r.ok) return;
+      note.textContent = r.value.length ? 'Lembrado em cada site; o × volta ao zoom padrão.'
+        : 'Nenhum: todos os sites estão no zoom padrão.';
+      chips.textContent = '';
+      r.value.forEach(function (z) {
+        var x = h('span', { class: 'x', text: '×', title: 'Voltar ao zoom padrão' });
+        x.addEventListener('click', function () { R.forgetZoom(z.site).then(got); });
+        chips.appendChild(h('span', { class: 'chip' }, [z.site + ' · ' + z.percent + '%', x]));
+      });
+    }
+    function refresh() { R.zooms().then(got); }
+    refresh();
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(); });
+    return { el: el, update: function () {} };
+  }
+
   // Listas do bloqueador: o que cada uma tem, quando foi baixada e o total
   // de regras. Enquanto baixa (ou monta), pergunta de novo a cada segundo.
   function filterLists() {
@@ -826,6 +850,9 @@
             ctl = { el: row, update: function () {} };
           } else if (item.type === 'permissions') {
             ctl = sitePermissions();
+            row = ctl.el;
+          } else if (item.type === 'zooms') {
+            ctl = siteZooms();
             row = ctl.el;
           } else if (item.type === 'filters') {
             ctl = filterLists();

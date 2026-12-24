@@ -126,6 +126,9 @@ impl App {
         self.cfg.metrics = Metrics::from_settings(&s);
         self.cfg.keymap = Keymap::from_settings(&s.shortcuts);
         self.apply_runtime_prefs();
+        if old.content.default_zoom != s.content.default_zoom {
+            self.refresh_zoom();
+        }
         if old.appearance.start_compact != s.appearance.start_compact {
             self.compact = s.appearance.start_compact;
             self.peek = false;
@@ -259,6 +262,10 @@ impl App {
         }
         // Permissões dos sites (lista, revogar): decisões no perfil.
         if let Some(r) = privileged::handle_permissions_op(Some(&url), &req) {
+            self.send_privileged(tab, r);
+            return;
+        }
+        if let Some(r) = privileged::handle_zoom_op(Some(&url), &req) {
             self.send_privileged(tab, r);
             return;
         }
@@ -478,12 +485,9 @@ impl App {
             Action::Reload => self.reload(),
             Action::Home => self.go_home(),
             Action::Find => self.open_find(),
-            Action::ZoomIn => self.set_zoom(self.active_zoom() + super::ZOOM_STEP),
-            Action::ZoomOut => self.set_zoom(self.active_zoom() - super::ZOOM_STEP),
-            Action::ZoomReset => {
-                let z = self.cfg.default_zoom();
-                self.set_zoom(z);
-            }
+            Action::ZoomIn => self.zoom_by(1),
+            Action::ZoomOut => self.zoom_by(-1),
+            Action::ZoomReset => self.zoom_reset(),
             Action::ToggleCompact => {
                 self.compact = !self.compact;
                 self.peek = false;
@@ -719,8 +723,8 @@ impl App {
     /// Põe nesta janela (vazia) as abas de uma janela salva: só a ativa
     /// carrega já; as outras ficam "dormindo" e carregam quando escolhidas.
     pub(super) fn restore_window(&mut self, saved: &Session) {
-        let zoom = self.cfg.default_zoom();
         for t in &saved.tabs {
+            let zoom = self.zoom_of(t.url().unwrap_or(""));
             let id = self.tabs.open();
             let clock = self.shared.tick();
             if let Some(tab) = self.tabs.get_mut(id) {
@@ -762,9 +766,9 @@ impl App {
             return;
         };
         self.x.ws = front.workspaces.clone();
-        let zoom = self.cfg.default_zoom();
         let pinned = saved.windows.iter().flat_map(|w| &w.tabs);
         for t in pinned.filter(|t| t.pinned) {
+            let zoom = self.zoom_of(t.url().unwrap_or(""));
             let id = self.tabs.open();
             let clock = self.shared.tick();
             if let Some(tab) = self.tabs.get_mut(id) {

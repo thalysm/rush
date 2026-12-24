@@ -319,6 +319,8 @@ pub(super) struct Extras {
     /// "O Rush fechou sem avisar" (`rescue.rs`).
     pub offer_restore: bool,
     pub rescue_hover: Option<super::rescue::Act>,
+    /// O cartão do zoom (`zoom.rs`).
+    pub zoom: super::zoom::ZoomUi,
     /// Item sob o mouse num painel (`id` do botão).
     pub hover: Option<u32>,
 }
@@ -341,6 +343,7 @@ impl Extras {
             picker: Default::default(),
             offer_restore: false,
             rescue_hover: None,
+            zoom: Default::default(),
             hover: None,
         }
     }
@@ -421,6 +424,7 @@ impl App {
                 self.redraw();
             }
             Notice::History => {}
+            Notice::Zoom => self.refresh_zoom(),
             Notice::DownloadDone(name, err) => {
                 let (title, body, error) = match err {
                     None => ("Download concluído".to_string(), name, false),
@@ -975,6 +979,7 @@ impl App {
             || self.x.ws_rename.is_some()
             || self.x.finder.is_some()
             || self.rescue_shown()
+            || self.zoom_shown()
             || self.fill_shown()
             || self.picker_shown()
             || self.autoscrolling()
@@ -1472,6 +1477,7 @@ impl App {
     /// Desenha os painéis (por cima de tudo).
     pub(super) fn paint_extras(&self, p: &mut Painter) {
         self.paint_rescue(p);
+        self.paint_zoom(p);
         self.paint_fill(p);
         self.paint_picker(p);
         self.paint_finder(p);
@@ -1486,6 +1492,7 @@ impl App {
         let in_finder = self.finder_move(x, y)
             || self.picker_move(x, y)
             || self.fill_move(x, y)
+            || self.zoom_move(x, y)
             || self.rescue_move(x, y);
         let (areas, buttons) = self.panel_buttons(None);
         let over = in_finder || areas.iter().any(|a| a.contains(x, y));
@@ -1531,7 +1538,10 @@ impl App {
         let (areas, buttons) = self.panel_buttons(None);
         if !areas.iter().any(|a| a.contains(x, y))
             && self.x.menu.is_none()
-            && (self.picker_click(button) || self.fill_click(button) || self.rescue_click(button))
+            && (self.picker_click(button)
+                || self.fill_click(button)
+                || self.zoom_click(button)
+                || self.rescue_click(button))
         {
             return true;
         }

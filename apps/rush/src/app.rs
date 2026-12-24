@@ -51,6 +51,7 @@ mod shot;
 mod sidebar;
 mod urlbar;
 mod windows;
+mod zoom;
 
 pub use windows::Browser;
 use windows::{Ctx, Shared};
@@ -130,9 +131,8 @@ fn window_hwnd(w: &Window) -> Option<isize> {
 }
 
 const MAX_CLOSED_TABS: usize = 16;
-const ZOOM_MIN: f32 = 0.5;
-const ZOOM_MAX: f32 = 2.5;
-const ZOOM_STEP: f32 = 0.1;
+const ZOOM_MIN: f32 = crate::site_zoom::MIN;
+const ZOOM_MAX: f32 = crate::site_zoom::MAX;
 
 fn rasterize_logo(size: u32) -> Option<Image> {
     let doc = rush_html::parse(crate::internal::logo_source(size));
@@ -679,22 +679,6 @@ impl App {
         }
     }
 
-    fn set_zoom(&mut self, new_zoom: f32) {
-        // A tela imitada tem o próprio ajuste.
-        if self.tabs.is_empty() || self.device_view().is_some() {
-            return;
-        }
-        let z = ((new_zoom * 10.0).round() / 10.0).clamp(ZOOM_MIN, ZOOM_MAX);
-        if let Some(c) = self.tabs.active_mut().content.as_mut() {
-            if (c.zoom - z).abs() < 0.001 {
-                return;
-            }
-            c.zoom = z;
-            self.sync_visibility();
-            self.redraw();
-        }
-    }
-
     /// Viewport (px CSS) e tamanho em px físicos do cartão da página.
     fn viewport(&self) -> (Viewport, (u32, u32)) {
         let zoom = self.active_zoom();
@@ -846,7 +830,7 @@ impl App {
         // Processo novo já em paralelo com a busca do documento.
         let fresh = missing.then(|| self.spawn_host());
         let clock = self.shared.tick();
-        let zoom = self.cfg.default_zoom();
+        let zoom = self.zoom_of(&url);
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
         };
@@ -1017,6 +1001,7 @@ impl App {
             .get_mut(id)
             .and_then(|t| t.content.as_mut()?.next.take())
             .filter(|(nav, h)| *nav == seq && h.alive());
+        let zoom = self.zoom_of(result.as_ref().map_or(&url, |r| &r.url));
         let fresh = swap.then(|| next.map_or_else(|| self.spawn_host(), |(_, h)| Ok(h)));
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
@@ -1024,6 +1009,8 @@ impl App {
         let Some(c) = tab.content.as_mut() else {
             return;
         };
+        // Antes do primeiro quadro: a página nova já nasce no zoom do site.
+        c.zoom = zoom;
         match fresh {
             // Outro site: processo novo (o antigo morre com o `Host`).
             Some(Ok(h)) => {
@@ -1175,6 +1162,7 @@ impl App {
             }
         }
         self.close_shot();
+        self.close_zoom();
         self.close_fill_menu();
         self.close_picker();
         // Os pixels guardados eram da aba anterior.
@@ -1539,6 +1527,7 @@ impl App {
                 }
                 self.record_history(&url, &resolved_title);
                 self.on_committed_extra(id, &url);
+                self.zoom_committed(id, &url);
                 self.cfg.mark_session();
                 if active {
                     // Era de um link da página que saiu.
@@ -3118,25 +3107,8 @@ impl App {
             let show_star = m.show_bookmark && !t.url().starts_with("about:");
             let star_w = if show_star { 26.0 } else { 0.0 }
                 + self.badges(g).iter().map(|(_, r)| r.w).sum::<f32>();
-            let zoom = self.active_zoom();
-            let zoom_badge =
-                ((zoom - 1.0).abs() > 0.01).then(|| format!("{}%", (zoom * 100.0).round() as u32));
-            let badge_w = zoom_badge
-                .as_ref()
-                .map_or(0.0, |b| p.measure(b, FontSpec::new(11.0)) + 16.0);
-            let text = p.ellipsize(
-                &shown,
-                f,
-                (url.right() - pad - x - badge_w - star_w).max(20.0),
-            );
+            let text = p.ellipsize(&shown, f, (url.right() - pad - x - star_w).max(20.0));
             p.text_in(url, x, &text, f, color);
-            if let Some(zb) = zoom_badge {
-                let zf = FontSpec::new(11.0);
-                let bw = p.measure(&zb, zf) + 10.0;
-                let br = Rect::new(url.right() - pad - bw - star_w + 4.0, url.y + 9.0, bw, 20.0);
-                p.rrect(br, 6.0, th.active);
-                p.text_in(br, br.x + 5.0, &zb, zf, th.text);
-            }
             if show_star {
                 self.paint_bookmark_star(p, g, now);
             }
@@ -3300,6 +3272,7 @@ impl App {
             self.shot_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
+            self.zoom_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -3398,6 +3371,7 @@ impl App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.top_mouse_left();
+                self.zoom_move(-1.0, -1.0);
                 if self.mouse_in_page {
                     self.mouse_in_page = false;
                     self.send_input(InputEvent::MouseLeave, false);

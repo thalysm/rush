@@ -95,7 +95,7 @@ pub fn clear_data(
     c
 }
 
-/// Apaga tudo de um site: cookies, cache, `localStorage` e permissões.
+/// Apaga tudo de um site: cookies, cache, `localStorage`, permissões e zoom.
 pub fn clear_site(loader: &AppLoader, host: &str) -> (usize, usize) {
     let cookies = loader.net.clear_cookies_where(None, Some(host));
     let cache = loader.net.clear_cache_where(None, Some(host));
@@ -107,6 +107,7 @@ pub fn clear_site(loader: &AppLoader, host: &str) -> (usize, usize) {
         p.reset_origin(&origin);
     }
     drop(p);
+    crate::site_zoom::forget(host);
     notify::send(Notice::Permissions);
     notify::send(Notice::DataCleared);
     (cookies, cache)
