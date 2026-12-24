@@ -19,7 +19,7 @@ const GB18030: (usize, usize) = (JIS0212.0 + JIS0212.1, 23940);
 const EUC_KR: (usize, usize) = (GB18030.0 + GB18030.1, 23750);
 const BIG5: (usize, usize) = (EUC_KR.0 + EUC_KR.1, 19782);
 const BIG5_HIGH: usize = BIG5.0 + BIG5.1;
-const GB_RANGES: usize = BIG5_HIGH + (BIG5.1 + 15) / 16;
+const GB_RANGES: usize = BIG5_HIGH + BIG5.1.div_ceil(16);
 
 fn cell(i: usize) -> u16 {
     TABLES

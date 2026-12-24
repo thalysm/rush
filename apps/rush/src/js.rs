@@ -532,6 +532,7 @@ impl PageJs {
     /// de animação. Com `live_boxes`, o
     /// embutidor (`Live`) entrega as caixas depois de cada layout dele
     /// ([`PageJs::sync_boxes`]): o JS não refaz o layout do zero sozinho.
+    #[allow(clippy::too_many_arguments)]
     pub fn pump(
         &mut self,
         page: &mut Page,
