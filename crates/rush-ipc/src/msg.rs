@@ -9,13 +9,15 @@
 use crate::dialog::{DialogAnswer, DialogAsk};
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::fill::{FillCmd, FillEvent};
+use crate::find::{FindCmd, FindNote};
+use crate::forms::FormState;
 use crate::picker::{PickerAnswer, PickerAsk};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -347,11 +349,13 @@ pub const MAX_READER: usize = 8 << 20;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToRenderer {
     /// A entrada do histórico em que vai o próximo `Commit`: quantas há
-    /// antes e depois dela e, se ela já foi vista, a rolagem.
+    /// antes e depois dela e, se ela já foi vista, a rolagem e o que estava
+    /// preenchido.
     Entry {
         before: u32,
         after: u32,
         scroll: f32,
+        form: FormState,
     },
     /// O documento da navegação `nav` foi pedido e deve chegar em seguida:
     /// dá para ir preparando o ambiente dele.
@@ -427,11 +431,7 @@ pub enum ToRenderer {
     /// Para o carregamento da navegação atual sem encerrar o processo.
     Stop,
     /// Busca de texto na página (`Ctrl+F`).
-    Find {
-        query: String,
-        forward: bool,
-        step: bool,
-    },
+    Find(FindCmd),
     /// Consulta de menu de contexto (botão direito em `x, y` CSS).
     ContextQuery {
         id: u32,
@@ -832,10 +832,9 @@ pub enum ToBrowser {
         reason: String,
     },
     Copy(String),
-    FindResult {
-        current: u32,
-        total: u32,
-    },
+    Find(FindNote),
+    /// O que está preenchido na página (muda conforme a pessoa mexe).
+    Form(FormState),
     ContextMenu {
         id: u32,
         x: f32,
@@ -1307,15 +1306,9 @@ impl ToRenderer {
                 e.finish()
             }
             ToRenderer::Stop => Enc::new(16).finish(),
-            ToRenderer::Find {
-                query,
-                forward,
-                step,
-            } => {
+            ToRenderer::Find(c) => {
                 let mut e = Enc::new(17);
-                e.str(query);
-                e.bool(*forward);
-                e.bool(*step);
+                crate::find::put_cmd(&mut e, c);
                 e.finish()
             }
             ToRenderer::ContextQuery { id, x, y } => {
@@ -1387,11 +1380,13 @@ impl ToRenderer {
                 before,
                 after,
                 scroll,
+                form,
             } => {
                 let mut e = Enc::new(84);
                 e.u32(*before);
                 e.u32(*after);
                 e.f32(*scroll);
+                form.put(&mut e);
                 e.finish()
             }
             ToRenderer::Expect { nav, url } => {
@@ -1708,11 +1703,7 @@ impl ToRenderer {
                 ToRenderer::WsEvent { id, event }
             }
             16 => ToRenderer::Stop,
-            17 => ToRenderer::Find {
-                query: d.str(MAX_TEXT)?,
-                forward: d.bool()?,
-                step: d.bool()?,
-            },
+            17 => ToRenderer::Find(crate::find::get_cmd(&mut d)?),
             18 => ToRenderer::ContextQuery {
                 id: d.u32()?,
                 x: get_coord(&mut d)?,
@@ -1797,6 +1788,7 @@ impl ToRenderer {
                 before: d.u32()?,
                 after: d.u32()?,
                 scroll: d.f32()?,
+                form: FormState::get(&mut d)?,
             },
             83 => ToRenderer::Expect {
                 nav: d.u64()?,
@@ -2125,10 +2117,14 @@ impl ToBrowser {
                 e.str(s);
                 e.finish()
             }
-            ToBrowser::FindResult { current, total } => {
+            ToBrowser::Find(n) => {
                 let mut e = Enc::new(24);
-                e.u32(*current);
-                e.u32(*total);
+                crate::find::put_note(&mut e, n);
+                e.finish()
+            }
+            ToBrowser::Form(f) => {
+                let mut e = Enc::new(155);
+                f.put(&mut e);
                 e.finish()
             }
             ToBrowser::ContextMenu { id, x, y, link } => {
@@ -2656,10 +2652,8 @@ impl ToBrowser {
             124 => ToBrowser::HistoryGo(d.u32()? as i32),
             22 => ToBrowser::HistoryPush(d.str(MAX_URL)?),
             23 => ToBrowser::Copy(d.str(MAX_BODY)?),
-            24 => ToBrowser::FindResult {
-                current: d.u32()?,
-                total: d.u32()?,
-            },
+            24 => ToBrowser::Find(crate::find::get_note(&mut d)?),
+            155 => ToBrowser::Form(FormState::get(&mut d)?),
             25 => ToBrowser::ContextMenu {
                 id: d.u32()?,
                 x: get_coord(&mut d)?,

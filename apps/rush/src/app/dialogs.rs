@@ -546,11 +546,17 @@ impl App {
 
     /// O cartão tem um campo com o foco (texto do IME).
     pub(super) fn sheet_typing(&self) -> bool {
-        !self.url_focus && self.front_sheet().is_some_and(Sheet::typing)
+        !self.typing_elsewhere() && self.front_sheet().is_some_and(Sheet::typing)
     }
 
     pub(super) fn sheet_insert(&mut self, s: &str) -> bool {
-        !self.url_focus && self.front_sheet_mut().is_some_and(|c| c.insert(s))
+        !self.typing_elsewhere() && self.front_sheet_mut().is_some_and(|c| c.insert(s))
+    }
+
+    /// O teclado é do endereço ou da busca: um cartão que aparece não toma
+    /// o que a pessoa está digitando.
+    fn typing_elsewhere(&self) -> bool {
+        self.url_focus || self.find.typing()
     }
 
     fn sheet_choice(&mut self, choice: Choice) {
@@ -573,15 +579,11 @@ impl App {
     }
 
     pub(super) fn sheet_key(&mut self, ev: &KeyEvent) -> bool {
-        if self.url_focus || self.find_open {
+        if self.typing_elsewhere() {
             return false;
         }
-        let ctrl = self.mods.control_key() || self.mods.super_key();
-        let (alt, shift) = (self.mods.alt_key(), self.mods.shift_key());
-        let Some(done) = self
-            .front_sheet_mut()
-            .and_then(|c| c.key(ev, ctrl, alt, shift))
-        else {
+        let mods = self.mods;
+        let Some(done) = self.front_sheet_mut().and_then(|c| c.key(ev, mods)) else {
             return false;
         };
         if let Some(choice) = done {
@@ -608,19 +610,23 @@ impl App {
         let (x, y) = self.mouse;
         let (card, fonts) = (self.geom().card, self.fonts.clone());
         let on_page = self.hit(x, y) == Hit::Page;
+        let shift = self.mods.shift_key();
         let Some(c) = self.front_sheet_mut() else {
             return false;
         };
         let inside = c.contains(card, &fonts, x, y);
         let choice = (inside && button == MouseButton::Left)
-            .then(|| c.click(card, &fonts, x, y))
+            .then(|| c.click(card, &fonts, x, y, shift))
             .flatten();
-        if !inside && !on_page {
+        // A barra de busca continua usável ao lado do cartão.
+        let on_find = self.find_bar_rect().is_some_and(|r| r.contains(x, y));
+        if !inside && (!on_page || on_find) {
             return false;
         }
         if self.url_focus {
             self.blur_url();
         }
+        self.find.focus = false;
         if let Some(choice) = choice {
             self.sheet_choice(choice);
         }

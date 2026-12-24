@@ -5,8 +5,11 @@
 <style>
 /*COMMON_CSS*/
 .nav {
-  position: fixed; top: 0; left: 0; bottom: 0; width: 230px; padding: 26px 14px;
+  position: fixed; top: 0; left: 0; bottom: 0; width: 230px; box-sizing: border-box; padding: 26px 14px 0;
+  display: flex; flex-direction: column;
 }
+/* Numa janela baixa as seções rolam entre a busca e o rodapé. */
+#navitems { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .nav .brand { display: flex; align-items: center; gap: 10px; padding: 0 10px 18px; }
 .nav .brand h1 { font-size: 19px; }
 .nav .search {
@@ -23,11 +26,12 @@
 .nav .item:hover { background: var(--hover); color: var(--text); }
 .nav .item.on { background: var(--active); color: var(--text); font-weight: 600; }
 .nav .item .ico {
-  width: 22px; height: 22px; border-radius: 7px; text-align: center; line-height: 22px;
-  font-size: 12px; font-weight: 700; background: var(--soft); color: var(--accent);
+  width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0; display: flex; align-items: center;
+  justify-content: center; background: var(--soft); color: var(--accent);
 }
+.nav .item .ico svg { width: 15px; height: 15px; display: block; }
 .nav .item.on .ico { background: var(--accent); color: var(--on-accent); }
-.nav .foot { position: absolute; left: 26px; bottom: 22px; font-size: 12px; color: var(--dim); }
+.nav .foot { padding: 12px 12px 20px; font-size: 12px; color: var(--dim); }
 .main { margin-left: 230px; padding: 30px 40px 120px 26px; max-width: 900px; }
 .section { margin-bottom: 34px; }
 .section > h2 { font-size: 22px; margin: 0 0 4px; }
@@ -103,6 +107,18 @@
 .chip.perm { gap: 10px; padding-left: 12px; }
 .chip.perm b { font-weight: 600; font-size: 12.5px; }
 .seg.mini div { padding: 3px 9px; font-size: 11.5px; }
+/* Janela estreita: as seções vão para cima da página. */
+@media (max-width: 720px) {
+  .nav { position: static; width: auto; padding: 20px 18px 0; }
+  .nav .brand { padding: 0 0 14px; }
+  .nav .search { width: 100%; }
+  #navitems { display: flex; flex-wrap: wrap; gap: 4px; overflow: visible; }
+  .nav .item { padding: 5px 10px 5px 6px; gap: 7px; font-size: 13px; margin: 0; }
+  .nav .foot { display: none; }
+  .main { margin-left: 0; padding: 22px 18px 90px; }
+  .row { flex-wrap: wrap; gap: 10px; }
+  .row .label { flex-basis: 240px; }
+}
 .path { font-family: Consolas, monospace; font-size: 12px; color: var(--dim); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
 <body>

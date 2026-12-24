@@ -27,15 +27,15 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use super::{
-    max_bg_tabs, max_total_mb, pick_discard_victim, window_hwnd, window_icon, App, ClosedTab,
-    TabContent, UserEvent, Win, MAX_CLOSED_TABS,
+    max_bg_tabs, max_total_mb, pick_discard_victim, window_hwnd, window_icon, App, TabContent,
+    UserEvent, Win, MAX_CLOSED_TABS,
 };
 use crate::crashes::Running;
 use crate::host::{self, Isolation};
 use crate::internal::AppLoader;
 use crate::launch::{self, Launch};
 use crate::omnibox::OpenTab;
-use crate::session::{self, Bounds, Session, State};
+use crate::session::{self, Bounds, SavedTab, Session, State};
 use crate::settings::{self, StartupMode};
 
 /// Abertas de uma vez no máximo (uma página não enche a tela de janelas).
@@ -44,7 +44,7 @@ const MAX_WINDOWS: usize = 40;
 /// O que foi fechado e pode voltar (`Ctrl+Shift+T`), do mais antigo ao mais
 /// recente, de todas as janelas.
 pub(super) enum Closed {
-    Tab(ClosedTab),
+    Tab(SavedTab),
     Window(Session),
 }
 

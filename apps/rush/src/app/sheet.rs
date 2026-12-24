@@ -7,9 +7,10 @@
 use rush_gfx::Rect;
 use rush_text::Fonts;
 use winit::event::KeyEvent;
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-use super::panels::{panel_bg, Field};
+use super::field::{Field, FieldKey};
+use super::panels::panel_bg;
 use super::*;
 
 const WIDTH: f32 = 440.0;
@@ -38,11 +39,10 @@ pub(super) enum Choice {
     Cancel,
 }
 
-/// Campo de uma linha. `all`: tudo selecionado, como ao chegar nele.
+/// Campo de uma linha.
 pub(super) struct Input {
     label: &'static str,
     pub field: Field,
-    all: bool,
     secret: bool,
 }
 
@@ -50,86 +50,52 @@ impl Input {
     pub fn new(label: &'static str, text: &str, secret: bool) -> Input {
         Input {
             label,
-            field: Field::new(text),
-            all: !text.is_empty(),
+            field: Field::selected(text),
             secret,
         }
     }
 
     fn insert(&mut self, s: &str) {
-        if std::mem::take(&mut self.all) {
-            self.field = Field::default();
+        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        self.field.insert(&s);
+        self.fit();
+    }
+
+    fn fit(&mut self) {
+        let t = &self.field.text;
+        if let Some((end, _)) = t.char_indices().nth(MAX_INPUT) {
+            self.field = Field::new(&t[..end]);
         }
-        let room = MAX_INPUT.saturating_sub(self.field.text.chars().count());
-        let s: String = s.chars().filter(|c| !c.is_control()).take(room).collect();
-        self.field.text.insert_str(self.field.cursor, &s);
-        self.field.cursor += s.len();
     }
 
     /// `true` se a tecla era do campo.
-    fn key(&mut self, ev: &KeyEvent, ctrl: bool) -> bool {
-        if let (true, Key::Character(c)) = (ctrl, &ev.logical_key) {
-            match c.to_ascii_lowercase().as_str() {
-                "a" => self.all = !self.field.text.is_empty(),
-                "v" => {
-                    if let Some(t) = rush_sys::clipboard_get() {
-                        self.insert(&t);
-                    }
+    fn key(&mut self, key: &Key, text: Option<&str>, mut m: ModifiersState) -> bool {
+        if self.secret {
+            let ctrl = (m.control_key() || m.super_key()) && !m.alt_key();
+            match key {
+                // Uma senha não vai para a área de transferência…
+                Key::Character(c) if ctrl && matches!(&*c.to_lowercase(), "c" | "x") => {
+                    return true
                 }
-                k @ ("c" | "x") => {
-                    if self.all && !self.secret {
-                        rush_sys::clipboard_set(&self.field.text);
-                        if k == "x" {
-                            self.insert("");
-                        }
-                    }
-                }
-                _ => return false,
+                // …nem andar por palavra conta onde estão os espaços dela.
+                Key::Named(_) => m.remove(ModifiersState::CONTROL | ModifiersState::SUPER),
+                _ => {}
             }
-            return true;
         }
-        match &ev.logical_key {
-            Key::Named(NamedKey::Backspace | NamedKey::Delete) if self.all => self.insert(""),
-            Key::Named(NamedKey::ArrowLeft) if self.all => {
-                self.all = false;
-                self.field.cursor = 0;
+        match self.field.press(key, text, m) {
+            FieldKey::Enter | FieldKey::Escape | FieldKey::Ignored => false,
+            FieldKey::Moved | FieldKey::Changed => {
+                self.fit();
+                true
             }
-            Key::Named(
-                NamedKey::Backspace
-                | NamedKey::Delete
-                | NamedKey::ArrowLeft
-                | NamedKey::ArrowRight
-                | NamedKey::Home
-                | NamedKey::End,
-            ) => {
-                self.all = false;
-                self.field.key(ev, false);
-            }
-            Key::Named(NamedKey::Space) => self.insert(" "),
-            Key::Named(_) => return false,
-            _ => match ev.text.as_ref().filter(|_| !ctrl) {
-                Some(t) => self.insert(t),
-                None => return false,
-            },
         }
-        true
     }
 
     fn paint(&self, p: &mut Painter, r: Rect, focus: bool) {
-        let bullets = |s: &str| "•".repeat(s.chars().count());
-        let shown = if self.secret {
-            Field {
-                text: bullets(&self.field.text),
-                cursor: bullets(&self.field.text[..self.field.cursor]).len(),
-            }
+        if self.secret {
+            self.field.masked().paint(p, r, focus, self.label);
         } else {
-            self.field.clone()
-        };
-        shown.paint(p, r, focus, self.label);
-        if self.all && focus {
-            let w = p.measure(&shown.text, FontSpec::new(TEXT));
-            let sel = Rect::new(r.x + 9.0, r.y + 7.0, (w + 2.0).min(r.w - 18.0), r.h - 14.0);
-            p.rrect(sel, 3.0, crate::theme::current().accent.fade(0.32));
+            self.field.paint(p, r, focus, self.label);
         }
     }
 }
@@ -285,7 +251,7 @@ impl Sheet {
         self.focus = s;
         if let Stop::Field(i) = s {
             if let Some(f) = self.inputs.get_mut(i) {
-                f.all = !f.field.text.is_empty();
+                f.field.select_all();
             }
         }
     }
@@ -303,17 +269,13 @@ impl Sheet {
     }
 
     /// Uma tecla. `None`: não é do cartão (um atalho do navegador).
-    pub fn key(
-        &mut self,
-        ev: &KeyEvent,
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-    ) -> Option<Option<Choice>> {
+    pub fn key(&mut self, ev: &KeyEvent, m: ModifiersState) -> Option<Option<Choice>> {
+        let (alt, shift) = (m.alt_key(), m.shift_key());
         // `AltGr` chega como Ctrl+Alt e escreve texto.
-        let ctrl = ctrl && !alt;
+        let ctrl = (m.control_key() || m.super_key()) && !alt;
         if let Stop::Field(i) = self.focus {
-            if self.inputs.get_mut(i).is_some_and(|f| f.key(ev, ctrl)) {
+            let (key, text) = (&ev.logical_key, ev.text.as_deref());
+            if self.inputs.get_mut(i).is_some_and(|f| f.key(key, text, m)) {
                 return Some(None);
             }
         }
@@ -374,13 +336,29 @@ impl Sheet {
         std::mem::replace(&mut self.hover, hover) != hover
     }
 
-    pub fn click(&mut self, card: Rect, fonts: &Fonts, x: f32, y: f32) -> Option<Choice> {
-        let s = self.at(card, fonts, x, y)?;
+    /// `extend`: estende a seleção do campo (Shift).
+    pub fn click(
+        &mut self,
+        card: Rect,
+        fonts: &Fonts,
+        x: f32,
+        y: f32,
+        extend: bool,
+    ) -> Option<Choice> {
+        let l = self.layout(card, fonts);
+        let (s, r) = *l.stops.iter().find(|(_, r)| r.contains(x, y))?;
         self.focus = s;
         if let Stop::Field(i) = s {
             if let Some(f) = self.inputs.get_mut(i) {
-                f.all = false;
-                f.field.cursor = f.field.text.len();
+                // Numa senha o cursor vai para o fim: as bolinhas não têm a
+                // largura das letras.
+                let x = if f.secret {
+                    f32::MAX
+                } else {
+                    x - r.x - Field::PAD
+                };
+                let measure = |s: &str| fonts.advance(s, &FontSpec::new(TEXT));
+                f.field.click(x, r.w - 2.0 * Field::PAD, extend, &measure);
             }
         }
         self.press(s)
@@ -663,5 +641,23 @@ mod tests {
         i.insert("B");
         i.insert("ia\n");
         assert_eq!(i.field.text, "Bia");
+        i.insert(&"x".repeat(MAX_INPUT * 2));
+        assert_eq!(i.field.text.chars().count(), MAX_INPUT);
+    }
+
+    #[test]
+    fn a_password_field_does_not_show_where_the_words_are() {
+        let ctrl = ModifiersState::CONTROL;
+        let left = Key::Named(NamedKey::ArrowLeft);
+        for (secret, at) in [(false, 3), (true, 4)] {
+            let mut i = Input::new("", "", secret);
+            i.insert("um dó");
+            assert_eq!(i.field.text.len(), 6);
+            assert!(i.key(&left, None, ctrl));
+            // O "ó" tem dois bytes: uma letra atrás do fim é o 4.
+            assert_eq!(i.field.cursor, at);
+        }
+        let i = Input::new("", "ação", true);
+        assert_eq!(i.field.masked().text, "••••");
     }
 }

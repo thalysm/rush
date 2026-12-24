@@ -67,7 +67,11 @@ Situação em 22 de dezembro de 2026.
   assim que o HTML começa a chegar, os estilos são calculados em vários núcleos e
   uma linha no topo da página mostra que o clique valeu.
 - Voltar e avançar com a página no ponto em que estava, inclusive em sites que
-  trocam de tela sem recarregar, e links para seções (`#sumário`, `:target`).
+  trocam de tela sem recarregar, e links para seções (`#sumário`, `:target`). O que
+  você preencheu volta também, menos senhas, cartões e campos com
+  `autocomplete="off"`.
+- Localizar na página: acha a frase mesmo quando ela muda de estilo ou de linha no
+  meio, com ou sem acento, com opções de maiúsculas e palavra inteira.
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker, MSE e WebCrypto
   (AES, RSA, curvas elípticas, HMAC, HKDF e PBKDF2, tudo pela CNG do Windows).
 - Imagens animadas (GIF, WebP e APNG), que param fora da tela, e o ícone de

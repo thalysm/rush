@@ -21,6 +21,7 @@
 //! próprios.
 
 mod control;
+pub mod find;
 mod flex;
 mod grid;
 mod inline;
@@ -534,6 +535,7 @@ pub fn layout_with_cache(
         orig_nodes,
         last_text: 0,
         line_of: (NodeId::ROOT, 0, false),
+        inside: None,
         stats: Stats::default(),
         floats: Vec::new(),
         asked: std::cell::Cell::new(f32::INFINITY),
@@ -1064,6 +1066,20 @@ struct Force {
     rtl: bool,
 }
 
+/// Marcador de um item de lista.
+struct Marker {
+    art: MarkerArt,
+    w: f32,
+    /// Distância até o texto.
+    gap: f32,
+}
+
+enum MarkerArt {
+    Text(String),
+    /// Com a altura.
+    Image(Arc<Image>, f32),
+}
+
 /// Altura do conteúdo: definida, mínima e máxima.
 #[derive(Clone, Copy, Debug)]
 struct HDef {
@@ -1155,6 +1171,8 @@ struct Lay<'a> {
     /// Bloco do trecho inline em construção e quebras (`<br>`, `\n`) desde
     /// o último texto dele, e se é um parágrafo com margem embaixo.
     line_of: (NodeId, u8, bool),
+    /// Item de lista cujo marcador vai na primeira linha que ele tiver.
+    inside: Option<NodeId>,
     stats: Stats,
     /// Flutuantes do contexto de formatação de bloco atual (coordenadas da
     /// página); cada raiz de BFC começa uma lista nova.
@@ -2316,7 +2334,16 @@ impl<'a> Lay<'a> {
     }
 
     fn push_kids(&self, node: NodeId, out: &mut Vec<NodeId>) {
+        // `<details>` fechado: só o resumo, nem o texto solto aparece.
+        let closed = self.doc.is_tag(node, "details")
+            && self
+                .doc
+                .element(node)
+                .is_some_and(|e| e.attr("open").is_none());
         for c in self.doc.children(node) {
+            if closed && !self.doc.is_tag(c, "summary") {
+                continue;
+            }
             if self.doc.element(c).is_some()
                 && self
                     .style(c)
@@ -2629,7 +2656,11 @@ impl<'a> Lay<'a> {
 
         let cy = y + bt + pt;
         if s.display == Display::ListItem {
-            self.marker(node, s, cx, cy, hz.w);
+            if self.marks_inside(s) {
+                self.inside = Some(node);
+            } else {
+                self.outside_marker(node, s, cx, cy, hz.w);
+            }
         }
         let content_mark = self.mark();
         let is_canvas = matches!(self.doc.tag(node), Some("html") | Some("body"));
@@ -2717,6 +2748,15 @@ impl<'a> Lay<'a> {
             }
             h
         };
+        // Item vazio: não houve linha para levar o marcador.
+        if self.inside == Some(node) {
+            self.inside = None;
+            if let Some(m) = self.marker_of(node, s) {
+                let base = self.line_box(s).0;
+                let x = if s.inh().rtl { cx + hz.w - m.w } else { cx };
+                self.paint_marker(s, m, x, cy + base);
+            }
+        }
         let raw_ch = ch;
         let content_w = if is_scroller && s.overflow_scroll[0] {
             let mut max_r = cx + hz.w + hz.pr;
@@ -3756,13 +3796,41 @@ impl<'a> Lay<'a> {
         numbers.get(&node).copied().unwrap_or(1)
     }
 
-    fn marker(&mut self, node: NodeId, s: &ComputedStyle, cx: f32, cy: f32, cw: f32) {
+    /// O marcador do item (`::marker` muda a cor e a fonte dele).
+    fn marker_of(&self, node: NodeId, s: &ComputedStyle) -> Option<Marker> {
         let rtl = s.inh().rtl;
+        let em = s.font_size;
+        // `list-style-image`: a imagem no lugar do marcador.
+        let pic = s.inh().list_style_image.as_deref();
+        if let Some(pic) = pic.and_then(|u| self.images.get(u)) {
+            let (w, h) = if pic.ratio_only {
+                let h = (self.line_box(s).0 * 0.5).max(1.0);
+                (h * pic.width / pic.height.max(1e-3), h)
+            } else {
+                (pic.width, pic.height)
+            };
+            return Some(Marker {
+                art: MarkerArt::Image(pic.image.clone(), h),
+                w,
+                gap: em * 0.5,
+            });
+        }
+        let mut gap = 0.5;
         let mut text = match s.list_style {
-            ListStyle::None => return,
+            ListStyle::None => return None,
             ListStyle::Disc => "•".to_string(),
             ListStyle::Circle => "◦".to_string(),
             ListStyle::Square => "▪".to_string(),
+            ListStyle::DisclosureOpen | ListStyle::DisclosureClosed => {
+                gap = 0.4;
+                let open = s.list_style == ListStyle::DisclosureOpen;
+                let c = match (open, rtl) {
+                    (true, _) => "▾",
+                    (_, true) => "◂",
+                    _ => "▸",
+                };
+                c.to_string()
+            }
             style => {
                 let n = self.item_number(node);
                 let pos = u32::try_from(n).ok().filter(|n| *n > 0);
@@ -3775,69 +3843,75 @@ impl<'a> Lay<'a> {
                 }
             }
         };
-        if !s.visible {
-            return;
-        }
         // O ponto vem depois do número: à esquerda dele.
         if rtl && text.ends_with('.') {
             text.pop();
             text.insert(0, '.');
         }
-        let (base, _) = self.line_box(s);
-        // `list-style-image`: a imagem no lugar do marcador.
-        if let Some(pic) = s
-            .inh()
-            .list_style_image
-            .as_deref()
-            .and_then(|u| self.images.get(u))
-        {
-            let (w, h) = if pic.ratio_only {
-                let h = (base * 0.5).max(1.0);
-                (h * pic.width / pic.height.max(1e-3), h)
-            } else {
-                (pic.width, pic.height)
-            };
-            let x = if rtl {
-                cx + cw + s.font_size * 0.5
-            } else {
-                cx - w - s.font_size * 0.5
-            };
-            let r = Rect::new(x, cy + base - h, w, h);
-            self.push(DisplayItem::Image {
-                rect: r,
-                clip: r,
-                radii: Radii::default(),
-                image: pic.image.clone(),
-                alpha: 1.0,
-            });
-            return;
-        }
-        // `::marker` muda cor e fonte do marcador.
         let ms = s.pseudo(rush_style::PseudoElement::Marker).unwrap_or(s);
         let font = ms.font();
-        let w = self.m.advance(&text, &font);
         // Números levam um espaço depois; os outros marcadores ficam mais longe.
         let gap = if text.contains('.') {
             self.m.advance(" ", &font)
         } else {
-            font.size * 0.5
+            font.size * gap
         };
-        let x = match (s.inh().list_inside, rtl) {
-            (true, false) => cx,
-            (true, true) => cx + cw - w,
-            (false, false) => cx - w - gap,
-            (false, true) => cx + cw + gap,
-        };
-        self.push_tagged(
-            DisplayItem::Text {
-                x,
-                baseline: cy + base,
-                text: text.into(),
-                font,
-                color: ms.color,
-            },
-            tag_of(s, TagProp::Color).filter(|_| ms.color == s.color),
-        );
+        Some(Marker {
+            w: self.m.advance(&text, &font),
+            gap,
+            art: MarkerArt::Text(text),
+        })
+    }
+
+    fn paint_marker(&mut self, s: &ComputedStyle, m: Marker, x: f32, baseline: f32) {
+        if !s.visible {
+            return;
+        }
+        match m.art {
+            MarkerArt::Image(image, h) => {
+                let r = Rect::new(x, baseline - h, m.w, h);
+                self.push(DisplayItem::Image {
+                    rect: r,
+                    clip: r,
+                    radii: Radii::default(),
+                    image,
+                    alpha: 1.0,
+                });
+            }
+            MarkerArt::Text(text) => {
+                let ms = s.pseudo(rush_style::PseudoElement::Marker).unwrap_or(s);
+                self.push_tagged(
+                    DisplayItem::Text {
+                        x,
+                        baseline,
+                        text: text.into(),
+                        font: ms.font(),
+                        color: ms.color,
+                    },
+                    tag_of(s, TagProp::Color).filter(|_| ms.color == s.color),
+                );
+            }
+        }
+    }
+
+    /// Marcador fora da caixa, ao lado da primeira linha.
+    fn outside_marker(&mut self, node: NodeId, s: &ComputedStyle, cx: f32, cy: f32, cw: f32) {
+        if let Some(m) = self.marker_of(node, s) {
+            let x = if s.inh().rtl {
+                cx + cw + m.gap
+            } else {
+                cx - m.w - m.gap
+            };
+            let base = self.line_box(s).0;
+            self.paint_marker(s, m, x, cy + base);
+        }
+    }
+
+    /// O item tem o marcador dentro da caixa, no começo do texto.
+    fn marks_inside(&self, s: &ComputedStyle) -> bool {
+        s.display == Display::ListItem
+            && s.inh().list_inside
+            && (s.list_style != ListStyle::None || s.inh().list_style_image.is_some())
     }
 
     fn classify(&self, child: NodeId) -> Kind<'a> {
@@ -3867,6 +3941,7 @@ impl<'a> Lay<'a> {
             && s.padding[TOP].or_zero(1.0) == 0.0
             && !self.is_bfc(node, s)
             && columns_of(s).is_none()
+            && !self.marks_inside(s)
             && !self.is_replaced(node)
             && !matches!(
                 self.doc.tag(node),
@@ -3951,6 +4026,19 @@ impl<'a> Lay<'a> {
                         first &= end.y == cursor;
                         (cursor, pending) = (end.y, end.pending);
                         run.clear();
+                    }
+                    // Começa por um bloco: o marcador fica sozinho na linha
+                    // de cima.
+                    if self.inside == Some(node) {
+                        self.inside = None;
+                        if let Some(m) = self.marker_of(node, s) {
+                            let (base, h) = self.line_box(s);
+                            let x = if s.inh().rtl { x + w - m.w } else { x };
+                            self.note_base(cursor + pending + base);
+                            self.paint_marker(s, m, x, cursor + pending + base);
+                            cursor += pending + h;
+                            pending = 0.0;
+                        }
                     }
                     self.flow_block(child, cs, x, w, &mut cursor, &mut pending, first);
                     first = false;

@@ -541,6 +541,7 @@ impl PageJs {
         let t3 = Instant::now();
         if frame {
             web.run_animation_frame(page);
+            web.flush_autofocus(page);
         }
         let t4 = Instant::now();
         for n in web.take_nav_requests() {
