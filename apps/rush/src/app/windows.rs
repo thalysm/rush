@@ -12,7 +12,7 @@
 //! [`App::adopt_tab`]): nada recarrega.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -24,7 +24,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, CustomCursor, Window, WindowId};
 
 use super::{
     max_bg_tabs, max_total_mb, pick_discard_victim, window_hwnd, window_icon, App, TabContent,
@@ -75,6 +75,8 @@ pub(super) struct Shared {
     /// Muda quando a pessoa decide ficar: o que outras abas já tinham
     /// autorizado para fechar tudo é perguntado de novo.
     pub leave_round: Cell<u64>,
+    /// Ponteiros desenhados pelo Rush, por escala (em %).
+    cursors: RefCell<HashMap<(CursorIcon, u32), Option<CustomCursor>>>,
 }
 
 impl Shared {
@@ -91,7 +93,26 @@ impl Shared {
             clock: Cell::new(0),
             windows: Cell::new(0),
             leave_round: Cell::new(0),
+            cursors: RefCell::default(),
         }
+    }
+
+    /// O ponteiro do Rush para o que o sistema não tem. Só o laço de eventos
+    /// o cria: da primeira vez fica o do sistema, até a próxima volta.
+    pub fn cursor(&self, icon: CursorIcon, scale: f32) -> Option<CustomCursor> {
+        if !crate::cursors::is_drawn(icon) {
+            return None;
+        }
+        let key = (icon, (scale * 100.0).round() as u32);
+        let mut made = self.cursors.borrow_mut();
+        if let Some(c) = made.get(&key) {
+            return c.clone();
+        }
+        made.insert(key, None);
+        self.requests
+            .borrow_mut()
+            .push(Request::Cursor(icon, scale));
+        None
     }
 
     /// Relógio lógico das abas (a usada mais recentemente tem o maior).
@@ -141,6 +162,8 @@ pub(super) enum Request {
     /// Na janela privada: algo que é do navegador normal (configurações,
     /// favoritos, `Ctrl+N`).
     Normal(Launch),
+    /// Cria um ponteiro que o sistema não tem.
+    Cursor(CursorIcon, f32),
     /// Reabre uma janela fechada.
     Reopen(Session),
     /// A aba foi solta em `at` (px físicos da tela) ou, sem ponto, vai para
@@ -845,6 +868,19 @@ impl Browser {
                 self.reopen(el, &s);
             }
             Request::Recover => self.recover(el),
+            Request::Cursor(icon, scale) => {
+                let made = crate::cursors::draw(icon, scale).and_then(|a| {
+                    let hot = a.hot;
+                    CustomCursor::from_rgba(a.px, a.side, a.side, hot.0, hot.1).ok()
+                });
+                let made = made.map(|c| el.create_custom_cursor(c));
+                let key = (icon, (scale * 100.0).round() as u32);
+                self.ctx.shared.cursors.borrow_mut().insert(key, made);
+                for w in &self.wins {
+                    w.update_cursor();
+                    w.devtools_cursor();
+                }
+            }
             Request::Detach { tab, at } => self.detach(el, tab, at),
             Request::MoveTab { tab, to } => {
                 if let Some(i) = self.index_of(to) {

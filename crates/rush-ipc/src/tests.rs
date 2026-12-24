@@ -761,7 +761,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
                 },
             ],
         }),
-        ToBrowser::Cursor(Cursor::Pointer),
+        ToBrowser::Cursor("pointer".into()),
         ToBrowser::Hint(Some("dica".into())),
         ToBrowser::Hint(None),
         ToBrowser::HoverLink(Some("https://a.com/b".into())),

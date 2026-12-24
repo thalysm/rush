@@ -33,6 +33,8 @@ pub const MAX_PANIC: usize = 32 << 10;
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
+/// A maior palavra do `cursor` do CSS tem 13 letras.
+const MAX_CURSOR: usize = 16;
 /// Cabeçalhos por pedido ou resposta.
 pub const MAX_HEADERS: usize = 256;
 /// Retângulos de dano por quadro.
@@ -282,13 +284,6 @@ pub struct Frame {
     /// Vídeos que o navegador compõe direto na janela, sem esperar o
     /// renderer (ver [`VideoLayer`]). Lista completa a cada quadro.
     pub videos: Vec<VideoLayer>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cursor {
-    Default,
-    Pointer,
-    Text,
 }
 
 /// Onde abrir um link pedido pela página.
@@ -772,7 +767,8 @@ pub enum ToBrowser {
     /// A página quer andar no histórico da aba (`history.go`).
     HistoryGo(i32),
     Frame(Frame),
-    Cursor(Cursor),
+    /// O ponteiro que a página quer: uma palavra do `cursor` do CSS.
+    Cursor(String),
     HoverLink(Option<String>),
     /// A dica (`title`) do que está sob o ponteiro.
     Hint(Option<String>),
@@ -2005,7 +2001,7 @@ impl ToBrowser {
             }
             ToBrowser::Cursor(c) => {
                 let mut e = Enc::new(10);
-                e.u8(*c as u8);
+                e.str(c);
                 e.finish()
             }
             ToBrowser::HoverLink(l) => {
@@ -2581,12 +2577,7 @@ impl ToBrowser {
                     },
                 })
             }
-            10 => ToBrowser::Cursor(match d.u8()? {
-                0 => Cursor::Default,
-                1 => Cursor::Pointer,
-                2 => Cursor::Text,
-                _ => return Err(DecodeError("cursor inválido")),
-            }),
+            10 => ToBrowser::Cursor(d.str(MAX_CURSOR)?),
             11 => ToBrowser::HoverLink(d.opt_str(MAX_URL)?),
             12 => ToBrowser::Open {
                 url: d.str(MAX_URL)?,

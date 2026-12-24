@@ -87,6 +87,7 @@ impl Session {
         };
         for e in f(&mut self.tree, &env, &self.host) {
             match e {
+                Effect::Tab(m) => note_ask(&m),
                 Effect::Ask(hid, m) => {
                     note_ask(&m);
                     if let Some(h) = self.tree.host(hid) {
@@ -284,6 +285,7 @@ fn note_ask(m: &ToBrowser) {
             format!("link de fora: {url}\n")
         }
         ToBrowser::KeyFree(_) => "tecla livre\n".into(),
+        ToBrowser::Cursor(c) => format!("cursor {c}\n"),
         ToBrowser::Hint(t) => format!("dica [{}]\n", t.as_deref().unwrap_or("")),
         _ => return,
     };

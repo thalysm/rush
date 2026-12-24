@@ -34,8 +34,8 @@ use rush_engine::{
 };
 use rush_gfx::{Color, DisplayItem, Rect};
 use rush_ipc::{
-    read_message, write_message, Button, Commit, Cursor, Disposition, FetchResponse, FormState,
-    Frame, IRect, InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
+    read_message, write_message, Button, Commit, Disposition, FetchResponse, FormState, Frame,
+    IRect, InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
     WsEventMsg,
 };
 use rush_paint::Canvas;
@@ -711,7 +711,10 @@ struct Renderer {
     hover_link: Option<String>,
     /// A dica que o navegador tem.
     hint: Option<String>,
-    cursor: Cursor,
+    /// O ponteiro que o navegador tem.
+    cursor: &'static str,
+    /// O layout com que ele foi escolhido, e quando.
+    cursor_seen: (u64, Instant),
     rehover: bool,
     epoch: Instant,
     clock: FrameClock,
@@ -898,7 +901,8 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         debug: Default::default(),
         hover_link: None,
         hint: None,
-        cursor: Cursor::Default,
+        cursor: "default",
+        cursor_seen: (0, Instant::now()),
         rehover: false,
         shot: shot::Shot::default(),
         frames: frames::Side::default(),
@@ -1283,6 +1287,7 @@ impl Renderer {
                     self.maybe_frame();
                 }
             }
+            self.renew_cursor();
             self.maybe_capture();
             self.shot_step();
             self.observe_idle();
@@ -2820,13 +2825,19 @@ impl Renderer {
                 y,
                 button,
                 mods: m,
-            } => self.mouse_down(x, y, button, m),
+            } => {
+                self.mouse_down(x, y, button, m);
+                self.over(self.mouse);
+            }
             InputEvent::MouseUp {
                 x,
                 y,
                 button,
                 mods: m,
-            } => self.mouse_up(x, y, button, m),
+            } => {
+                self.mouse_up(x, y, button, m);
+                self.over(self.mouse);
+            }
             InputEvent::Wheel { dy, smooth } => {
                 self.scroll_by(dy, if smooth { SCROLL_MS } else { 0.0 })
             }
@@ -3037,17 +3048,8 @@ impl Renderer {
 
     fn set_link(&mut self, link: Option<String>) {
         if link != self.hover_link {
-            let cursor = if link.is_some() {
-                Cursor::Pointer
-            } else {
-                Cursor::Default
-            };
             self.hover_link = link.clone();
             self.out.send(&ToBrowser::HoverLink(link));
-            if cursor != self.cursor {
-                self.cursor = cursor;
-                self.out.send(&ToBrowser::Cursor(cursor));
-            }
         }
     }
 
@@ -4888,7 +4890,8 @@ mod tests {
             debug: Default::default(),
             hover_link: None,
             hint: None,
-            cursor: Cursor::Default,
+            cursor: "default",
+            cursor_seen: (0, Instant::now()),
             rehover: false,
             icon_urls: Vec::new(),
             shot: shot::Shot::default(),

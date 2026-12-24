@@ -7,6 +7,7 @@ mod autofill;
 mod bookmarks;
 mod convert;
 mod crashes;
+mod cursors;
 mod default_browser;
 mod downloads;
 #[cfg(test)]

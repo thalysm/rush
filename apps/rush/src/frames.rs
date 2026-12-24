@@ -1971,7 +1971,7 @@ impl Frames {
         }
         out.push(Effect::Tab(ToBrowser::HoverLink(None)));
         out.push(Effect::Tab(ToBrowser::Hint(None)));
-        out.push(Effect::Tab(ToBrowser::Cursor(rush_ipc::Cursor::Default)));
+        out.push(Effect::Tab(ToBrowser::Cursor("default".into())));
     }
 
     fn input(&mut self, id: u32, event: InputEvent) {

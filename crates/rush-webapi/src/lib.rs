@@ -79,6 +79,7 @@ use rush_style::{Position, StyleContext};
 pub use autofill::{Polled, Visible};
 pub use ctxmenu::EditCmd;
 pub use dialogs::DialogPort;
+pub use dom::is_contenteditable;
 pub use fields::PickerAsk;
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{DialogKind, PVal, PermissionKind, PermissionState};

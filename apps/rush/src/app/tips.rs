@@ -22,6 +22,8 @@ const LINE: f32 = 17.0;
 const PAD: (f32, f32) = (10.0, 7.0);
 const MAX_W: f32 = 340.0;
 const MAX_LINES: usize = 12;
+/// Do que a página manda, em caracteres.
+const MAX_TEXT: usize = 1024;
 /// Distância da borda.
 const EDGE: f32 = 6.0;
 
@@ -70,7 +72,8 @@ fn place(at: (f32, f32), (w, h): (f32, f32), area: Rect) -> Rect {
 impl App {
     /// A página `host` disse a dica do que está sob o ponteiro.
     pub(super) fn on_hint(&mut self, host: u64, text: Option<String>) {
-        let text = text.map(|t| clean(&t).trim().to_string());
+        let short = |t: String| t.chars().take(MAX_TEXT).collect::<String>();
+        let text = text.map(|t| clean(&short(t)).trim().to_string());
         self.x.tips.page = text.filter(|t| !t.is_empty()).map(|t| (host, t));
     }
 

@@ -734,3 +734,69 @@ fn hints_come_from_what_is_under_the_pointer() {
     assert_eq!(hints.last(), Some(&"dica []"), "{out}");
     assert!(!out.contains("[quadro]"), "{out}");
 }
+
+#[test]
+fn the_page_chooses_the_pointer() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<style>body{margin:0;font:20px/40px sans-serif}div{height:40px}.g{cursor:grab}\
+             .g:active{cursor:grabbing}</style><div>texto</div><div class=g><b>x</b></div>\
+             <div style='cursor:none'></div><div><a href='/x'>link</a></div>\
+             <div style='user-select:none'>texto</div>\
+             <div id=t style='cursor:url(x.cur) 2 2,zoom-in'></div><div contenteditable>e</div>\
+             <iframe src='@B/f' style='border:0'></iframe>\
+             <script>onmessage=function(e){document.title=e.data}</script>",
+        ),
+        (
+            "/f",
+            "",
+            "<body style='margin:0;height:100px;cursor:not-allowed'>\
+             <script>parent.postMessage('pronto','*')</script>",
+        ),
+    ]);
+    let mut script = String::from("until pronto\nwait 300\n");
+    for (x, y) in [
+        (10, 20),
+        (500, 20),
+        (10, 60),
+        (10, 100),
+        (10, 140),
+        (10, 180),
+        (10, 220),
+        (300, 260),
+        (10, 300),
+    ] {
+        script += &format!("js document.title='{x} {y}'\nmove {x} {y}\nwait 250\n");
+    }
+    // A página muda o ponteiro com ele parado.
+    script += "move 10 220\nwait 300\njs t.style.cursor='wait'\nwait 600\n";
+    // `:active`, do apertar ao soltar.
+    script += "drag 10 60 12 60\nwait 300\n";
+    let out = drive("ponteiros", &format!("http://{host}/"), &script);
+    let mut seen: Vec<&str> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("cursor "))
+        .collect();
+    seen.dedup();
+    let want = [
+        "text",
+        "default",
+        "grab",
+        "none",
+        "pointer",
+        "default",
+        "zoom-in",
+        "text",
+        "default",
+        "not-allowed",
+        "default",
+        "zoom-in",
+        "wait",
+        "grab",
+        "grabbing",
+        "grab",
+    ];
+    assert_eq!(seen, want, "{out}");
+}

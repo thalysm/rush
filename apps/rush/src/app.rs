@@ -11,6 +11,7 @@
 //! consome CPU. Animação e rolagem rodam no renderer, que manda quadros no
 //! próprio ritmo (até ~60/s); a janela só recompõe o que mudou.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -21,9 +22,7 @@ use std::time::{Duration, Instant};
 use rush_core::{display_host, TabId, Tabs};
 use rush_engine::ResourceLoader;
 use rush_gfx::{Color, FontSpec, Image, Radii, Rect, TextMeasurer};
-use rush_ipc::{
-    Button, Cursor, Disposition, InputEvent, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
-};
+use rush_ipc::{Button, Disposition, InputEvent, Mods, PageStats, ToBrowser, ToRenderer, Viewport};
 use rush_paint::Canvas;
 use rush_text::Fonts;
 use winit::event::{
@@ -69,6 +68,7 @@ pub use windows::Browser;
 use windows::{Ctx, Shared};
 mod topbar;
 
+use crate::cursors::Pointer;
 use crate::host::{self, Host, HostEvent, Isolation};
 use crate::hud::{self, Target};
 use crate::icons::{self, Icon};
@@ -406,7 +406,9 @@ pub struct App {
     mouse_in_page: bool,
     hover: Hit,
     hover_link: Option<String>,
-    page_cursor: Cursor,
+    page_cursor: Pointer,
+    /// O ponteiro está escondido (`cursor: none`).
+    cursor_hidden: Cell<bool>,
     mods: ModifiersState,
     url_focus: bool,
     url_text: String,
@@ -506,7 +508,8 @@ impl App {
             mouse_in_page: false,
             hover: Hit::None,
             hover_link: None,
-            page_cursor: Cursor::Default,
+            page_cursor: Pointer::DEFAULT,
+            cursor_hidden: Cell::new(false),
             mods: ModifiersState::empty(),
             url_focus: false,
             url_text: String::new(),
@@ -1672,7 +1675,7 @@ impl App {
             ToBrowser::HistoryGo(delta) => self.traverse(id, delta),
             ToBrowser::Cursor(c) => {
                 if active {
-                    self.page_cursor = c;
+                    self.page_cursor = Pointer::from_css(&c);
                     self.update_cursor();
                 }
             }
@@ -2170,22 +2173,25 @@ impl App {
     }
 
     fn update_cursor(&self) {
-        if let Some(w) = &self.win {
-            if let Some(icon) = self.shot_cursor() {
-                w.window.set_cursor(icon);
-                return;
-            }
-            let icon = match self.hover {
-                Hit::Url => CursorIcon::Text,
-                Hit::Page => match self.page_cursor {
-                    Cursor::Pointer => CursorIcon::Pointer,
-                    Cursor::Text => CursorIcon::Text,
-                    Cursor::Default => CursorIcon::Default,
-                },
-                Hit::None | Hit::Top(topbar::TopHit::Drag) => CursorIcon::Default,
-                _ => CursorIcon::Pointer,
-            };
-            w.window.set_cursor(icon);
+        let icon = self.shot_cursor().unwrap_or(match self.hover {
+            Hit::Page => return self.show_cursor(self.page_cursor),
+            Hit::Url => CursorIcon::Text,
+            Hit::None | Hit::Top(topbar::TopHit::Drag) => CursorIcon::Default,
+            _ => CursorIcon::Pointer,
+        });
+        self.show_cursor(Pointer::Icon(icon));
+    }
+
+    fn show_cursor(&self, c: Pointer) {
+        let Some(w) = &self.win else { return };
+        let hide = c == Pointer::Hidden;
+        if self.cursor_hidden.replace(hide) != hide {
+            w.window.set_cursor_visible(!hide);
+        }
+        let Pointer::Icon(icon) = c else { return };
+        match self.shared.cursor(icon, self.scale) {
+            Some(own) => w.window.set_cursor(own),
+            None => w.window.set_cursor(icon),
         }
     }
 
@@ -3461,6 +3467,7 @@ impl App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.top_mouse_left();
+                self.show_cursor(Pointer::DEFAULT);
                 if self.mouse_in_page {
                     self.mouse_in_page = false;
                     self.send_input(InputEvent::MouseLeave, false);

@@ -230,7 +230,7 @@ impl App {
             h.send(&ToRenderer::PrintEnd);
         }
         drop(p);
-        self.page_cursor = rush_ipc::Cursor::Default;
+        self.page_cursor = crate::cursors::Pointer::DEFAULT;
         self.update_cursor();
         self.redraw();
     }
@@ -344,7 +344,7 @@ impl App {
             }
             ToBrowser::Cursor(c) => {
                 if shown {
-                    self.page_cursor = c;
+                    self.page_cursor = crate::cursors::Pointer::from_css(&c);
                     self.update_cursor();
                 }
             }

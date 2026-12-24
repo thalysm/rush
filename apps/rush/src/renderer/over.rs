@@ -1,11 +1,13 @@
-//! O que está sob o ponteiro, para a janela mostrar: o destino do link e a
-//! dica (`title`).
+//! O que está sob o ponteiro, para a janela mostrar: o destino do link, a
+//! dica (`title`) e o próprio ponteiro (`cursor`).
 
 use super::*;
-use rush_dom::{Document, NodeId, Ns};
+use rush_dom::{Document, NodeData, NodeId, Ns};
 
 /// Uma dica maior que isto não é uma dica (em caracteres).
 const MAX_HINT: usize = 1024;
+/// Intervalo entre duas escolhas do ponteiro com ele parado.
+const RENEW: Duration = Duration::from_millis(100);
 
 /// A dica de `n`: o `title` mais próximo em volta dele (um vazio desliga os
 /// de fora) ou, num SVG, o `<title>`.
@@ -44,10 +46,69 @@ impl Renderer {
             let frame = doc.element(n).is_some_and(|e| &*e.tag == "iframe");
             (!frame).then(|| hint_of(doc, n)).flatten()
         });
+        let cursor = at.map_or("default", |at| self.cursor_at(target, link.is_some(), at));
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            self.out.send(&ToBrowser::Cursor(cursor.into()));
+        }
         self.set_link(link);
         if hint != self.hint {
             self.hint = hint.clone();
             self.out.send(&ToBrowser::Hint(hint));
+        }
+    }
+}
+
+/// `n` tem texto direto dentro?
+fn has_text(doc: &Document, n: NodeId) -> bool {
+    doc.children(n)
+        .any(|c| matches!(doc.data(c), NodeData::Text(t) if !t.trim().is_empty()))
+}
+
+impl Renderer {
+    /// O `cursor` do CSS em `at`, já sem `auto`.
+    fn cursor_at(&mut self, n: Option<NodeId>, link: bool, at: (f32, f32)) -> &'static str {
+        let Some(p) = self.page.as_mut() else {
+            return "default";
+        };
+        let dragging = p.sel_dragging;
+        let Some(n) = n else {
+            return if dragging { "text" } else { "default" };
+        };
+        let style = p.live.as_ref().and_then(|l| l.styles().get(n));
+        if let Some(word) = style.and_then(|s| s.inh().cursor) {
+            return word;
+        }
+        if link {
+            return "pointer";
+        }
+        let doc = &p.page.doc;
+        if dragging || rush_webapi::is_contenteditable(doc, n) {
+            return "text";
+        }
+        // Em cima de um texto que dá para selecionar, o de texto.
+        if !has_text(doc, n) {
+            return "default";
+        }
+        ensure_text_runs(p, &self.fonts);
+        let (x, y) = (at.0, at.1 + p.scroll_y);
+        let inside =
+            |r: &TextRun| x >= r.x && x < r.x + r.width && y >= r.top && y < r.top + r.height;
+        if p.text_runs.iter().any(inside) {
+            "text"
+        } else {
+            "default"
+        }
+    }
+
+    /// A página mudou debaixo do ponteiro parado: o ponteiro dela também.
+    pub(super) fn renew_cursor(&mut self) {
+        let gen = self.page.as_ref().map_or(0, |p| p.generation);
+        // Numa animação, não a cada quadro: achar o texto custa.
+        let due = self.cursor_seen.1.elapsed() >= RENEW;
+        if self.mouse.is_some() && self.cursor_seen.0 != gen && due {
+            self.cursor_seen = (gen, Instant::now());
+            self.over(self.mouse);
         }
     }
 }
