@@ -4050,19 +4050,8 @@ fn set_script_async(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 /// Decomposição de URL de `<a>`/`<area>` (`a.pathname`, `a.host`...).
 fn anchor_part(rt: &mut Runtime, this: Value, part: &str) -> R {
     let id = this_node(rt, this)?;
-    let (href, base) = with(|s| {
-        (
-            s.doc
-                .element(id)
-                .and_then(|e| e.attr("href"))
-                .map(str::to_string),
-            s.url.clone(),
-        )
-    });
-    let v = href
-        .and_then(|h| base.join(&h))
-        .map(|u| u.get(part))
-        .unwrap_or_default();
+    let v = with(|s| Some(s.link(s.doc.element(id)?.attr("href")?)?.get(part)));
+    let v = v.unwrap_or_default();
     Ok(js_str(rt, &v))
 }
 

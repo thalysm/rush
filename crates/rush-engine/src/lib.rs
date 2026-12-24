@@ -1276,7 +1276,7 @@ impl Page {
 
     /// Resolve um link relativo ao documento (respeitando `<base>`).
     pub fn resolve(&self, href: &str, loader: &dyn ResourceLoader) -> Option<String> {
-        loader.resolve(&self.base, href)
+        loader.resolve(&self.base, &self.encoding.encode_query(href))
     }
 
     /// Diagrama e pagina a página para impressão (`@media print`, `@page`,

@@ -208,3 +208,46 @@ fn script_faces_enter_the_page() {
     settle(&mut page, &mut web);
     assert_eq!(eval(&mut page, &mut web, "ruim"), "SyntaxError");
 }
+
+/// Uma página antiga em Shift_JIS, sem `charset` no cabeçalho.
+struct Legacy;
+
+impl ResourceLoader for Legacy {
+    fn fetch(&self, url: &str) -> Result<Resource, String> {
+        let mut body =
+            b"<meta charset=Shift_JIS><title>\x93\xfa\x96\x7b</title><a href='?q=".to_vec();
+        body.extend(b"\x93\xfa'>x</a>");
+        Ok(Resource {
+            url: url.to_string(),
+            status: 200,
+            content_type: "text/html".into(),
+            body,
+        })
+    }
+
+    fn resolve(&self, base: &str, href: &str) -> Option<String> {
+        rush_webapi::url::resolve(base, href)
+    }
+}
+
+#[test]
+fn a_legacy_page_keeps_its_encoding() {
+    let loader = Arc::new(Legacy);
+    let mut page =
+        rush_engine::load_document("https://antigo.test/", loader.as_ref(), None).unwrap();
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    settle(&mut page, &mut web);
+    for (js, want) in [
+        ("document.title + document.characterSet", "日本Shift_JIS"),
+        // O texto da busca volta na codificação da página.
+        ("document.links[0].search", "?q=%93%FA"),
+        (
+            "let b = document.createElement('base'); b.href = 'sub/';
+             document.head.append(b); document.links[0].href + b.href",
+            "https://antigo.test/sub/?q=%93%FAhttps://antigo.test/sub/",
+        ),
+        ("new URL('?q=日', 'https://a.test/').search", "?q=%E6%97%A5"),
+    ] {
+        assert_eq!(eval(&mut page, &mut web, js), want, "{js}");
+    }
+}

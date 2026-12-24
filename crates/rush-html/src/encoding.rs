@@ -6,6 +6,7 @@
 //! codificações de um byte, jis0208, jis0212, gb18030, euc-kr, big5 (com um
 //! mapa de quem fica no plano 2) e as faixas de quatro bytes do gb18030.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -257,6 +258,29 @@ impl Encoding {
             out.extend_from_slice(b"\x1b(B");
         }
         out
+    }
+
+    /// Um endereço escrito na página, com a busca (`?…`) na codificação dela:
+    /// é assim que o servidor de um site antigo a lê.
+    pub fn encode_query<'a>(&'static self, href: &'a str) -> Cow<'a, str> {
+        let enc = self.output();
+        let end = href.find('#').unwrap_or(href.len());
+        let query = href[..end].find('?').map_or(end, |q| q + 1);
+        if *enc == UTF_8 || href[query..end].is_ascii() {
+            return Cow::Borrowed(href);
+        }
+        let mut out = href[..query].to_string();
+        for c in href[query..end].chars() {
+            if c.is_ascii() {
+                out.push(c);
+            } else {
+                for b in enc.encode(c.encode_utf8(&mut [0; 4])) {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+        out.push_str(&href[end..]);
+        Cow::Owned(out)
     }
 
     /// Põe em `out` um caractere fora do ASCII; `false` se não existe aqui.
@@ -986,6 +1010,15 @@ mod tests {
         assert_eq!(enc("utf-8").decode(b"a\xe2\x82"), "a\u{fffd}");
         assert_eq!(enc("hz-gb-2312").decode(b"abc"), "\u{fffd}");
         assert_eq!(enc("utf-16be").decode(&[0, 0x41, 0]), "A\u{fffd}");
+    }
+
+    #[test]
+    fn queries_go_out_in_the_page_encoding() {
+        let q = |e: &str, h: &'static str| enc(e).encode_query(h);
+        assert_eq!(q("shift_jis", "/日?a=日&b=1#日"), "/日?a=%93%FA&b=1#日");
+        assert_eq!(q("windows-1251", "?q=ж☃"), "?q=%E6%26%23%39%37%33%31%3B");
+        assert_eq!(q("utf-8", "?q=日"), "?q=日");
+        assert_eq!(q("shift_jis", "/日#?日"), "/日#?日");
     }
 
     #[test]

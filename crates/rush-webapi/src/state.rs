@@ -1121,6 +1121,20 @@ impl State {
             .unwrap_or(href)
     }
 
+    /// O endereço de um atributo da página, como a navegação o lê. Procura o
+    /// `<base>` só no `<head>`: roteadores leem `a.href` de cada link.
+    pub fn link(&self, href: &str) -> Option<Url> {
+        let head = self.doc.find_element("head");
+        let base = head
+            .into_iter()
+            .flat_map(|h| self.doc.children(h))
+            .filter(|&n| self.doc.is_tag(n, "base"))
+            .find_map(|n| self.doc.element(n)?.attr("href"))
+            .and_then(|h| self.url.join(h));
+        let href = self.net.encoding.encode_query(href);
+        base.as_ref().unwrap_or(&self.url).join(&href)
+    }
+
     /// Pede um recurso do documento (script, folha) à rede; a resposta volta
     /// por `route_done`.
     pub fn request(&mut self, url: &str, purpose: Purpose) -> u32 {
