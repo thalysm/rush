@@ -1542,7 +1542,10 @@ impl Frames {
 
     fn on_message(&mut self, env: &Env, root: &Host, id: u32, m: ToBrowser) -> Vec<Effect> {
         let mut out = Vec::new();
-        if let ToBrowser::Open { url, .. } | ToBrowser::OpenWindow { url, .. } = &m {
+        if let ToBrowser::Open { url, .. }
+        | ToBrowser::OpenWindow { url, .. }
+        | ToBrowser::Download { url, .. } = &m
+        {
             if self.doc(id).map_or(true, |d| reaches_disk(&d.url, url)) {
                 return out;
             }

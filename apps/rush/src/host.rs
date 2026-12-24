@@ -35,7 +35,9 @@ use crate::convert;
 use crate::internal::AppLoader;
 use crate::platform::{self, Route};
 
+mod disposition;
 mod page_fetch;
+pub use disposition::percent;
 pub use page_fetch::police;
 use page_fetch::{document_origin, same_document, token, MediaLoader};
 
@@ -1826,33 +1828,6 @@ pub struct NavFetch {
     pub headers: Vec<(String, String)>,
 }
 
-/// Extrai `Some(Some(nome))` ou `Some(None)` quando `Content-Disposition` é `attachment`.
-pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String>> {
-    let mut parts = value.split(';');
-    let disp = parts.next()?.trim();
-    if !disp.eq_ignore_ascii_case("attachment") {
-        return None;
-    }
-    let mut name: Option<String> = None;
-    for part in parts {
-        let p = part.trim();
-        if let Some((k, v)) = p.split_once('=') {
-            let k = k.trim();
-            let v = v.trim().trim_matches('"');
-            if k.eq_ignore_ascii_case("filename*") {
-                let decoded = v.split("''").nth(1).unwrap_or(v);
-                if !decoded.is_empty() {
-                    name = Some(decoded.to_string());
-                    break;
-                }
-            } else if k.eq_ignore_ascii_case("filename") && !v.is_empty() && name.is_none() {
-                name = Some(v.to_string());
-            }
-        }
-    }
-    Some(name)
-}
-
 /// Busca o documento de uma navegação (no navegador, nunca no renderer),
 /// detectando respostas `Content-Disposition: attachment` para download.
 pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
@@ -2009,7 +1984,7 @@ impl BodySink for NavSink {
         head.body = Vec::new();
         let attachment = resp
             .header("content-disposition")
-            .and_then(|v| parse_content_disposition_attachment(&v));
+            .and_then(|v| disposition::attachment(&v));
         let ok = (200..300).contains(&resp.status);
         let renderable =
             crate::downloads::renderable_mime(&resp.header("content-type").unwrap_or_default());

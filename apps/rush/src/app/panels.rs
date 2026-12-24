@@ -889,11 +889,13 @@ impl App {
         url: String,
         filename: Option<String>,
     ) {
-        let referrer = self
-            .tabs
-            .get(id)
-            .map(|t| t.url().to_string())
-            .filter(|u| u.starts_with("http"));
+        let Some(page) = self.tabs.get(id).map(|t| t.url().to_string()) else {
+            return;
+        };
+        if !downloads::allowed(&page, &url) {
+            return;
+        }
+        let referrer = page.starts_with("http").then_some(page);
         // Numa thread: o "salvar como" (se ligado) é modal.
         let _ = std::thread::Builder::new()
             .name("rush-download-start".into())
