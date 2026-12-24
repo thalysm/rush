@@ -341,6 +341,40 @@ pub(crate) enum Task {
     Frame(NodeId),
 }
 
+/// Marca na fila de tarefas: um timer só passa na frente do que chegou
+/// depois do prazo dele. Sem isso, numa página ocupada, o `setTimeout` que
+/// aborta um pedido demorado rodava com a resposta já na fila.
+#[derive(Default)]
+pub(crate) struct Served {
+    /// Tudo o que chegou antes disto já rodou.
+    pub until: f64,
+    /// Tarefas que faltam para a fila chegar a `next`.
+    left: usize,
+    next: f64,
+}
+
+impl Served {
+    /// As `len` tarefas da fila chegaram antes de `now`.
+    pub fn mark(&mut self, len: usize, now: f64) {
+        if self.left == 0 {
+            (self.left, self.next) = (len, now);
+            self.settle();
+        }
+    }
+
+    /// Uma tarefa saiu da fila e rodou.
+    pub fn ran(&mut self) {
+        self.left = self.left.saturating_sub(1);
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        if self.left == 0 {
+            self.until = self.next;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadyState {
     Loading,
@@ -585,6 +619,8 @@ pub(crate) struct State {
     /// página em uso): depois de uma, espera um múltiplo da pausa dela.
     pub(crate) next_detached_gc: Instant,
     pub tasks: VecDeque<Task>,
+    /// Até que hora (do `performance`) a fila já foi atendida.
+    pub(crate) served: Served,
     pub timers: Timers,
     pub raf: Vec<(u32, Root)>,
     pub raf_next: u32,
@@ -874,6 +910,7 @@ impl State {
             removed_since_gc: 0,
             next_detached_gc: Instant::now(),
             tasks: VecDeque::new(),
+            served: Served::default(),
             timers: Timers::default(),
             raf: Vec::new(),
             raf_next: 1,

@@ -494,6 +494,9 @@ impl WebRuntime {
     /// Como [`WebRuntime::run_tasks`], perguntando a `more` depois de cada
     /// tarefa se dá para rodar outra.
     pub fn run_tasks_while(&mut self, page: &mut Page, more: impl Fn() -> bool) -> usize {
+        // O que chegar durante um script daqui para baixo ainda não está na
+        // fila: ela só responde pelo que veio antes desta hora.
+        let seen = self.st().now();
         self.poll_network();
         self.inside(page, |rt| {
             crate::worker::poll(rt);
@@ -512,10 +515,12 @@ impl WebRuntime {
             }
             scripts::pump(rt);
             checkpoint(rt);
+            with(|s| s.served.mark(s.tasks.len(), seen));
             while let Some(task) = with(|s| s.tasks.pop_front()) {
                 run_task(rt, task);
                 checkpoint(rt);
                 scripts::pump(rt);
+                with(|s| s.served.ran());
                 n += 1;
                 if !more() {
                     break;
@@ -529,7 +534,8 @@ impl WebRuntime {
         })
     }
 
-    /// Roda os timers vencidos (cada um como tarefa). Devolve quantos.
+    /// Roda os timers vencidos (cada um como tarefa). Devolve quantos. Com
+    /// tarefas na fila, só os que venceram antes de elas chegarem.
     pub fn run_timers(&mut self, page: &mut Page) -> usize {
         let has_playing_media = self
             .st()
@@ -539,9 +545,16 @@ impl WebRuntime {
         if self.st().timers.heap.is_empty() && !has_playing_media {
             return 0;
         }
+        self.poll_network();
         self.inside(page, |rt| {
             with(dom::media_tick);
-            let now_us = with(|s| (s.now() * 1000.0) as u64);
+            let now_us = with(|s| {
+                let until = match s.tasks.is_empty() {
+                    true => s.now(),
+                    false => s.served.until,
+                };
+                (until * 1000.0) as u64
+            });
             let mut fired = 0;
             while fired < 1000 {
                 let next = with(|s| {

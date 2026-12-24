@@ -107,3 +107,25 @@ fn resource_timing_tells_what_was_fetched() {
         "2:2"
     );
 }
+
+#[test]
+fn a_timer_does_not_overtake_an_answer_that_came_before_it() {
+    // A página trava 150 ms: a resposta chega e, depois, o prazo vence.
+    let (mut page, mut web) = open(
+        "<script>log = []; fetch('/a').then(() => log.push('resposta')); setTimeout(() => log.push('prazo'), 100);
+         for (const t = performance.now(); performance.now() - t < 150;);</script>",
+    );
+    assert_eq!(eval(&mut page, &mut web, "log.join()"), "resposta,prazo");
+    // E a fila sempre cheia não prende os timers.
+    eval(
+        &mut page,
+        &mut web,
+        "c = new MessageChannel(); n = 0; c.port1.onmessage = () => { if (n < 1e4) c.port2.postMessage(++n) }; c.port2.postMessage(0); setTimeout(() => { n = 1e9 }, 5); 0",
+    );
+    for _ in 0..40 {
+        web.run_tasks(&mut page, Duration::ZERO);
+        web.run_timers(&mut page);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(eval(&mut page, &mut web, "n"), "1000000000");
+}
