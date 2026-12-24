@@ -2534,6 +2534,9 @@ mod tests {
             ..Response::default()
         };
         assert!(orb_filter(&req, res.clone()).body.is_empty());
+        // Fonte vai com CORS: quem decide é o servidor dela, não o tipo.
+        let font = Request::font("https://cdn.outro/f.ttf", Some("https://a.test/"));
+        assert!(!orb_should_strip(&font, &res));
         // Mesma origem passa.
         let same = police(
             Some("https://b.com/"),

@@ -37,14 +37,15 @@ mod dom;
 mod edit;
 mod embedder;
 mod eme;
-mod encoding;
 mod fields;
+mod fontset;
 pub mod frames;
 mod geom;
 mod icu;
 pub mod idna;
 mod imgs;
 mod importmap;
+mod intersect;
 mod keyfmt;
 mod mo;
 mod modules;
@@ -88,6 +89,7 @@ pub use ctxmenu::EditCmd;
 pub use dialogs::DialogPort;
 pub use dom::is_contenteditable;
 pub use fields::PickerAsk;
+pub use fontset::FontWork;
 pub use icu::{set_local_zone, system_zone_name};
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{DialogKind, PVal, PermissionKind, PermissionState};
@@ -334,6 +336,7 @@ impl WarmRuntime {
         let mut w = self.0;
         page.doc.scripted = true;
         let base = page.sheets.len();
+        let page_encoding = page.encoding;
         let s = w.st_mut();
         debug_assert_eq!(s.doc.len(), 1, "o prelúdio criou nós no documento vazio");
         s.nodes.forget_document();
@@ -341,6 +344,7 @@ impl WarmRuntime {
         s.boxes = None;
         w.enter(page);
         with(|s| {
+            s.net.encoding = page_encoding;
             sheets::init(s, base);
             scripts::discover(s);
             s.parser_script_count = s.scripts.len();
@@ -547,23 +551,45 @@ impl WebRuntime {
     /// Roda tarefas prontas (scripts, respostas, eventos) até esvaziar a
     /// fila ou passar `budget`. Devolve quantas rodaram.
     pub fn run_tasks(&mut self, page: &mut Page, budget: Duration) -> usize {
-        self.poll_network();
         let t0 = std::time::Instant::now();
+        self.run_tasks_while(page, || t0.elapsed() <= budget)
+    }
+
+    /// Como [`WebRuntime::run_tasks`], perguntando a `more` depois de cada
+    /// tarefa se dá para rodar outra.
+    pub fn run_tasks_while(&mut self, page: &mut Page, more: impl Fn() -> bool) -> usize {
+        // O que chegar durante um script daqui para baixo ainda não está na
+        // fila: ela só responde pelo que veio antes desta hora.
+        let seen = self.st().now();
+        self.poll_network();
         self.inside(page, |rt| {
             crate::worker::poll(rt);
             crate::platform::poll(rt);
             let mut n = 0;
+            if with(|s| std::mem::take(&mut s.fonts.news)) {
+                dom::call_hook(rt, "fontsChanged", &[]);
+            }
             if with(|s| std::mem::take(&mut s.after_layout_pending)) {
                 dom::call_hook(rt, "afterLayout", &[]);
             }
+            let timed = with(|s| {
+                let fresh = s.loader.take_timings();
+                s.timings.extend(fresh);
+                !s.timings.is_empty()
+            });
+            if timed {
+                dom::call_hook(rt, "resourceTimings", &[]);
+            }
             scripts::pump(rt);
             checkpoint(rt);
+            with(|s| s.served.mark(s.tasks.len(), seen));
             while let Some(task) = with(|s| s.tasks.pop_front()) {
                 run_task(rt, task);
                 checkpoint(rt);
                 scripts::pump(rt);
+                with(|s| s.served.ran());
                 n += 1;
-                if t0.elapsed() > budget {
+                if !more() {
                     break;
                 }
             }
@@ -575,7 +601,8 @@ impl WebRuntime {
         })
     }
 
-    /// Roda os timers vencidos (cada um como tarefa). Devolve quantos.
+    /// Roda os timers vencidos (cada um como tarefa). Devolve quantos. Com
+    /// tarefas na fila, só os que venceram antes de elas chegarem.
     pub fn run_timers(&mut self, page: &mut Page) -> usize {
         let has_playing_media = self
             .st()
@@ -585,9 +612,16 @@ impl WebRuntime {
         if self.st().timers.heap.is_empty() && !has_playing_media {
             return 0;
         }
+        self.poll_network();
         self.inside(page, |rt| {
             with(dom::media_tick);
-            let now_us = with(|s| (s.now() * 1000.0) as u64);
+            let now_us = with(|s| {
+                let until = match s.tasks.is_empty() {
+                    true => s.now(),
+                    false => s.served.until,
+                };
+                (until * 1000.0) as u64
+            });
             let mut fired = 0;
             while fired < 1000 {
                 let next = with(|s| {
@@ -713,7 +747,12 @@ impl WebRuntime {
     pub fn next_wake_time(&self) -> Option<f64> {
         let s = self.st();
         let now = s.now();
-        if !s.tasks.is_empty() || !s.box_scrolled.is_empty() || s.platform.has_work() {
+        if !s.tasks.is_empty()
+            || !s.box_scrolled.is_empty()
+            || s.after_layout_pending
+            || s.fonts.news
+            || s.platform.has_work()
+        {
             return Some(now);
         }
         let mut t: Option<f64> = s
@@ -826,6 +865,27 @@ impl WebRuntime {
     /// chegada das imagens `keys`.
     pub fn images_arrived(&mut self, page: &Page, keys: &std::collections::HashSet<String>) {
         geom::images_arrived(self.st_mut(), &page.doc, keys);
+    }
+
+    /// O embutidor começou a buscar as fontes `keys`
+    /// ([`rush_engine::FontRequest::key`]).
+    pub fn fonts_loading(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.st_mut().fonts.loading(keys);
+    }
+
+    /// Terminou a busca de fontes: a chave de cada uma e se ela serviu.
+    pub fn fonts_settled(&mut self, list: impl IntoIterator<Item = (String, bool)>) {
+        self.st_mut().fonts.settled(list);
+    }
+
+    /// O que os scripts pediram a `document.fonts` desde a última pergunta.
+    pub fn take_font_work(&mut self, page: &mut Page) -> FontWork {
+        let f = &mut self.st_mut().fonts;
+        let work = f.take_work();
+        if work.changed {
+            page.script_faces = f.script_faces();
+        }
+        work
     }
 
     /// O embutidor terminou de buscar estas imagens: a chave e o tamanho
@@ -1229,7 +1289,7 @@ impl WebRuntime {
                     bubbles,
                 );
             };
-            with(|s| s.pointer.moved(x, y));
+            let moved = with(|s| s.pointer.moved(x, y) || s.tapping);
             pointer::settle(rt, x, y, mods);
             let target = with(|s| pointer::held(s)).unwrap_or(hit);
             let prev = with(|s| s.hover.replace(target));
@@ -1256,9 +1316,11 @@ impl WebRuntime {
                 }
                 with(|s| s.pointer.related = None);
             }
-            ev(rt, "PointerEvent", target, "pointermove", true);
-            if !with(|s| s.pointer.muted) {
-                ev(rt, "MouseEvent", target, "mousemove", true);
+            if moved {
+                ev(rt, "PointerEvent", target, "pointermove", true);
+                if !with(|s| s.pointer.muted) {
+                    ev(rt, "MouseEvent", target, "mousemove", true);
+                }
             }
             checkpoint(rt);
             scripts::pump(rt);

@@ -29,8 +29,9 @@ use rush_core::{FrameClock, SmoothScroll};
 use rush_engine::live::{Prepared, StyleSeed};
 use rush_engine::Change;
 use rush_engine::{
-    BodySink, Destination, FetchedImage, ImageStore, Live, Page, Request, Resource, ResourceLoader,
-    Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update, WebFont,
+    BodySink, Destination, FetchTiming, FetchedImage, ImageStore, Live, Page, Request, Resource,
+    ResourceLoader, Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update,
+    WebFont,
 };
 use rush_gfx::{Color, DisplayItem, Rect};
 use rush_ipc::{
@@ -165,8 +166,13 @@ pub struct IpcLoader {
     sockets: Mutex<HashMap<u32, WsCb>>,
     /// Documento da navegação em curso, entregue pelo navegador.
     doc: Mutex<Option<Resource>>,
+    /// Pedidos terminados, para o `performance` da página.
+    timings: Mutex<Vec<FetchTiming>>,
     closed: AtomicBool,
 }
+
+/// Teto de [`IpcLoader::timings`] à espera da página.
+const MAX_TIMINGS: usize = 1000;
 
 impl IpcLoader {
     fn new(out: Arc<Out>) -> Arc<IpcLoader> {
@@ -178,12 +184,14 @@ impl IpcLoader {
             streams: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
             doc: Mutex::new(None),
+            timings: Mutex::default(),
             closed: AtomicBool::new(false),
         })
     }
 
     fn set_nav(&self, nav: u64) {
         self.nav.store(nav, Ordering::SeqCst);
+        drop(self.take_timings());
         if let Ok(mut w) = self.waiting.lock() {
             w.retain(|_, (n, _)| *n >= nav);
         }
@@ -197,6 +205,14 @@ impl IpcLoader {
                     reason: String::new(),
                     clean: true,
                 });
+            }
+        }
+    }
+
+    fn timed(&self, t: FetchTiming) {
+        if let Ok(mut l) = self.timings.lock() {
+            if !t.initiator.is_empty() && l.len() < MAX_TIMINGS {
+                l.push(t);
             }
         }
     }
@@ -324,11 +340,21 @@ impl ResourceLoader for IpcLoader {
         if let Some(r) = rush_engine::blob::response(&req.url) {
             return r;
         }
+        let start = Instant::now();
         let ipc = convert::request_to_ipc(req);
         match self.call(|id| ToBrowser::Fetch { id, req: ipc }) {
-            Some(Reply::Fetch(r)) => r.map(convert::response_from_ipc),
+            Some(Reply::Fetch(r)) => r.map(|r| {
+                let r = convert::response_from_ipc(r);
+                self.timed(FetchTiming::new(req, &r, start));
+                r
+            }),
             _ => Err("sem conexão com o navegador".into()),
         }
+    }
+
+    fn take_timings(&self) -> Vec<FetchTiming> {
+        let l = self.timings.lock();
+        l.map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
     }
 
     fn resolve(&self, base: &str, href: &str) -> Option<String> {
@@ -368,18 +394,25 @@ impl ResourceLoader for IpcLoader {
             }
             return Err("sem conexão com o navegador".into());
         }
+        let start = Instant::now();
+        let mut timing = None;
         let mut res = Ok(());
         let mut aborted = false;
         while let Ok(ev) = rx.recv() {
             match ev {
                 StreamEv::Head(r) => {
-                    if !sink.head(&convert::response_from_ipc(r)) {
+                    let r = convert::response_from_ipc(r);
+                    timing = Some(FetchTiming::new(req, &r, start));
+                    if !sink.head(&r) {
                         aborted = true;
                         let _ = self.out.send(&ToBrowser::StreamCancel(id));
                         break;
                     }
                 }
                 StreamEv::Chunk(c) => {
+                    if let Some(t) = &mut timing {
+                        t.decoded += c.len();
+                    }
                     if !sink.data(&c) {
                         aborted = true;
                         let _ = self.out.send(&ToBrowser::StreamCancel(id));
@@ -389,6 +422,12 @@ impl ResourceLoader for IpcLoader {
                 StreamEv::End(err) => {
                     if let Some(e) = err {
                         res = Err(e);
+                    } else if let Some(mut t) = timing.take() {
+                        t.end = Instant::now();
+                        if t.encoded == 0 {
+                            t.encoded = t.decoded;
+                        }
+                        self.timed(t);
                     }
                     break;
                 }
@@ -469,8 +508,14 @@ enum Event {
     Fonts {
         nav: u64,
         fonts: Vec<WebFont>,
-        /// Pedidas depois da carga ([`Renderer::queue_dynamic_images`]).
-        dynamic: bool,
+        /// Todas as de um pedido feito depois da carga
+        /// ([`Renderer::fetch_fonts`]): as que faltam aqui falharam.
+        asked: Option<Vec<String>>,
+    },
+    /// Um desenho de outro arquivo (`None`: acabaram os pedidos).
+    Sprite {
+        nav: u64,
+        got: Option<(String, Arc<rush_engine::Document>)>,
     },
     LoadDone {
         nav: u64,
@@ -525,6 +570,7 @@ mod devtools;
 mod dialogs;
 mod filter;
 mod find;
+mod fontset;
 mod forms;
 mod frames;
 mod history;
@@ -535,7 +581,9 @@ mod over;
 mod pdf;
 mod reading;
 mod savepage;
+pub(crate) mod share;
 mod shot;
+mod sprites;
 mod wheel;
 
 struct PageState {
@@ -571,6 +619,8 @@ struct PageState {
     requested_images: HashSet<String>,
     /// Buscas em segundo plano de imagens dinâmicas em andamento.
     pending_images: usize,
+    /// Fontes pedidas com a página que ainda não chegaram.
+    first_fonts: HashSet<String>,
     /// Cache LRU (48 MiB) de imagens decodificadas + metadados para re-decodificar.
     image_store: ImageStore,
     /// Controle de cadência da sincronização de imagens do viewport.
@@ -764,6 +814,8 @@ struct Renderer {
     last_breath: Instant,
     /// Quanto custou o último quadro no meio de um script.
     breath_cost: Duration,
+    /// Divisão do tempo entre tarefas e quadros (`renderer/share.rs`).
+    share: share::Share,
     /// Impressão em andamento: escolhas e páginas já paginadas.
     print: Option<PrintSession>,
 }
@@ -858,8 +910,10 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
     let (tx, rx) = mpsc::channel::<Event>();
     let loader = IpcLoader::new(out.clone());
     let platform = IpcPlatform::new(out.clone());
+    let share = share::Share::default();
     spawn_reader(
         input,
+        share.knock(),
         tx.clone(),
         loader.clone(),
         platform.clone(),
@@ -948,6 +1002,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         breath_over: false,
         last_breath: Instant::now(),
         breath_cost: Duration::ZERO,
+        share,
     };
     let rx = std::rc::Rc::new(rx);
     r.debug.rx = Some(rx.clone());
@@ -1016,6 +1071,7 @@ fn run_service_worker(r: &Renderer, rx: &Receiver<Event>, url: String, script: V
 
 fn spawn_reader(
     mut input: Box<dyn Read + Send>,
+    knock: share::Knock,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
     platform: Arc<IpcPlatform>,
@@ -1059,6 +1115,7 @@ fn spawn_reader(
                     Ok(ToRenderer::PlatformEvent { name, data }) => platform.event(name, data),
                     Ok(m) => {
                         let urgent = breathe::urgent(&m);
+                        knock.hear(&m);
                         if tx.send(Event::Msg(m)).is_err() {
                             break;
                         }
@@ -1217,6 +1274,7 @@ impl Renderer {
                 }
             }
             rush_webapi::breathe::clear();
+            self.share.heard();
             while let Ok(ev) = rx.try_recv() {
                 batch.push(ev);
             }
@@ -1248,7 +1306,9 @@ impl Renderer {
             }
             self.apply_dom_changes();
             self.maybe_frame();
+            self.share.frame(t1.elapsed() + (t_js - t0));
             self.fill_tick();
+            self.queue_fonts();
             self.forms_tick();
             self.find_refresh();
             self.queue_dynamic_images();
@@ -1511,29 +1571,11 @@ impl Renderer {
                 }
             }
             Event::Anim(r) => self.anims.ready(r),
-            Event::Fonts {
-                nav,
-                fonts,
-                dynamic,
-            } => {
-                if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
-                    if dynamic {
-                        p.pending_images = p.pending_images.saturating_sub(1);
-                    }
-                    let n = webfonts::register(&self.fonts, p.font_owner, fonts);
-                    if n > 0 {
-                        p.page.stats.fonts += n;
-                        if let Some(js) = p.js.as_mut() {
-                            js.web().layout_inputs_changed();
-                        }
-                        if let Some(l) = p.live.as_mut() {
-                            l.invalidate();
-                        }
-                    }
-                }
-            }
+            Event::Fonts { nav, fonts, asked } => self.fonts_arrived(nav, fonts, asked),
+            Event::Sprite { nav, got } => self.sprite_arrived(nav, got),
             Event::LoadDone { nav } => {
                 if nav == self.nav {
+                    self.first_fonts_done();
                     self.loaded_nav = nav;
                     if let Some(a) = self.page.as_mut().and_then(|p| p.aim.as_mut()) {
                         a.loaded();
@@ -2114,7 +2156,8 @@ impl Renderer {
         requested_images.extend(page.images.keys().map(|k| k.to_string()));
         let font_owner = webfonts::owner(0, nav);
         let t0 = Instant::now();
-        page.stats.fonts = webfonts::register(&self.fonts, font_owner, fonts);
+        let early = webfonts::register(&self.fonts, font_owner, fonts);
+        page.stats.fonts = early.iter().filter(|f| f.1).count();
         page.stats.font_ms += t0.elapsed().as_millis() as u32;
         self.fonts.retain_owners(|o| o == font_owner);
         let privileged = !error && crate::privileged::is_privileged(&page.url);
@@ -2229,6 +2272,7 @@ impl Renderer {
             images_dirty: has_js,
             requested_images,
             pending_images: 0,
+            first_fonts: HashSet::new(),
             image_store: ImageStore::default(),
             last_image_sync_y: None,
             last_image_sync_at: Instant::now(),
@@ -2261,6 +2305,7 @@ impl Renderer {
                 p.image_store.insert_fetched(item, &mut p.page.images);
             }
         }
+        self.first_fonts_asked(early);
         if let Some(p) = self.page.as_mut() {
             p.leave_images();
         }
@@ -2417,30 +2462,10 @@ impl Renderer {
         if !webfonts::disabled() {
             let styles = p.live.as_ref().map(Live::styles);
             let fonts = p.page.font_requests_unseen(styles, &p.requested_images);
-            if !fonts.is_empty() {
-                p.requested_images.extend(fonts.iter().map(|f| f.key()));
-                p.pending_images += 1;
-                let nav = self.nav;
-                let loader = self.loader.clone();
-                let tx = self.tx.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("rush-dyn-fonts".into())
-                    .spawn(move || {
-                        let fonts = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            rush_engine::fetch_fonts(&fonts, &*loader)
-                        }))
-                        .unwrap_or_default();
-                        let _ = tx.send(Event::Fonts {
-                            nav,
-                            fonts,
-                            dynamic: true,
-                        });
-                    });
-                if spawned.is_err() {
-                    p.pending_images = p.pending_images.saturating_sub(1);
-                }
-            }
+            self.fetch_fonts(fonts);
         }
+        self.queue_sprites();
+        let Some(p) = self.page.as_mut() else { return };
         let mut reqs = p.page.image_requests_unseen(
             p.live.as_ref().map(Live::styles),
             &*self.loader,
@@ -2505,7 +2530,9 @@ impl Renderer {
         js.set_frame_interval(self.clock.interval);
         let at = (p.scroll_x, p.want_scroll.unwrap_or(p.scroll_y));
         let fonts = self.fonts.clone();
-        let out = self.run_js(|js, page| js.pump(page, view, at, visible, live_boxes, &*fonts));
+        let share = self.share.slice(self.scrolling());
+        let out =
+            self.run_js(|js, page| js.pump(page, view, at, visible, live_boxes, &share, &*fonts));
         self.tell_unload_guard();
         let (Some(out), Some(p)) = (out, self.page.as_mut()) else {
             return;
@@ -4599,7 +4626,7 @@ fn load(
                 Fetch::Late(f) => Event::Fonts {
                     nav,
                     fonts: vec![f],
-                    dynamic: false,
+                    asked: None,
                 },
                 Fetch::Images(images, failed) => Event::Images {
                     nav,
@@ -5033,6 +5060,7 @@ mod tests {
             breath_over: false,
             last_breath: Instant::now(),
             breath_cost: Duration::ZERO,
+            share: Default::default(),
             print: None,
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
@@ -5053,6 +5081,7 @@ mod tests {
                 (0.0, 0.0),
                 false,
                 false,
+                &Default::default(),
                 &*r.fonts,
             );
             Some(pj)
@@ -5082,6 +5111,7 @@ mod tests {
             images_dirty: false,
             requested_images: HashSet::new(),
             pending_images: 0,
+            first_fonts: HashSet::new(),
             image_store: ImageStore::default(),
             last_image_sync_y: None,
             last_image_sync_at: Instant::now(),

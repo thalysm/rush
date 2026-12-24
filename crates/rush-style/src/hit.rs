@@ -43,19 +43,20 @@ struct Step {
 fn stacking(s: &ComputedStyle) -> (bool, bool, i32) {
     let positioned = s.is_positioned();
     let z = if positioned { s.z_index } else { None };
-    let effects = s.opacity < 1.0
+    let context = s.opacity < 1.0
         || s.isolate
         || s.has_transform()
         || s.has_filter()
         || s.blend != Blend::Normal
-        || s.will_animate
+        || s.anim_stacks
         || s.mask.as_ref().is_some_and(|m| m.is_active())
         || s.ext.as_ref().is_some_and(|e| e.clip_path.is_some());
+    let lifted = positioned || context || s.will_animate;
     let context = z.is_some()
-        || effects
+        || context
         || top_of(Some(s)).is_some()
         || matches!(s.position, Position::Fixed | Position::Sticky);
-    (positioned || effects, context, z.unwrap_or(0))
+    (lifted, context, z.unwrap_or(0))
 }
 
 /// Lugar na camada de cima (diálogo modal, popover, tela cheia).
