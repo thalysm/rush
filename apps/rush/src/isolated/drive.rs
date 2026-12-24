@@ -22,6 +22,10 @@
 //! url ENDEREÇO         navega a aba
 //! title                título da página
 //! js EXPRESSÃO         avalia na página, como o console do inspetor
+//! dialog accept TEXTO  os próximos `alert`/`confirm`/`prompt` são aceitos
+//!                      (TEXTO responde o `prompt`)
+//! dialog dismiss       voltam a ser cancelados (o padrão)
+//! leave                pergunta à página se ela avisaria antes de sair
 //! shot ARQUIVO         grava a página composta
 //! ```
 
@@ -77,6 +81,7 @@ impl Drive {
             for t in std::mem::take(&mut self.s.top) {
                 self.out.push_str(&format!("topo: {t}\n"));
             }
+            self.told_dialogs();
             match r {
                 Ok(Heard::Title(t)) => self.title = t,
                 Ok(Heard::Copy(t)) => self.out.push_str(&format!("copiado: {t:?}\n")),
@@ -88,6 +93,15 @@ impl Drive {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Passa para a saída os diálogos que apareceram.
+    fn told_dialogs(&mut self) {
+        DIALOGS.with(|d| {
+            for l in d.borrow_mut().iter_mut().flat_map(|d| d.seen.drain(..)) {
+                self.out.push_str(&l);
+            }
+        });
     }
 
     fn go(&mut self, url: &str) {
@@ -229,7 +243,34 @@ impl Drive {
                     ToBrowser::Devtools(t) if t.contains("\"id\":1") => Some(t.clone()),
                     _ => None,
                 })?;
+                self.told_dialogs();
                 self.out.push_str(&format!("js: {r}\n"));
+            }
+            "dialog" => {
+                let (how, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                let accept = match how {
+                    "accept" => Some(text.to_string()),
+                    "dismiss" => None,
+                    _ => return Err("use accept ou dismiss".into()),
+                };
+                DIALOGS.with(|d| {
+                    if let Some(d) = d.borrow_mut().as_mut() {
+                        d.accept = accept;
+                    }
+                });
+            }
+            "leave" => {
+                let mut block = false;
+                if self.s.host.guards_exit() {
+                    self.s.host.send(&ToRenderer::BeforeUnload(1));
+                    block = self.s.wait(Duration::from_secs(10), |_, m| match m {
+                        ToBrowser::BeforeUnloadDone { block, .. } => Some(*block),
+                        _ => None,
+                    })?;
+                }
+                self.told_dialogs();
+                let what = if block { "avisa" } else { "livre" };
+                self.out.push_str(&format!("saída: {what}\n"));
             }
             "shot" => {
                 let px = self.composed();
@@ -253,6 +294,7 @@ pub fn drive(args: &[String]) -> Result<String, String> {
     let w = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(800);
     let h = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(600);
     let loader = Arc::new(AppLoader::shared());
+    DIALOGS.with(|d| *d.borrow_mut() = Some(Dialogs::default()));
     let mut s = Session::open(iso, loader.clone(), js)?;
     s.resize(w, h, 1.0);
     s.navigate(&loader, 1, &url);

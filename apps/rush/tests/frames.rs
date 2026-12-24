@@ -413,6 +413,50 @@ wait 300
 }
 
 #[test]
+fn dialogs_answer_the_script_and_a_sandboxed_frame_has_none() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<body style='margin:0;height:100px' onclick=\"document.title=\
+             [alert('a'),confirm('c'),prompt('p','x')].map(String).join('|')\">\
+             <iframe src='/f' sandbox='allow-scripts' style='position:absolute;top:200px'></iframe>\
+             <script>addEventListener('beforeunload',function(e){alert('sai');e.preventDefault()});\
+             onmessage=function(e){document.title=e.data}</script>",
+        ),
+        (
+            "/f",
+            "",
+            "<body style='margin:0;height:100px' onclick=\"\
+             parent.postMessage('quadro '+confirm('f'),'*')\">\
+             <script>onload=function(){parent.postMessage('pronto','*')}</script>",
+        ),
+    ]);
+    let out = drive(
+        "dialogos",
+        &format!("http://{host}/"),
+        // O quadro avisa que chegou: um tempo fixo não basta em máquina cheia.
+        "until pronto\nleave\n\
+         click 50 50\nuntil undefined|false|null\n\
+         dialog accept Bia\n\
+         click 50 50\nuntil undefined|true|Bia\n\
+         click 50 250\nuntil quadro false\n\
+         leave\n",
+    );
+    has(
+        &out,
+        &[
+            "diálogo: Prompt \"p\" cancelado",
+            "diálogo: Prompt \"p\" aceito",
+        ],
+    );
+    let left: Vec<&str> = out.lines().filter(|l| l.starts_with("saída")).collect();
+    assert_eq!(left, ["saída: livre", "saída: avisa"], "{out}");
+    // O quadro preso e o `alert` de quem está saindo não perguntam.
+    assert!(!out.contains("\"f\"") && !out.contains("\"sai\""), "{out}");
+}
+
+#[test]
 fn cookies_and_storage_are_separate_by_origin_and_top_site() {
     let (host, log) = serve(&[
         (

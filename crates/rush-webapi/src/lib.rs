@@ -23,6 +23,7 @@
 
 mod anims;
 mod autofill;
+mod autofocus;
 mod canvas;
 mod cng;
 mod compose;
@@ -30,6 +31,7 @@ mod computed;
 mod crypto;
 pub mod debugger;
 mod devtools;
+mod dialogs;
 mod dom;
 mod edit;
 mod embedder;
@@ -53,6 +55,7 @@ mod pointer;
 mod ranges;
 mod rendered;
 mod resolved;
+mod restore;
 mod scripts;
 mod select;
 mod sheets;
@@ -77,10 +80,11 @@ use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
 pub use autofill::{Polled, Visible};
+pub use dialogs::DialogPort;
 pub use fields::PickerAsk;
 pub use icu::{set_local_zone, system_zone_name};
 pub use platform::{Inbox, PlatformPort, PlatformReply};
-pub use rush_ipc::{PVal, PermissionKind, PermissionState};
+pub use rush_ipc::{DialogKind, PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::breathe;
 pub use rush_js::perf as js_perf;
@@ -326,6 +330,7 @@ impl WarmRuntime {
                 dom::media_load(s, n);
             }
             frames::discover(s);
+            autofocus::discover(s);
         });
         w.rt.host_scope(sheets::init_shadows);
         w.exit(page);
@@ -1206,6 +1211,7 @@ impl WebRuntime {
         button: Button,
         mods: Modifiers,
     ) -> bool {
+        autofocus::cancel(self.st_mut());
         let Some(target) = self.hit_test(page, x, y) else {
             if button == Button::Left {
                 self.inside(page, |rt| {
@@ -1423,6 +1429,7 @@ impl WebRuntime {
         repeat: bool,
         mods: Modifiers,
     ) -> bool {
+        autofocus::cancel(self.st_mut());
         self.inside(page, |rt| {
             let target = with(|s| {
                 s.focused

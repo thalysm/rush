@@ -350,6 +350,12 @@ impl App {
             }
             ToBrowser::Copy(text) => rush_sys::clipboard_set(&text),
             ToBrowser::Privileged(text) => self.on_print_privileged(&text),
+            // O papel não conversa.
+            ToBrowser::Dialog(a) => {
+                if let Some(p) = &self.print {
+                    p.host.answer_dialog(a.id, None);
+                }
+            }
             // O resto (título, links, histórico) não vale para o modal.
             _ => {}
         }

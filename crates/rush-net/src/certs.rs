@@ -192,6 +192,13 @@ pub fn info_for(host: &str) -> Option<CertInfo> {
         .cloned()
 }
 
+/// O certificado da última conexão com `host` foi aceito? `None`: nenhuma
+/// conexão nesta sessão.
+pub fn trusted(host: &str) -> Option<bool> {
+    let r = records().lock().unwrap_or_else(|e| e.into_inner());
+    r.get(&host.to_ascii_lowercase()).map(|c| c.trusted)
+}
+
 /// "Continuar mesmo assim": aceita o certificado inválido de `host` até o
 /// navegador fechar.
 pub fn allow_invalid(host: &str) {

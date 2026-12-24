@@ -67,7 +67,11 @@ Situação em 22 de dezembro de 2026.
   assim que o HTML começa a chegar, os estilos são calculados em vários núcleos e
   uma linha no topo da página mostra que o clique valeu.
 - Voltar e avançar com a página no ponto em que estava, inclusive em sites que
-  trocam de tela sem recarregar, e links para seções (`#sumário`, `:target`).
+  trocam de tela sem recarregar, e links para seções (`#sumário`, `:target`). O que
+  você preencheu volta também, menos senhas, cartões e campos com
+  `autocomplete="off"`.
+- Localizar na página: acha a frase mesmo quando ela muda de estilo ou de linha no
+  meio, com ou sem acento, com opções de maiúsculas e palavra inteira.
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker, MSE e WebCrypto
   (AES, RSA, curvas elípticas, HMAC, HKDF e PBKDF2, tudo pela CNG do Windows).
 - Imagens animadas (GIF, WebP e APNG), que param fora da tela, e o ícone de
@@ -84,6 +88,11 @@ Situação em 22 de dezembro de 2026.
   do CSS.
 - `<iframe>` vivos, cada um no seu processo isolado e travado na origem dele
   ([ADR 0005](docs/adr/0005-modelo-de-processos.md)).
+- Diálogos de página (`alert`, `confirm`, `prompt`) num cartão do Rush que diz
+  qual site está falando, sem prender as outras abas, e aviso antes de sair de
+  uma página com algo por salvar (`beforeunload`).
+- Login HTTP `Basic` de sites e de proxy, guardado só na memória e só para o
+  endereço que pediu. `Digest` e NTLM ainda não.
 - Componentes web: shadow DOM com slots, `:host`, `::slotted()` e folhas
   adotadas.
 - Vídeo protegido: Clear Key e o PlayReady do Windows (veja a Netflix em

@@ -654,6 +654,8 @@ fn counter_style(v: Option<&Value>) -> ListStyle {
         "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
         "lower-roman" => ListStyle::LowerRoman,
         "upper-roman" => ListStyle::UpperRoman,
+        "disclosure-open" => ListStyle::DisclosureOpen,
+        "disclosure-closed" => ListStyle::DisclosureClosed,
         _ => ListStyle::Decimal,
     }
 }
@@ -2016,6 +2018,8 @@ pub fn format_counter(n: i32, style: ListStyle) -> String {
         ListStyle::Disc => "•".into(),
         ListStyle::Circle => "◦".into(),
         ListStyle::Square => "▪".into(),
+        ListStyle::DisclosureOpen => "▾".into(),
+        ListStyle::DisclosureClosed => "▸".into(),
         ListStyle::Decimal => n.to_string(),
         ListStyle::LowerAlpha | ListStyle::UpperAlpha => {
             if n <= 0 {

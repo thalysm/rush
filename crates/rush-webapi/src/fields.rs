@@ -953,6 +953,12 @@ pub(crate) fn put_value(rt: &mut Runtime, id: NodeId, value: &str) {
     }
 }
 
+/// `defaultValue`: o do atributo.
+pub(crate) fn default_of(s: &State, id: NodeId) -> String {
+    let e = s.doc.element(id);
+    e.and_then(|e| e.attr("value")).unwrap_or("").to_string()
+}
+
 /// O JS trocou o valor: o que estava pela metade não vale mais.
 pub(crate) fn replaced(s: &mut State, id: NodeId) {
     if s.drafts.contains_key(&id) {
@@ -1087,10 +1093,7 @@ pub(crate) fn js_bad_input(rt: &mut Runtime, _: Value, args: &[Value]) -> Result
 
 pub(crate) fn js_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
     let id = dom::node_arg(rt, args, 0)?;
-    let v = with(|s| {
-        let e = s.doc.element(id);
-        e.and_then(|e| e.attr("value")).unwrap_or("").to_string()
-    });
+    let v = with(|s| default_of(s, id));
     Ok(dom::js_str(rt, &v))
 }
 

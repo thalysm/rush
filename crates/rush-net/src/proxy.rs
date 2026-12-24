@@ -54,6 +54,7 @@ pub fn parse_addr(s: &str) -> Option<ProxyAddr> {
     (!host.is_empty()).then(|| ProxyAddr {
         host,
         port: port.unwrap_or(80),
+        auth: None,
     })
 }
 
@@ -290,7 +291,8 @@ mod tests {
             parse_addr("http://u:p@proxy.lan:3128/"),
             Some(ProxyAddr {
                 host: "proxy.lan".into(),
-                port: 3128
+                port: 3128,
+                auth: None
             })
         );
         assert_eq!(parse_addr("socks5://x:1"), None);

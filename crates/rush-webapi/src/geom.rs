@@ -1307,12 +1307,16 @@ fn bring_into_view(s: &mut State, id: NodeId, block: &str, inline: &str) {
     }
 }
 
+/// O elemento do `#fragmento` do endereço.
+pub(crate) fn fragment_target(s: &State) -> Option<NodeId> {
+    let raw = s.url.fragment.as_deref()?;
+    let name = crate::url::percent_decode(raw);
+    s.doc.find_target(raw).or_else(|| s.doc.find_target(&name))
+}
+
 /// O elemento do `#fragmento` do endereço vira o `:target`.
 pub(crate) fn mark_target(s: &mut State) -> Option<NodeId> {
-    let found = s.url.fragment.as_deref().and_then(|raw| {
-        let name = crate::url::percent_decode(raw);
-        s.doc.find_target(raw).or_else(|| s.doc.find_target(&name))
-    });
+    let found = fragment_target(s);
     s.doc.set_target(found);
     found
 }
