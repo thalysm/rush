@@ -98,7 +98,7 @@ mod imp {
         // SAFETY: `b` tem o tamanho informado.
         let n = unsafe {
             GetGeoInfoW(
-                GetUserGeoID(GEOCLASS_NATION as i32),
+                GetUserGeoID(GEOCLASS_NATION),
                 GEO_ISO2,
                 b.as_mut_ptr(),
                 b.len() as i32,
@@ -496,7 +496,7 @@ mod imp {
     fn number_field(f: i32, s: &[u16]) -> &'static str {
         match f {
             0 if s == [0x221e] => "infinity",
-            0 if s.iter().any(|&c| c == b'N' as u16) => "nan",
+            0 if s.contains(&(b'N' as u16)) => "nan",
             0 => "integer",
             1 => "fraction",
             2 => "decimal",
