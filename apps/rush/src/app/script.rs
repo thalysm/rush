@@ -22,6 +22,8 @@
 //! N size L A           tamanho da janela (px lógicos)
 //! N text TEXTO         digita no campo em foco (barra ou página)
 //! N shot ARQUIVO       grava o quadro da janela
+//! pip move|click X Y   ponteiro na janela de picture-in-picture
+//! pip size L A         tamanho dela;  pip shot ARQUIVO: grava o quadro
 //! dump                 janelas e abas, no stderr
 //! quit                 fecha o Rush
 //! ```

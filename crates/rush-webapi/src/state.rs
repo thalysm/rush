@@ -344,6 +344,8 @@ pub(crate) enum Task {
     Frame(NodeId),
     /// As legendas de uma mídia precisam ser conferidas (`tracks.rs`).
     Cues(NodeId),
+    /// O vídeo da janela flutuante ainda pode ficar nela? (`pip.rs`)
+    Pip,
 }
 
 /// Marca na fila de tarefas: um timer só passa na frente do que chegou
@@ -711,6 +713,8 @@ pub(crate) struct State {
     /// Controles do navegador nas mídias.
     pub media_ui: crate::media_ui::Ctl,
     pub tracks: crate::tracks::Tracks,
+    /// Quem está na janela flutuante, e se estava no documento ao entrar.
+    pub pip: Option<(NodeId, bool)>,
     /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
     pub box_scroll_requests: rush_dom::NodeMap<[f32; 2]>,
     /// Caixas que rolaram e ainda não receberam o evento `scroll`.
@@ -1002,6 +1006,7 @@ impl State {
             motion: Default::default(),
             media_ui: Default::default(),
             tracks: Default::default(),
+            pip: None,
             box_scroll_requests: rush_dom::NodeMap::default(),
             box_scrolled: Vec::new(),
             dark: false,

@@ -73,6 +73,7 @@ pub fn route_of(method: &str) -> Route {
         || method == "wakelock.set"
         || method == "storage.persist"
         || method == "page.print"
+        || matches!(method, "pip.open" | "pip.state" | "pip.close")
     {
         Route::Window
     } else {
@@ -646,6 +647,8 @@ mod tests {
         assert_eq!(ask(hidden), PermissionState::Denied);
         assert_eq!(route_of("idb.open"), Route::Storage);
         assert_eq!(route_of("notify.show"), Route::Window);
+        assert_eq!(route_of("pip.open"), Route::Window);
+        assert_eq!(route_of("pip.outro"), Route::Unknown);
         assert_eq!(route_of("sw.register"), Route::ServiceWorker);
         assert_eq!(route_of("rede.x"), Route::Unknown);
     }

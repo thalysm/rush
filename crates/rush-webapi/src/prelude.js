@@ -3003,12 +3003,10 @@
         cb(now, { presentationTime: now, expectedDisplayTime: now, width: v.videoWidth, height: v.videoHeight, mediaTime: v.currentTime, presentedFrames: Math.floor(v.currentTime * 30), processingDuration: 0 });
       });
     },
-    cancelVideoFrameCallback: function (id) { cancelAnimationFrame(id); },
-    requestPictureInPicture: function () { return rejected(new DOMException('Not supported', 'NotSupportedError')); }
+    cancelVideoFrameCallback: function (id) { cancelAnimationFrame(id); }
   });
   getter(VP, 'webkitDecodedFrameCount', function () { return Math.floor((this.currentTime || 0) * 30); });
   getter(VP, 'webkitDroppedFrameCount', function () { return 0; });
-  getter(VP, 'disablePictureInPicture', function () { return !!this.__dpip; }, function (v) { this.__dpip = !!v; });
 
   getter(G.HTMLIFrameElement.prototype, 'srcdoc', function () { return this.getAttribute('srcdoc') || ''; }, function (v) {
     var html = String(v);
@@ -3287,6 +3285,8 @@
     escape: escapeCloses,
     mediaRate: mediaRate,
     mediaFullscreen: mediaFullscreen,
+    mediaPip: mediaPip,
+    pipClose: pipClose,
     mediaTracks: function (el, jumped) { mediaTracks(el, jumped); },
     mediaCaption: function (el, i) { mediaCaption(el, i); },
     detailsToggle: function (el, open) {

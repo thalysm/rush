@@ -54,6 +54,7 @@ mod motion;
 mod mse;
 mod net;
 mod nodes;
+mod pip;
 mod platform;
 mod pointer;
 mod ranges;
@@ -1926,7 +1927,7 @@ impl WebRuntime {
 
     /// Dimensão dos quadros de um `<video>` vinda do motor (`videoWidth`/
     /// `videoHeight`); a do MSE vem do segmento de inicialização e manda.
-    pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
+    pub fn set_video_size(&mut self, page: &mut Page, id: u32, w: u32, h: u32) {
         let s = self.st_mut();
         let node = NodeId(id);
         let Some(st) = s.media.get_mut(&node) else {
@@ -1941,6 +1942,8 @@ impl WebRuntime {
             kind: "resize",
             bubbles: false,
         });
+        // O botão de picture-in-picture só aparece com imagem.
+        self.inside(page, |_| with(|s| media_ui::refresh(s, node)));
     }
 
     /// Atualiza o estado de um `<audio>`/`<video>` a partir do motor de mídia externo.
@@ -2395,6 +2398,7 @@ fn run_task(rt: &mut Runtime, task: Task) {
         Task::AnimDone(id, finished) => anims::done(rt, id, finished),
         Task::Frame(n) => with(|s| frames::open_now(s, n)),
         Task::Cues(n) => tracks::run(rt, n),
+        Task::Pip => pip::run(rt),
         Task::Net(cb, result) => {
             let f = rt.rooted(cb);
             rt.unroot(cb);

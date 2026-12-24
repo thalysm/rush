@@ -55,6 +55,7 @@ mod naps;
 mod pagefile;
 mod panels;
 mod picker;
+mod pip;
 mod reading;
 mod rescue;
 mod script;
@@ -1434,6 +1435,7 @@ impl App {
             HostEvent::Hung(on) => self.on_hung(id, on),
             HostEvent::Login(w) => self.on_login(id, None, *w),
             HostEvent::VideoFrame { media, image } => {
+                self.shared.pip_frame(hid, media, &image);
                 if self.shot_hold_frame(hid, media, &image) {
                     return;
                 }
@@ -1830,6 +1832,10 @@ impl App {
                     if active {
                         self.open_print();
                     }
+                    return;
+                }
+                let root = self.host_of_tab(id).map(|h| h.id);
+                if root.is_some_and(|h| self.on_pip_call(id, h, rid, &method, &args)) {
                     return;
                 }
                 let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));

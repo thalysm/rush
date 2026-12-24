@@ -214,6 +214,8 @@ fn eme_set_keys(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         // Com um `MediaSource` já ligado, ele passa agora ao pipeline do
         // sistema (com o que já foi anexado).
         crate::mse::ensure_protected(s, id);
+        crate::pip::recheck(s);
+        crate::media_ui::refresh(s, id);
     });
     Ok(Value::Undefined)
 }

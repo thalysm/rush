@@ -43,6 +43,7 @@ mod overlay;
 mod passwords;
 mod perf;
 mod permissions;
+mod pip;
 mod platform;
 mod platform_ipc;
 mod platform_ui;

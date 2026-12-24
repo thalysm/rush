@@ -45,6 +45,9 @@ pub struct MenuMedia {
     pub muted: bool,
     pub looped: bool,
     pub controls: bool,
+    /// Está na janela flutuante; pode ir para ela.
+    pub pip: bool,
+    pub can_pip: bool,
 }
 
 /// O que dá para fazer no campo em foco.
@@ -97,6 +100,8 @@ pub enum MediaOp {
     Mute,
     Loop,
     Controls,
+    /// Entra ou sai do picture-in-picture.
+    Pip,
 }
 
 /// A imagem que o navegador pediu com [`MenuCmd::Image`].
@@ -135,7 +140,9 @@ pub(crate) fn put_ask(e: &mut Enc, a: &MenuAsk) {
     if let Some(m) = &a.media {
         e.u32(m.node);
         e.str(&m.url);
-        for b in [m.video, m.paused, m.muted, m.looped, m.controls] {
+        for b in [
+            m.video, m.paused, m.muted, m.looped, m.controls, m.pip, m.can_pip,
+        ] {
             e.bool(b);
         }
     }
@@ -171,6 +178,8 @@ pub(crate) fn get_ask(d: &mut Dec) -> Result<MenuAsk> {
                 muted: d.bool()?,
                 looped: d.bool()?,
                 controls: d.bool()?,
+                pip: d.bool()?,
+                can_pip: d.bool()?,
             })
         } else {
             None
@@ -240,6 +249,7 @@ pub(crate) fn get_order(d: &mut Dec) -> Result<MenuOrder> {
                 1 => MediaOp::Mute,
                 2 => MediaOp::Loop,
                 3 => MediaOp::Controls,
+                4 => MediaOp::Pip,
                 _ => return Err(DecodeError("comando de mídia desconhecido")),
             },
         },
@@ -318,6 +328,8 @@ mod tests {
                 muted: false,
                 looped: true,
                 controls: false,
+                pip: false,
+                can_pip: true,
             }),
             selection: Some("çava".into()),
             edit: Some(MenuEdit {

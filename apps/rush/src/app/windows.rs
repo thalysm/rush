@@ -74,6 +74,9 @@ pub(super) struct Shared {
     pub leave_round: Cell<u64>,
     /// Ponteiros desenhados pelo Rush, por escala (em %).
     cursors: RefCell<HashMap<(CursorIcon, u32), Option<CustomCursor>>>,
+    /// Picture-in-picture: a janela aberta e onde ela esteve.
+    pub pip: RefCell<Option<super::pip::Pip>>,
+    pub pip_place: Cell<Option<super::pip::Place>>,
 }
 
 impl Shared {
@@ -91,6 +94,8 @@ impl Shared {
             windows: Cell::new(0),
             leave_round: Cell::new(0),
             cursors: RefCell::default(),
+            pip: RefCell::new(None),
+            pip_place: Cell::new(None),
         }
     }
 
@@ -173,6 +178,8 @@ pub(super) enum Request {
         tab: TabId,
         to: WindowId,
     },
+    /// Um vídeo vai para a janela flutuante (já conferido).
+    Pip(Box<super::pip::Ask>),
     /// `window.open` com tamanho.
     Popup {
         opener: TabId,
@@ -298,11 +305,11 @@ impl Browser {
 
     // ------------------------------------------------------------ janelas
 
-    fn index_of(&self, id: WindowId) -> Option<usize> {
+    pub(super) fn index_of(&self, id: WindowId) -> Option<usize> {
         self.wins.iter().position(|w| w.window_id() == Some(id))
     }
 
-    fn index_of_tab(&self, tab: TabId) -> Option<usize> {
+    pub(super) fn index_of_tab(&self, tab: TabId) -> Option<usize> {
         self.wins.iter().position(|w| w.tabs.get(tab).is_some())
     }
 
@@ -748,6 +755,9 @@ impl Browser {
         }
         let (n, rest) = line.split_once(' ').unwrap_or((line, ""));
         let (op, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+        if n == "pip" {
+            return self.pip_script(line.split_once(' ').map_or("", |l| l.1));
+        }
         let i = n.parse::<usize>().unwrap_or(0).wrapping_sub(1);
         match self.wins.get_mut(i) {
             Some(w) => w.script(op, rest),
@@ -913,6 +923,7 @@ impl Browser {
                     w.bring_to_front();
                 }
             }
+            Request::Pip(ask) => self.open_pip(el, *ask),
             Request::Quit => {
                 let quit = super::dialogs::Leave::Quit;
                 if !self.wins.iter_mut().any(|w| w.hold_window(quit.clone())) {
@@ -1045,6 +1056,7 @@ impl ApplicationHandler<UserEvent> for Browser {
             self.save_session();
         }
         self.running.check_stable();
+        self.check_pip();
         self.enforce_budget();
         if let Some(at) = self.nap_check {
             next = Some(next.map_or(at, |n| n.min(at)));
@@ -1117,6 +1129,9 @@ impl ApplicationHandler<UserEvent> for Browser {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.pip_event(id, &event) {
+            return self.serve(el);
+        }
         let Some(i) = self.index_of(id) else { return };
         // Num roteiro de teste, o mouse de quem usa a máquina não entra.
         if super::script::on()

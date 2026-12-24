@@ -559,6 +559,11 @@ impl Host {
         self.dialog_origin(self.shared.nav.load(Ordering::SeqCst))
     }
 
+    /// O número do documento de agora.
+    pub fn nav(&self) -> u64 {
+        self.shared.nav.load(Ordering::SeqCst)
+    }
+
     /// O documento escuta `beforeunload`.
     pub fn guarded(&self) -> bool {
         self.alive()
@@ -683,6 +688,7 @@ impl Host {
         // Documento novo: a ativação do usuário e a contagem do bloqueador
         // recomeçam.
         crate::policy::clear_activation(self.id);
+        crate::pip::forget(self.id);
         crate::adblock::page_started(self.id);
         self.send(&ToRenderer::StorageData {
             id: 0,
@@ -1102,6 +1108,7 @@ fn spawn_reader(
                     }
                     ToBrowser::MediaCommand { id, cmd } => {
                         let mut cmd = autoplay.filter(shared.id, id, cmd);
+                        crate::pip::note(shared.id, id, &cmd);
                         if let rush_ipc::MediaCommandKind::Load { url } = &mut cmd {
                             let lock = shared.lock.lock().ok().and_then(|l| l.clone());
                             let media = rush_filter::Kind::Media;

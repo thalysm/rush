@@ -204,6 +204,8 @@ pub(crate) fn refresh(s: &mut State, id: NodeId) {
         if let Some(t) = s.tracks.info.get(&id).filter(|t| !t.labels.is_empty()) {
             u.captions = is_video(s, id).then_some(t.on.is_some());
         }
+        let away = s.pip.is_some_and(|p| p.0 == id);
+        u.pip = (away || crate::pip::offered(s, id)).then_some(away);
         u
     };
     if ui::show(id, Some(shown)) {
@@ -408,6 +410,7 @@ pub(crate) fn click(rt: &mut Runtime, id: NodeId, x: f32, y: f32) -> bool {
     });
     match hit {
         Some(Some(Part::Fullscreen)) => fullscreen(rt, id),
+        Some(Some(Part::Pip)) => crate::pip::toggle(rt, id),
         Some(Some(Part::Captions)) if with(|s| s.media_ui.menu.is_none()) => {
             toggle_captions(rt, id)
         }

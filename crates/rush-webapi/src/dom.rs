@@ -495,6 +495,7 @@ fn on_disconnected(s: &mut State, node: NodeId) {
     }
     crate::frames::left(s);
     crate::tracks::tree_left(s, node);
+    crate::pip::recheck(s);
     leave_sheets(s, node);
 }
 

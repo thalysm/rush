@@ -732,8 +732,8 @@ impl PageJs {
     }
 
     /// Dimensão dos quadros de um `<video>` (o primeiro quadro decodificado).
-    pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
-        self.web.set_video_size(id, w, h);
+    pub fn set_video_size(&mut self, page: &mut Page, id: u32, w: u32, h: u32) {
+        self.web.set_video_size(page, id, w, h);
     }
 
     /// Contadores do runtime (tarefas, timers, quadros, layouts síncronos).

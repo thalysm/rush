@@ -88,6 +88,9 @@ impl App {
     }
 
     pub(super) fn on_frame_event(&mut self, id: TabId, active: bool, hid: u64, ev: HostEvent) {
+        if let HostEvent::VideoFrame { media, image } = &ev {
+            self.shared.pip_frame(hid, *media, image);
+        }
         self.with_frames(id, active, |f, env, root| f.on_frame(env, root, hid, ev));
     }
 
@@ -170,6 +173,9 @@ impl App {
                 method,
                 args,
             } => {
+                if self.on_pip_call(id, hid, rid, &method, &args) {
+                    return;
+                }
                 let mut ui = self.shared.platform_ui.borrow_mut();
                 ui.call(&caller, hwnd, rid, &method, args);
             }

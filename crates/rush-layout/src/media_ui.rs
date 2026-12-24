@@ -4,7 +4,7 @@
 //! geometria ([`place`]) para saber em que parte ela clicou. Nada disto é
 //! DOM: a página não enxerga os controles nem os confunde com os dela.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -48,6 +48,8 @@ pub struct MediaUi {
     pub fullscreen: bool,
     /// Há legenda para escolher; `Some(true)` com uma ligada.
     pub captions: Option<bool>,
+    /// Pode ir para a janela flutuante; `Some(true)` se já está nela.
+    pub pip: Option<bool>,
 }
 
 impl Default for MediaUi {
@@ -66,6 +68,7 @@ impl Default for MediaUi {
             volume_open: false,
             fullscreen: false,
             captions: None,
+            pip: None,
         }
     }
 }
@@ -79,10 +82,12 @@ pub enum Part {
     Captions,
     /// Velocidade (e as legendas, quando o botão delas não cabe).
     Settings,
+    Pip,
     Fullscreen,
 }
 
 thread_local! {
+    static AWAY: Cell<Option<NodeId>> = const { Cell::new(None) };
     static SHOWN: RefCell<rush_dom::NodeMap<Rc<MediaUi>>> = RefCell::new(Default::default());
 }
 
@@ -107,6 +112,15 @@ pub fn show(node: NodeId, ui: Option<MediaUi>) -> bool {
 /// O que os controles de `node` mostram agora.
 pub fn shown(node: NodeId) -> Rc<MediaUi> {
     SHOWN.with(|m| m.borrow().get(&node).cloned().unwrap_or_default())
+}
+
+/// O vídeo que está na janela flutuante: no lugar dele, um aviso.
+pub fn set_away(node: Option<NodeId>) {
+    AWAY.with(|a| a.set(node));
+}
+
+pub(crate) fn is_away(node: NodeId) -> bool {
+    AWAY.with(|a| a.get() == Some(node))
 }
 
 /// Altura do pé do vídeo `node` coberta pelos controles à vista.
@@ -189,7 +203,8 @@ fn mid(row: Rect, x: f32, w: f32, h: f32) -> Rect {
 }
 
 /// Distribui os controles em `content`, do mais ao menos importante, até o
-/// espaço acabar: tocar, tela cheia, som, tempo, legendas, ajustes, volume.
+/// espaço acabar: tocar, tela cheia, som, tempo, legendas, ajustes,
+/// janela flutuante, volume.
 pub fn place(content: Rect, video: bool, ui: &MediaUi) -> Controls {
     let two = video && content.w >= TWO_ROWS.0 && content.h >= TWO_ROWS.1;
     let bar_h = match (video, two) {
@@ -227,6 +242,7 @@ pub fn place(content: Rect, video: bool, ui: &MediaUi) -> Controls {
     let time = fits(time_w);
     let captions = ui.captions.is_some() && fits(btn);
     let settings = fits(btn);
+    let pip = ui.pip.is_some() && fits(btn);
     let volume_w = VOLUME_W + 14.0;
     let roomy = fits(volume_w + if two { 0.0 } else { 60.0 });
     // Sem lugar fixo, a barra do volume toma o do tempo enquanto é usada.
@@ -251,6 +267,7 @@ pub fn place(content: Rect, video: bool, ui: &MediaUi) -> Controls {
         }
     };
     from_end(full, Part::Fullscreen, &mut out);
+    from_end(pip, Part::Pip, &mut out);
     from_end(settings, Part::Settings, &mut out);
     from_end(captions, Part::Captions, &mut out);
     // No áudio e no vídeo baixo o som fica à direita da linha do tempo.
@@ -306,7 +323,7 @@ fn from_end_mute(on: bool, end: &mut f32, btn: f32, row: Rect, out: &mut Control
 /// 1,6 com pontas redondas e miolo no segundo tom.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u64)]
-enum Glyph {
+pub enum Glyph {
     Play = 1,
     Pause,
     Replay,
@@ -318,12 +335,19 @@ enum Glyph {
     Settings,
     Fullscreen,
     ExitFullscreen,
+    /// Sair para a janela flutuante; voltar dela para a aba.
+    Pip,
+    ExitPip,
+    Back10,
+    Close,
 }
 
 const SPEAKER: &str = "M4.6 9.2H7.4L11.4 5.6Q12.6 4.7 12.6 6.2V17.8Q12.6 19.3 11.4 18.4L7.4 14.8\
     H4.6Q3.4 14.8 3.4 13.6V10.4Q3.4 9.2 4.6 9.2Z";
 const WAVE_1: &str = "M15.28 9.03A4 4 0 0 1 15.28 14.97";
 const WAVE_2: &str = "M17.69 6.35A7.6 7.6 0 0 1 17.69 17.65";
+const PIP_BOX: &str =
+    "M15 13.4H19.4Q21 13.4 21 15V17.4Q21 19 19.4 19H15Q13.4 19 13.4 17.4V15Q13.4 13.4 15 13.4Z";
 const CC_BOX: &str = "M6.6 5H17.4Q21 5 21 8.6V15.4Q21 19 17.4 19H6.6Q3 19 3 15.4V8.6Q3 5 6.6 5Z";
 const CC_TEXT: &str = "M6.8 11H9M11.8 11H17.2M6.8 14.8H12.2M15 14.8H17.2";
 
@@ -379,10 +403,26 @@ impl Glyph {
                 "M9 4V6.8Q9 9 6.8 9H4M20 9H17.2Q15 9 15 6.8V4M15 20V17.2Q15 15 17.2 15H20\
                  M4 15H6.8Q9 15 9 17.2V20",
             )],
+            Glyph::Pip => vec![
+                line("M21 11V8.2Q21 5 17.8 5H6.2Q3 5 3 8.2V15.8Q3 19 6.2 19H10"),
+                body(PIP_BOX),
+            ],
+            Glyph::ExitPip => vec![
+                line("M21 11V8.2Q21 5 17.8 5H6.2Q3 5 3 8.2V15.8Q3 19 6.2 19H10"),
+                line(PIP_BOX),
+                line("M12 11.6L7.4 8.4M7.2 11.8V8.2H11"),
+            ],
+            Glyph::Back10 => vec![
+                line("M12 3.8A8.2 8.2 0 1 1 3.8 12"),
+                line("M12 3.8Q8.4 3.8 5.8 6.5L4 8.4M4 3.8V8.4H8.6"),
+                line("M8.6 10.4L10 9.6V14.6M14.2 9.6Q12.4 9.6 12.4 12.1Q12.4 14.6 14.2 14.6Q16 14.6 16 12.1Q16 9.6 14.2 9.6Z"),
+            ],
+            Glyph::Close => vec![line("M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5")],
         }
     }
 
-    fn image(self, c: Color) -> Arc<Image> {
+    /// O desenho pronto, também para a janela flutuante.
+    pub fn image(self, c: Color) -> Arc<Image> {
         // Ao dobro do tamanho, como os `<svg>` da página.
         let px = (ICON * 2.0) as u32;
         let key = (
@@ -512,6 +552,39 @@ impl Lay<'_> {
         self.alpha = outer;
     }
 
+    /// No lugar do vídeo que está na janela flutuante.
+    pub(crate) fn paint_away(&mut self, content: Rect, radii: Radii) {
+        self.push(DisplayItem::RoundRect {
+            rect: content,
+            radii,
+            color: Color::rgb(0x17, 0x19, 0x1e),
+        });
+        let ink = Color::rgb(0xc9, 0xcc, 0xd4);
+        let (cx, cy) = (content.x + content.w / 2.0, content.y + content.h / 2.0);
+        let text = "Reproduzindo em picture-in-picture";
+        let f = font(13.0);
+        let w = self.m.advance(text, &f);
+        let words = w + 16.0 <= content.w && content.h >= 150.0;
+        let k = 32.0f32.min(content.w).min(content.h);
+        let at = Rect::new(cx - k / 2.0, cy - k / if words { 1.0 } else { 2.0 }, k, k);
+        self.push(DisplayItem::Image {
+            rect: at,
+            clip: at,
+            radii: Radii::ZERO,
+            image: Glyph::Pip.image(ink),
+            alpha: 1.0,
+        });
+        if words {
+            self.push(DisplayItem::Text {
+                x: cx - w / 2.0,
+                baseline: cy + 22.0,
+                text: text.into(),
+                font: f,
+                color: ink,
+            });
+        }
+    }
+
     /// Fundo: um degradê que deixa ver o vídeo ou a cápsula do áudio.
     fn paint_media_ground(
         &mut self,
@@ -569,6 +642,8 @@ impl Lay<'_> {
             Part::Mute => Glyph::Loud,
             Part::Captions if ui.captions == Some(true) => Glyph::CaptionsOn,
             Part::Captions => Glyph::Captions,
+            Part::Pip if ui.pip == Some(true) => Glyph::ExitPip,
+            Part::Pip => Glyph::Pip,
             Part::Fullscreen if ui.fullscreen => Glyph::ExitFullscreen,
             Part::Fullscreen => Glyph::Fullscreen,
             Part::Settings | Part::Track | Part::Volume => Glyph::Settings,
@@ -664,6 +739,7 @@ mod tests {
         MediaUi {
             duration: 65.0,
             captions: Some(false),
+            pip: Some(false),
             ..MediaUi::default()
         }
     }
@@ -682,6 +758,7 @@ mod tests {
             Part::Track,
             Part::Captions,
             Part::Settings,
+            Part::Pip,
             Part::Fullscreen,
         ] {
             assert!(c.rect(p).is_some(), "{p:?}");
@@ -765,6 +842,10 @@ mod tests {
             Glyph::Settings,
             Glyph::Fullscreen,
             Glyph::ExitFullscreen,
+            Glyph::Pip,
+            Glyph::ExitPip,
+            Glyph::Back10,
+            Glyph::Close,
         ] {
             let img = g.image(Color::WHITE);
             let on = img.px.iter().filter(|p| **p >> 24 > 128).count();

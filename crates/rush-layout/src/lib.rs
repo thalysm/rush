@@ -4593,7 +4593,11 @@ impl<'a> Lay<'a> {
                 if let Some(pic) = frame {
                     self.paint_fit_image(pic, s, content, radii);
                 }
-                self.paint_cues(node, content, media_ui::covered(node, content));
+                if media_ui::is_away(node) {
+                    self.paint_away(content, radii);
+                } else {
+                    self.paint_cues(node, content, media_ui::covered(node, content));
+                }
                 if controls {
                     self.paint_media_controls(node, content, radii, true, true);
                 }

@@ -130,14 +130,15 @@ fn dialog_title(origin: Option<&str>, frame: bool) -> String {
 
 impl TabContent {
     /// A aba não pode ser descartada em segundo plano: há uma pergunta
-    /// aberta, ou algo que a página não quer perder.
+    /// aberta, algo que a página não quer perder ou um vídeo dela na janela
+    /// flutuante.
     pub(super) fn keeps(&self) -> bool {
         self.dialogs.busy()
             || self
                 .host
                 .iter()
                 .chain(self.frames.hosts())
-                .any(Host::guards_exit)
+                .any(|h| h.guards_exit() || crate::pip::owns(h.id))
     }
 }
 

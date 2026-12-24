@@ -1,6 +1,7 @@
 //! Controles do navegador em `<video controls>` (ponteiro, teclado, menu e
-//! quando somem) e legendas (`<track>`, `addTextTrack`). O motor de mídia é este teste: ele recebe os comandos e
-//! conta o estado, como o processo do navegador.
+//! quando somem), legendas (`<track>`, `addTextTrack`) e a carga. O motor de
+//! mídia é este teste: ele recebe os comandos e conta o estado, como o
+//! processo do navegador.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

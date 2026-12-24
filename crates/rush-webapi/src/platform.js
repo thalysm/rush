@@ -707,6 +707,7 @@
     });
   }
 
+  // @plataforma:pip@
   // @plataforma:idb@
   // @plataforma:caches@
   // @plataforma:sw@
