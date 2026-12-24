@@ -2009,8 +2009,13 @@
     disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); },
     _check: function () {
       var entries = [];
+      var fresh = N.layoutState() === 2;
       this._t.forEach(function (t) {
-        var r = N.rect(t.el) || [0, 0, 0, 0];
+        var r = N.rect(t.el);
+        // Sem caixa num layout velho: o elemento é novo. O `afterLayout`
+        // chama de novo, já com a medida.
+        if (!r && !fresh) return;
+        r = r || [0, 0, 0, 0];
         var key = r[2] + 'x' + r[3];
         if (t.last === key) return;
         t.last = key;

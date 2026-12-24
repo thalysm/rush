@@ -214,3 +214,23 @@ fn pointerdown_cancelado_cala_os_eventos_de_mouse() {
         "pointerdown pointermove pointerup click pointermove mousemove"
     );
 }
+
+#[test]
+fn medidas_de_elemento_recem_inserido() {
+    let mut a = Aba::new(CAIXAS);
+    a.layout();
+    assert_eq!(
+        a.js("(() => { const n = document.createElement('i'); n.id = 'novo';
+              n.style.cssText = 'position:absolute;left:0;top:0;width:70px;height:20px';
+              document.body.append(n);
+              new ResizeObserver(l => ordem.push(l[0].contentRect.width)).observe(n);
+              const h = document.elementFromPoint(10, 10).id; n.style.left = '500px';
+              return [h, document.elementFromPoint(10, 10).id, document.elementFromPoint(510, 10).id]; })()"),
+        "novo,a1,novo"
+    );
+    a.web.run_animation_frame(&mut a.page);
+    a.layout();
+    a.quieta();
+    a.web.run_animation_frame(&mut a.page);
+    assert_eq!(a.anotado(), "70");
+}
