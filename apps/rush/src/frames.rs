@@ -94,6 +94,8 @@ pub enum Effect {
     HostGone(u64),
     /// Mudou o que se vê de um arrasto (ou ele acabou).
     Drag,
+    /// O ponteiro de um arrasto (ou o comum, quando ele acaba).
+    Pointer(&'static str),
     /// O que veio de outro programa foi solto na página, que respondeu isto.
     Dropped(rush_ipc::Verdict),
 }

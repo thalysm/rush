@@ -536,6 +536,11 @@ impl Frames {
         out
     }
 
+    /// Há um arrasto, solto ou não: o ponteiro que as páginas pedem não vale.
+    pub fn carrying(&self) -> bool {
+        self.carry.load.is_some()
+    }
+
     /// Um arrasto que a pessoa ainda não soltou.
     pub fn dragging(&self) -> bool {
         self.load_moving().is_some()
@@ -610,7 +615,7 @@ impl Frames {
                     to_root.push(e);
                 }
                 Step::Cursor(c) => {
-                    out.push(Effect::Tab(rush_ipc::ToBrowser::Cursor(c.into())));
+                    out.push(Effect::Pointer(c));
                 }
                 Step::Shown => out.push(Effect::Drag),
                 Step::Dropped(v) => out.push(Effect::Dropped(v)),

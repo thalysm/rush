@@ -84,6 +84,12 @@ impl App {
                     self.redraw();
                 }
             }
+            Effect::Pointer(c) => {
+                if active {
+                    self.page_cursor = Pointer::from_css(c);
+                    self.update_cursor();
+                }
+            }
             Effect::Dropped(v) => self.drop_answered(id, v),
             Effect::HostGone(hid) => self.shared.platform_ui.borrow_mut().host_gone(hid),
         }
@@ -115,7 +121,14 @@ impl App {
             return;
         };
         let gone: Vec<u64> = c.frames.hosts().map(|h| h.id).collect();
+        let carrying = c.frames.carrying();
         c.frames.reset(url, headers);
+        if carrying && self.is_active(id) {
+            // O arrasto acabou com o documento.
+            self.page_cursor = Pointer::DEFAULT;
+            self.update_cursor();
+            self.redraw();
+        }
         let mut ui = self.shared.platform_ui.borrow_mut();
         for h in gone {
             ui.host_gone(h);

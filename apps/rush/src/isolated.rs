@@ -82,6 +82,13 @@ impl Session {
         })
     }
 
+    /// Num arrasto, o ponteiro não é o da página (como na janela).
+    fn page_pointer(&mut self, c: &str) {
+        if !self.tree.carrying() {
+            self.pointer = c.into();
+        }
+    }
+
     /// Leva uma mensagem de quadros à árvore e aplica o que dá sem janela.
     fn with_frames(&mut self, f: impl FnOnce(&mut Frames, &Env, &Host) -> Vec<Effect>) {
         let (iso, loader, js) = (self.iso, self.loader.clone(), self.js);
@@ -96,11 +103,12 @@ impl Session {
         for e in f(&mut self.tree, &env, &self.host) {
             match e {
                 Effect::Tab(ToBrowser::Unhandled(u)) => self.left.push(u),
+                Effect::Pointer(c) => self.pointer = c.into(),
                 Effect::Dropped(v) => self.dropped = Some(v),
                 Effect::Tab(m) => {
                     note_ask(&m);
-                    if let ToBrowser::Cursor(c) = m {
-                        self.pointer = c;
+                    if let ToBrowser::Cursor(c) = &m {
+                        self.page_pointer(c);
                     }
                 }
                 Effect::Ask(hid, m) => {
@@ -256,7 +264,7 @@ impl Session {
                     let m = m.clone();
                     self.with_frames(|f, env, root| f.on_root(env, root, m));
                 }
-                ToBrowser::Cursor(c) => self.pointer.clone_from(c),
+                ToBrowser::Cursor(c) => self.page_pointer(c),
                 ToBrowser::Drag(m) => {
                     let m = m.clone();
                     self.with_frames(|f, _, root| f.on_root_drag(root, m));

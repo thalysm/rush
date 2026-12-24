@@ -948,8 +948,7 @@ fn drags_cross_frames_and_only_the_target_reads() {
         (
             "/dentro",
             "",
-            concat!(
-                "<!doctype html><body style='margin:0'><div id=d style='width:300px;height:50px'>alvo</div>
+            "<!doctype html><body style='margin:0'><div id=d style='width:300px;height:50px'>alvo</div>
                 <div id=fora draggable=true style='width:300px;height:50px'>leva</div>
                 <script>
                 function L(t){parent.postMessage(t,'*')}
@@ -960,8 +959,8 @@ fn drags_cross_frames_and_only_the_target_reads() {
                   L('d:'+visto.join('/')+'/'+e.dataTransfer.getData('text/plain')+'/'+e.clientX+','+e.clientY+(f?'/'+f.name:''))};
                 fora.ondragstart=function(e){e.dataTransfer.setData('text/plain','do-quadro')};
                 fora.ondragend=function(e){L('fora:'+e.dataTransfer.dropEffect)};
-                </script>"
-            ),
+                L('pronto')
+                </script>",
         ),
     ]);
     let dir = std::env::temp_dir().join(format!("rush-soltos-{}", std::process::id()));
@@ -974,7 +973,8 @@ fn drags_cross_frames_and_only_the_target_reads() {
         &format!("http://{host}/"),
         &format!(
             "until ok
-wait 600
+until q:pronto
+wait 300
 move 20 20
 down 20 20
 move 40 20

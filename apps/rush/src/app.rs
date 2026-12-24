@@ -1655,7 +1655,7 @@ impl App {
                 self.with_frames(id, active, |f, _, root| f.on_root_drag(root, m));
             }
             ToBrowser::Cursor(c) => {
-                if active {
+                if active && !self.page_frames().is_some_and(|f| f.carrying()) {
                     self.page_cursor = Pointer::from_css(&c);
                     self.update_cursor();
                 }

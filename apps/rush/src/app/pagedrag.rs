@@ -115,7 +115,7 @@ impl App {
         (c.x + c.w / 2.0, c.y + c.h / 2.0)
     }
 
-    fn page_frames(&self) -> Option<&crate::frames::Frames> {
+    pub(super) fn page_frames(&self) -> Option<&crate::frames::Frames> {
         if self.tabs.is_empty() {
             return None;
         }
