@@ -15,7 +15,7 @@ use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -856,6 +856,8 @@ pub enum ToBrowser {
         url: String,
         filename: Option<String>,
     },
+    /// Pedaço de um arquivo feito pela página, para Downloads.
+    Save(crate::save::SaveChunk),
     GetStorage {
         id: u32,
         url: String,
@@ -2162,6 +2164,11 @@ impl ToBrowser {
                 e.opt_str(filename.as_deref());
                 e.finish()
             }
+            ToBrowser::Save(c) => {
+                let mut e = Enc::new(190);
+                crate::save::put(&mut e, c);
+                e.finish()
+            }
             ToBrowser::GetStorage { id, url } => {
                 let mut e = Enc::new(28);
                 e.u32(*id);
@@ -2695,6 +2702,7 @@ impl ToBrowser {
                 url: d.str(MAX_URL)?,
                 filename: d.opt_str(MAX_TEXT)?,
             },
+            190 => ToBrowser::Save(crate::save::get(&mut d)?),
             28 => ToBrowser::GetStorage {
                 id: d.u32()?,
                 url: d.str(MAX_URL)?,

@@ -19,6 +19,7 @@ pub mod frames;
 pub mod msg;
 pub mod picker;
 pub mod platform;
+pub mod save;
 pub mod shot;
 pub mod wire;
 
@@ -31,6 +32,7 @@ pub use fill::*;
 pub use msg::*;
 pub use picker::*;
 pub use platform::{PVal, PermissionKind, PermissionState};
+pub use save::*;
 pub use shot::*;
 pub use wire::DecodeError;
 

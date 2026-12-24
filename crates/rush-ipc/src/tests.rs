@@ -875,6 +875,14 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             url: "https://a.com/file.zip".into(),
             filename: Some("file.zip".into()),
         },
+        ToBrowser::Save(crate::SaveChunk {
+            id: 3,
+            first: true,
+            last: false,
+            filename: Some("notas.csv".into()),
+            mime: "text/csv".into(),
+            data: b"a,b".to_vec(),
+        }),
         ToBrowser::GetStorage {
             id: 7,
             url: "https://a.com/app".into(),

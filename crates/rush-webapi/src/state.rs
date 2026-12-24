@@ -476,6 +476,13 @@ pub enum NavRequest {
         content_type: String,
         body: Vec<u8>,
     },
+    /// `click()` num link com `download`. `made`: os bytes de um `blob:`,
+    /// guardados já, porque a página costuma revogar a URL logo depois.
+    Download {
+        url: String,
+        name: Option<String>,
+        made: Option<(std::sync::Arc<[u8]>, String)>,
+    },
     /// `window.open` (`id`: como a página chama a janela nova).
     Window {
         id: u32,

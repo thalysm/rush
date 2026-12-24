@@ -140,6 +140,7 @@ impl App {
             ToBrowser::BeforeUnloadDone { id: ask, block } => {
                 return self.on_unload_done(id, hid, ask, block)
             }
+            ToBrowser::Save(c) => return self.on_page_save(id, hid, c),
             m => m,
         };
         let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));

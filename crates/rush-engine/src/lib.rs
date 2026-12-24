@@ -1590,6 +1590,28 @@ fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
     })
 }
 
+/// Conteúdo de uma URL `data:` (RFC 2397 e Fetch § 6): o tipo, com os
+/// parâmetros, e os bytes.
+pub fn data_url(url: &str) -> Option<(String, Vec<u8>)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split('#').next()?.split_once(',')?;
+    let meta = meta.trim();
+    let (kind, b64) = match meta.rsplit_once(';') {
+        Some((k, last)) if last.trim().eq_ignore_ascii_case("base64") => (k.trim(), true),
+        _ => (meta, false),
+    };
+    let kind = match kind {
+        "" => "text/plain;charset=US-ASCII".to_string(),
+        k if k.starts_with(';') => format!("text/plain{k}"),
+        k => k.to_string(),
+    };
+    let bytes = percent_decode(data);
+    if b64 {
+        return Some((kind, base64(std::str::from_utf8(&bytes).ok()?)?));
+    }
+    Some((kind, bytes))
+}
+
 /// `data:[<mime>][;base64],<dados>`.
 fn decode_data_uri(uri: &str) -> Option<(Vec<u8>, String)> {
     let rest = uri.strip_prefix("data:")?;
@@ -1946,6 +1968,26 @@ pub fn restrict_media(sheet: &mut Stylesheet, m: &rush_css::Media) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn data_urls_give_type_and_bytes() {
+        let ok = |u: &str| data_url(u).map(|(k, b)| (k, String::from_utf8(b).unwrap()));
+        let want = |k: &str, b: &str| Some((k.to_string(), b.to_string()));
+        assert_eq!(
+            ok("data:,oi%20l%C3%A1#x"),
+            want("text/plain;charset=US-ASCII", "oi lá")
+        );
+        assert_eq!(
+            ok("data:text/html;charset=utf-8;base64,PGI+"),
+            want("text/html;charset=utf-8", "<b>")
+        );
+        assert_eq!(
+            ok("data:;charset=utf-8,a"),
+            want("text/plain;charset=utf-8", "a")
+        );
+        assert_eq!(ok("data:text/html"), None);
+        assert_eq!(ok("https://a.test/"), None);
+    }
 
     struct FakeLoader(HashMap<&'static str, (&'static str, &'static str)>);
 

@@ -226,6 +226,19 @@ fn own_address(s: &FrameSource) -> Result<(), String> {
     }
 }
 
+/// O documento de uma URL `data:`: está todo no endereço, não há o que buscar.
+fn data_document(url: &str) -> Result<FrameSource, String> {
+    let (content_type, body) = rush_engine::data_url(url).ok_or("endereço data: inválido")?;
+    if !crate::downloads::renderable_mime(&content_type) {
+        return Err("este tipo de arquivo não abre num quadro".into());
+    }
+    Ok(FrameSource::Inline {
+        url: url.to_string(),
+        content_type,
+        body,
+    })
+}
+
 /// Um quadro pode levar a página de cima embora? `same`: é da mesma origem
 /// dela; `gesture`: a pessoa acabou de agir nele.
 fn leads_top(rights: Allowed, same: bool, gesture: bool) -> bool {
@@ -832,7 +845,14 @@ impl Frames {
             FrameSource::Url(u) | FrameSource::Inline { url: u, .. } => u.clone(),
         };
         let asker = self.doc(from).cloned().unwrap_or_default();
-        let blocked = own_address(&source).and_then(|()| self.refuse(id, &url, &asker));
+        let mut blocked = own_address(&source).and_then(|()| self.refuse(id, &url, &asker));
+        let mut source = source;
+        if matches!(&source, FrameSource::Url(u) if u.starts_with("data:")) {
+            match data_document(&url) {
+                Ok(s) => source = s,
+                Err(e) => blocked = blocked.and(Err(e)),
+            }
+        }
         let context = self.context(id, &url);
         let Some(n) = self.nodes.get_mut(&id) else {
             return;
@@ -1722,6 +1742,13 @@ impl Frames {
                     out.push(Effect::Tab(m));
                 }
             }
+            ToBrowser::Save(_) => {
+                let n = self.nodes.get(&id);
+                let host = n.filter(|n| n.allowed.has(Allowed::DOWNLOADS));
+                if let Some(h) = host.and_then(|n| n.host.as_ref()) {
+                    out.push(Effect::Ask(h.id, m));
+                }
+            }
             ToBrowser::RequestPermission { id: rid, kind, .. } => {
                 let ok = self.may_ask(id, kind);
                 if let Some(h) = self.nodes.get(&id).and_then(|n| n.host.as_ref()) {
@@ -2402,6 +2429,25 @@ mod tests {
             assert!(!inline(bad), "{bad}");
         }
         assert!(own_address(&FrameSource::Url("https://banco.test/".into())).is_ok());
+    }
+
+    /// O quadro `data:` abre com o que está no endereço, sem a origem de quem
+    /// o pôs ali.
+    #[test]
+    fn a_data_frame_belongs_to_nobody() {
+        let Ok(FrameSource::Inline {
+            content_type, body, ..
+        }) = data_document("data:text/html,<script>x</script>")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (content_type.as_str(), &body[..8]),
+            ("text/html", &b"<script>"[..])
+        );
+        assert_eq!(rush_engine::origin_of("data:text/html,x"), None);
+        assert!(data_document("data:application/zip,x").is_err());
+        assert!(data_document("data:text/html").is_err());
     }
 
     #[test]

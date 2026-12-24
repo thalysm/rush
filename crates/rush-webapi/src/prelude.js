@@ -2245,7 +2245,8 @@
         return;
       case 'a':
       case 'area':
-        if (byUser || el.hasAttribute('download')) return;
+        if (byUser) return;
+        if (el.hasAttribute('download')) { if (el.href) N.download(el.href, el.getAttribute('download')); return; }
         var to = el.getAttribute('target') || '';
         if (!to || to.toLowerCase() === '_self') navTo(el.href, false);
         else if (N.targetNavigate(el.href, to)) return;

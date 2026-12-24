@@ -525,6 +525,7 @@ mod history;
 mod inspect;
 mod pdf;
 mod reading;
+mod save;
 mod shot;
 
 struct PageState {
@@ -1967,9 +1968,9 @@ impl Renderer {
     /// que sempre rodam. As de erro do navegador seguem a preferência (o
     /// script delas é nosso: "Avançado").
     fn wants_js(&self, url: &str, error: bool, pdf: bool) -> bool {
-        (self.cfg.js && (error || !url.starts_with("about:")))
-            || (!error && crate::privileged::is_privileged(url))
-            || pdf
+        // `srcdoc` num quadro é conteúdo do site, com os scripts dele.
+        let page = !url.starts_with("about:") || (url == "about:srcdoc" && self.frames.inner());
+        (self.cfg.js && (error || page)) || (!error && crate::privileged::is_privileged(url)) || pdf
     }
 
     fn warm_js(&self, url: &str, nav: u64, privileged: bool) -> WarmJs {
@@ -2492,6 +2493,10 @@ impl Renderer {
                         WindowOp::Navigate(u) => Op::Navigate(u),
                     },
                 },
+                NavRequest::Download { url, name, made } => {
+                    save::send(&self.out, url, name, made);
+                    continue;
+                }
                 _ => continue,
             };
             self.out.send(&m);
@@ -3394,10 +3399,8 @@ impl Renderer {
         let download = p.page.doc.element(link).and_then(|e| e.attr("download"));
         if let Some(name) = download.filter(|_| plain) {
             let name = name.trim();
-            self.out.send(&ToBrowser::Download {
-                url: resolved,
-                filename: (!name.is_empty()).then(|| name.to_string()),
-            });
+            let name = (!name.is_empty()).then(|| name.to_string());
+            save::send(&self.out, resolved, name, None);
             return;
         }
         let disposition = if middle || m.ctrl || m.meta {

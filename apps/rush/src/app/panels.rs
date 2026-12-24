@@ -319,6 +319,8 @@ pub(super) struct Extras {
     /// "O Rush fechou sem avisar" (`rescue.rs`).
     pub offer_restore: bool,
     pub rescue_hover: Option<super::rescue::Act>,
+    /// Downloads pedidos pela página (`saves.rs`).
+    pub saves: super::saves::Saves,
     /// Item sob o mouse num painel (`id` do botão).
     pub hover: Option<u32>,
 }
@@ -341,6 +343,7 @@ impl Extras {
             picker: Default::default(),
             offer_restore: false,
             rescue_hover: None,
+            saves: Default::default(),
             hover: None,
         }
     }
@@ -892,7 +895,7 @@ impl App {
         let Some(page) = self.tabs.get(id).map(|t| t.url().to_string()) else {
             return;
         };
-        if !downloads::allowed(&page, &url) {
+        if !downloads::allowed(&page, &url) || !self.download_passes(id, &page) {
             return;
         }
         let referrer = page.starts_with("http").then_some(page);

@@ -485,6 +485,21 @@ fn navigate(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(js_str(rt, &href))
 }
 
+/// `N.download(url, nome)`: `click()` da página num link com `download`.
+fn download(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let url = str_arg(rt, args, 0)?;
+    let name = str_arg(rt, args, 1)?.trim().to_string();
+    let made = rush_engine::blob::get(&url).map(|b| (b.bytes, b.content_type));
+    with(|s| {
+        s.nav_requests.push(NavRequest::Download {
+            url,
+            name: (!name.is_empty()).then_some(name),
+            made,
+        });
+    });
+    Ok(Value::Undefined)
+}
+
 fn reload(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     with(|s| s.nav_requests.push(NavRequest::Reload));
     Ok(Value::Undefined)
@@ -1354,6 +1369,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("formParse", form_parse, 1),
         ("formSerialize", form_serialize, 1),
         ("locHref", loc_href, 0),
+        ("download", download, 2),
         ("navigate", navigate, 2),
         ("openTab", open_tab, 3),
         ("dialog", crate::dialogs::dialog, 3),

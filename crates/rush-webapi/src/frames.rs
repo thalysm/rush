@@ -5,7 +5,8 @@
 //! outros quadros por `postMessage`. As janelas e o que uma origem pode ver
 //! da outra estão em `frames.js`. Iframes vazios, `about:blank` e `srcdoc`
 //! continuam aqui dentro (mesma origem, ver `prelude.js`), menos o `srcdoc`
-//! com `sandbox` sem `allow-same-origin`, que é de outra origem.
+//! com `sandbox` sem `allow-same-origin`, que é de outra origem, e o que tem
+//! script para rodar: aqui dentro ele só teria o DOM.
 
 use rush_dom::{Document, NodeId};
 use rush_engine::Page;
@@ -115,8 +116,9 @@ impl FrameState {
 fn source_of(doc: &Document, n: NodeId, base: &str) -> Option<FrameSource> {
     let e = doc.element(n)?;
     if let Some(html) = e.attr("srcdoc") {
-        let s = e.attr("sandbox")?;
-        if Allowed::parse(s).has(Allowed::SAME_ORIGIN) {
+        let may = e.attr("sandbox").map_or(Allowed::ALL, Allowed::parse);
+        let alive = may.has(Allowed::SCRIPTS) && has_script(html);
+        if may.has(Allowed::SAME_ORIGIN) && !alive {
             return None;
         }
         let base = base.replace('&', "&amp;").replace('"', "&quot;");
@@ -141,6 +143,12 @@ fn source_of(doc: &Document, n: NodeId, base: &str) -> Option<FrameSource> {
         }
         _ => None,
     }
+}
+
+/// Há `<script` no HTML?
+fn has_script(html: &str) -> bool {
+    let b = html.as_bytes();
+    b.windows(7).any(|w| w.eq_ignore_ascii_case(b"<script"))
 }
 
 /// `s` até `max` bytes, sem partir um caractere.

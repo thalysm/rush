@@ -16,8 +16,9 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rush_engine::{origin_of, BodySink, CacheMode, Request, RequestMode, ResourceLoader, Response};
 
@@ -344,7 +345,7 @@ impl Manager {
         let Some(it) = self.get_mut(id) else {
             return false;
         };
-        if it.state != State::InProgress {
+        if it.state != State::InProgress || made_here(&it.url) {
             return false;
         }
         it.control.store(PAUSE, Ordering::Relaxed);
@@ -539,9 +540,14 @@ impl DownloadSink {
                         Ok(()) => {
                             // Gerado aqui, não veio da internet.
                             if it.url != GENERATED {
+                                // De um `blob:` só se sabe que é da internet.
+                                let from = match made_here(&it.url) {
+                                    true => "about:internet",
+                                    false => &it.url,
+                                };
                                 let _ = rush_sys::mark_of_the_web(
                                     &it.path,
-                                    &it.url,
+                                    from,
                                     it.referrer.as_deref(),
                                 );
                             }
@@ -845,6 +851,41 @@ pub fn save_bytes(
     }
 }
 
+/// Endereço, na lista, de um arquivo feito por uma página.
+fn made_by(page: &str) -> String {
+    format!("blob:{}", origin_of(page).unwrap_or_else(|| "null".into()))
+}
+
+/// O arquivo não veio de um endereço: não há de onde baixar outra vez.
+fn made_here(url: &str) -> bool {
+    url == GENERATED || url.starts_with("blob:")
+}
+
+/// Salva um arquivo feito pela página `page`, que chega aos pedaços (um
+/// pedaço vazio diz que acabou).
+pub fn save_stream(name: Option<&str>, mime: &str, page: &str, from: &Receiver<Vec<u8>>) {
+    let resp = Response {
+        url: made_by(page),
+        status: 200,
+        headers: vec![("content-type".into(), mime.into())],
+        ..Response::default()
+    };
+    let name = name.unwrap_or("download");
+    let Some(mut sink) = begin_from_response(&resp, Some(name), Some(page.into())) else {
+        return;
+    };
+    let end = loop {
+        match from.recv_timeout(Duration::from_secs(60)) {
+            Ok(b) if b.is_empty() => break Ok(()),
+            Ok(b) if sink.data(&b) => {}
+            // Cancelado, ou o disco recusou (o motivo está no item).
+            Ok(_) => break Ok(()),
+            Err(_) => break Err("a página fechou antes do fim do arquivo".into()),
+        }
+    };
+    sink.complete(end);
+}
+
 impl DownloadSink {
     /// Termina um download que veio de uma navegação.
     pub fn complete(self, result: Result<(), String>) {
@@ -864,7 +905,7 @@ pub fn resume(id: u64) -> bool {
     let Some(it) = m.get_mut(id) else {
         return false;
     };
-    if !matches!(it.state, State::Paused | State::Failed) {
+    if !matches!(it.state, State::Paused | State::Failed) || made_here(&it.url) {
         return false;
     }
     // A thread antiga pode ainda estar saindo: controle novo.
@@ -883,8 +924,7 @@ pub fn retry(id: u64) -> bool {
     let (url, name, referrer) = {
         let m = lock();
         let Some(it) = m.get(id) else { return false };
-        // Uma captura de tela não tem de onde baixar outra vez.
-        if it.url == GENERATED {
+        if made_here(&it.url) {
             return false;
         }
         (it.url.clone(), it.name(), it.referrer.clone())
