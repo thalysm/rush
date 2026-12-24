@@ -103,9 +103,12 @@ fn load_js(
     let decode_us: u32 = web.iter().map(|f| f.decode_us).sum();
     let t2 = Instant::now();
     let registered = crate::webfonts::register(fonts, crate::webfonts::owner(0, 0), web);
+    let registered = registered.iter().filter(|f| f.1).count();
     let register_us = t2.elapsed().as_micros();
     page.stats.images = images.len();
     page.images.extend(images);
+    let sprites = page.sprite_requests(loader, &Default::default());
+    rush_engine::fetch_sprites(&sprites, loader, &mut |f, d| page.add_sprite(&f, d));
     page.stats.fonts = registered;
     page.stats.font_ms = font_time.as_millis() as u32;
     let load_ms = t0.elapsed().as_millis();

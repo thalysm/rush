@@ -1103,8 +1103,8 @@ fn flatten_into(
         if let Some((f, t)) = mapper {
             v = rt.call_function(f, t, &[v, Value::Number(i as f64), src])?;
         }
-        let is_arr = matches!(v, Value::Object(x) if rt.heap.obj(x).is_array());
-        if depth > 0.0 && is_arr {
+        // Um `Proxy` de array também se abre: os do Vue 3 são todos assim.
+        if depth > 0.0 && rt.is_array_r(v)? {
             flatten_into(rt, out, v, depth - 1.0, None)?;
         } else {
             let len = rt.heap.obj(out).elements().len();

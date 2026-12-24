@@ -414,6 +414,9 @@ pub struct MaskSpec {
     /// `mask-mode: luminance` (o padrão `match-source` é alfa para
     /// degradês e imagens).
     pub luminance: Vec<bool>,
+    /// `mask-clip` e `mask-origin`.
+    pub clips: Vec<crate::BgBox>,
+    pub origins: Vec<crate::BgBox>,
 }
 
 impl MaskSpec {
@@ -604,9 +607,17 @@ impl TransformFn {
 pub const HINT_STACK: u8 = 1;
 /// Contexto de empilhamento e bloco contêiner até de `fixed`.
 pub const HINT_CONTAIN: u8 = 0b1110;
+/// `overflow-x: clip` e `overflow-y: clip`: recortam sem criar um contêiner
+/// de rolagem.
+pub const HINT_CLIP: [u8; 2] = [1 << 4, 1 << 5];
 
 pub const UNDERLINE: u8 = 1;
 pub const LINE_THROUGH: u8 = 2;
+pub const OVERLINE: u8 = 4;
+/// Algum ancestral tem uma linha de [`DECO_LINES`], que também passa por
+/// baixo do texto de dentro dele.
+pub const DECORATED: u8 = 128;
+pub const DECO_LINES: u8 = UNDERLINE | LINE_THROUGH | OVERLINE;
 
 /// Índices dos lados em arrays de 4 posições.
 pub const TOP: usize = 0;
@@ -723,6 +734,8 @@ pub struct ComputedStyle {
     pub col_gap: f32,
     /// `column-gap: normal` (0 em flex/grid, 1em entre colunas de texto).
     pub col_gap_normal: bool,
+    /// Idem, `row-gap`.
+    pub row_gap_normal: bool,
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Len,
@@ -747,12 +760,15 @@ pub struct ComputedStyle {
     pub was_inline: bool,
     /// O motor vai animar opacidade/transformação/filtro do elemento (como
     /// `will-change`): o layout abre uma camada própria marcada com o
-    /// elemento (`Layer::owner`) e cria contexto de empilhamento. Nunca vem
-    /// da cascata.
+    /// elemento (`Layer::owner`). Nunca vem da cascata.
     pub will_animate: bool,
     /// O elemento de `will_animate` tem (ou anima) transformação ou filtro:
     /// contém os absolutos e `fixed` descendentes. Só opacidade não contém.
     pub anim_contains: bool,
+    /// O elemento de `will_animate` tem (ou anima) opacidade, transformação
+    /// ou filtro agora: cria contexto de empilhamento. Uma camada só de
+    /// prontidão (um `:hover` que ainda não aconteceu) não cria.
+    pub anim_stacks: bool,
     /// O motor vai trocar cores dos itens deste elemento sem layout
     /// ([`TAG_TEXT`]: texto e decorações; [`TAG_BOX`]: fundo e borda, com o
     /// fundo emitido mesmo transparente; [`TAG_BG`]: ladrilhos de fundo): o
@@ -862,6 +878,7 @@ impl ComputedStyle {
             row_gap: 0.0,
             col_gap: 0.0,
             col_gap_normal: true,
+            row_gap_normal: true,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Len::Auto,
@@ -878,6 +895,7 @@ impl ComputedStyle {
             was_inline: false,
             will_animate: false,
             anim_contains: false,
+            anim_stacks: false,
             paint_tag: 0,
             tag_node: 0,
             ext: None,
@@ -900,7 +918,7 @@ impl ComputedStyle {
             text_balance: p.text_balance,
             line_height: p.line_height,
             text_align: p.text_align,
-            decoration: p.decoration,
+            decoration: if p.decoration == 0 { 0 } else { DECORATED },
             white_space: p.white_space,
             text_transform: p.text_transform,
             list_style: p.list_style,
@@ -919,6 +937,7 @@ impl ComputedStyle {
             weight: self.font_weight,
             families: self.families,
             letter_spacing: self.letter_spacing,
+            word_spacing: self.inh.as_ref().map_or(0.0, |i| i.word_spacing),
             features: self.font_variants.features(),
         }
     }
@@ -1091,6 +1110,12 @@ impl ComputedStyle {
 
     pub fn clips(&self) -> bool {
         self.overflow[0] || self.overflow[1]
+    }
+
+    /// Contêiner de rolagem (`overflow` que não é `visible` nem `clip`).
+    pub fn scroll_container(&self) -> bool {
+        let clip = self.ext.as_deref().map_or(0, |e| e.hints);
+        (0..2).any(|i| self.overflow[i] && clip & HINT_CLIP[i] == 0)
     }
 
     /// O que `clip: rect(...)` deixa ver da border box `b`.

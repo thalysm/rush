@@ -12,7 +12,7 @@ use rush_css::{parse_color, Value};
 use rush_gfx::{Color, Line};
 
 use crate::apply::{auto_tracks, bg_image, bg_position, bg_repeat, bg_size, length};
-use crate::{BgImage, BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle, Track};
+use crate::{BgImage, BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle, TextAlign, Track};
 
 /// Um pedaço de `content` (`::before`/`::after`).
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +143,8 @@ pub struct ScrollProps {
     pub scrollbar_width: u8,
     /// `scrollbar-color`: (polegar, trilho).
     pub scrollbar_color: Option<(Color, Color)>,
+    /// `scroll-margin` (topo, direita, base, esquerda) em px.
+    pub margin: [f32; 4],
     /// `scroll-padding` (topo, direita, base, esquerda) em px.
     pub padding: [f32; 4],
 }
@@ -442,6 +444,7 @@ pub struct Ext {
     pub counter_set: Vec<(Box<str>, i32)>,
     pub bg: Option<Arc<BgLists>>,
     pub outline: Outline,
+    pub deco: Deco,
     /// `appearance: none`: controles de formulário sem o desenho nativo.
     pub appearance_none: bool,
     pub container: Option<ContainerSpec>,
@@ -532,6 +535,12 @@ pub struct Inh {
     pub pointer_events_none: bool,
     /// `text-indent` (`None` = `0px`).
     pub text_indent: Option<Len>,
+    /// `word-spacing` em px.
+    pub word_spacing: f32,
+    /// `text-align-last` (`None` = `auto`).
+    pub align_last: Option<TextAlign>,
+    /// `text-underline-offset` (`None` = `auto`).
+    pub underline_offset: Option<Len>,
     /// `user-select: none`.
     pub user_select_none: bool,
     /// `cursor` (`None` = `auto`).
@@ -556,11 +565,54 @@ pub struct Inh {
     pub editable: bool,
 }
 
+/// Traço de `text-decoration`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecoLine {
+    #[default]
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
+}
+
+/// `text-decoration-style`, `-color` (`None` = `currentcolor`) e
+/// `-thickness` (`None` = `auto`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Deco {
+    pub line: DecoLine,
+    pub color: Option<Color>,
+    pub thickness: Option<Len>,
+}
+
+impl Deco {
+    /// Lê uma parte do atalho `text-decoration`; `false`: não é daqui.
+    pub(crate) fn read(&mut self, v: &Value, c: &LenCtx) -> bool {
+        let word = v.ident().map(str::to_ascii_lowercase);
+        match word.as_deref() {
+            Some("solid") => self.line = DecoLine::Solid,
+            Some("double") => self.line = DecoLine::Double,
+            Some("dotted") => self.line = DecoLine::Dotted,
+            Some("dashed") => self.line = DecoLine::Dashed,
+            Some("wavy") => self.line = DecoLine::Wavy,
+            Some("auto" | "from-font") => self.thickness = None,
+            Some("currentcolor") => self.color = None,
+            _ => match (rush_css::parse_color(v), length(v, c)) {
+                (Some(k), _) => self.color = Some(k),
+                (_, Some(l @ (Len::Px(_) | Len::Pct(_)))) => self.thickness = Some(l),
+                _ => return false,
+            },
+        }
+        true
+    }
+}
+
 /// Estilos dos pseudo-elementos de um elemento (só os que alguma regra
 /// estiliza; `before`/`after` só com `content`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pseudos {
     pub before: Option<ComputedStyle>,
+    pub first_letter: Option<ComputedStyle>,
     pub after: Option<ComputedStyle>,
     pub marker: Option<ComputedStyle>,
     pub placeholder: Option<ComputedStyle>,
@@ -777,6 +829,24 @@ fn outline_style(o: &mut Outline, k: &str) -> bool {
     true
 }
 
+/// Os lados (na ordem dos valores) de `scroll-margin*` (`true`) ou
+/// `scroll-padding*`.
+fn scroll_sides(name: &str) -> Option<(bool, &'static [usize])> {
+    let margin = name.strip_prefix("scroll-margin");
+    let rest = margin.or_else(|| name.strip_prefix("scroll-padding"))?;
+    let sides: &[usize] = match rest {
+        "" => &[0, 1, 2, 3],
+        "-top" | "-block-start" => &[0],
+        "-right" | "-inline-end" => &[1],
+        "-bottom" | "-block-end" => &[2],
+        "-left" | "-inline-start" => &[3],
+        "-block" => &[0, 2],
+        "-inline" => &[3, 1],
+        _ => return None,
+    };
+    Some((margin.is_some(), sides))
+}
+
 fn snap(k: &str) -> Option<Snap> {
     Some(match k {
         "none" => Snap::None,
@@ -838,6 +908,19 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "-webkit-text-fill-color" => inh!(text_fill_color),
         "pointer-events" => inh!(pointer_events_none),
         "text-indent" => inh!(text_indent),
+        "word-spacing" => inh!(word_spacing),
+        "text-align-last" => inh!(align_last),
+        "text-underline-offset" => inh!(underline_offset),
+        "text-decoration-style" | "text-decoration-color" | "text-decoration-thickness" => {
+            if s.ext().deco != src.ext().deco {
+                let (from, to) = (src.ext().deco, &mut s.ext_mut().deco);
+                match name {
+                    "text-decoration-style" => to.line = from.line,
+                    "text-decoration-color" => to.color = from.color,
+                    _ => to.thickness = from.thickness,
+                }
+            }
+        }
         "cursor" => inh!(cursor),
         "user-select" | "-webkit-user-select" | "-moz-user-select" => inh!(user_select_none),
         "border-spacing" => inh!(border_spacing),
@@ -869,6 +952,19 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "will-change" => set_hints(s, 0b11, src.ext().hints & 0b11),
         "contain" => set_hints(s, 0b100, src.ext().hints & 0b100),
         "overscroll-behavior" => ext!(scroll.overscroll_contain),
+        n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
+            let Some((margin, sides)) = scroll_sides(n) else {
+                return false;
+            };
+            for &i in sides {
+                let (from, old) = (&src.ext().scroll, &s.ext().scroll);
+                if margin && from.margin[i] != old.margin[i] {
+                    s.ext_mut().scroll.margin[i] = from.margin[i];
+                } else if !margin && from.padding[i] != old.padding[i] {
+                    s.ext_mut().scroll.padding[i] = from.padding[i];
+                }
+            }
+        }
         "scrollbar-width" => ext!(scroll.scrollbar_width),
         "scrollbar-color" => ext!(scroll.scrollbar_color),
         "text-overflow" => ext!(text_overflow_ellipsis),
@@ -1422,14 +1518,33 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             }
             true
         }
-        "scroll-padding" | "scroll-padding-top" | "scroll-padding-block-start" => {
-            let Some(p) = px(v0, c) else {
-                return Some(true);
+        n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
+            let (margin, sides) = scroll_sides(n)?;
+            let read = |v: &Value| {
+                if v.is_ident("auto") {
+                    Some(0.0)
+                } else {
+                    px(v, c)
+                }
             };
-            if name == "scroll-padding" {
-                s.ext_mut().scroll.padding = [p; 4];
-            } else if p != s.ext().scroll.padding[0] {
-                s.ext_mut().scroll.padding[0] = p;
+            let given: Option<Vec<f32>> = vals.iter().map(read).collect();
+            let Some(given) = given.filter(|g| !g.is_empty() && g.len() <= sides.len()) else {
+                return Some(false);
+            };
+            let old = &s.ext().scroll;
+            let mut to = if margin { old.margin } else { old.padding };
+            for (i, &side) in sides.iter().enumerate() {
+                // O lado sem valor repete o oposto, e o segundo, o primeiro.
+                let v = given.get(i).or_else(|| given.get(i.wrapping_sub(2)));
+                to[side] = *v.unwrap_or(&given[0]);
+            }
+            if to != (if margin { old.margin } else { old.padding }) {
+                let sc = &mut s.ext_mut().scroll;
+                *(if margin {
+                    &mut sc.margin
+                } else {
+                    &mut sc.padding
+                }) = to;
             }
             true
         }
@@ -1707,6 +1822,46 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             };
             if len != Len::Px(0.0) || s.inh.is_some() {
                 s.inh_mut().text_indent = Some(len);
+            }
+            true
+        }
+        "word-spacing" => {
+            let v = match length(v0, c) {
+                _ if kw == "normal" => 0.0,
+                Some(Len::Px(v)) => v,
+                // `%` da largura do espaço.
+                Some(Len::Pct(p)) => s.font_size * 0.25 * p / 100.0,
+                _ => return Some(false),
+            };
+            if v != 0.0 || s.inh.is_some() {
+                s.inh_mut().word_spacing = v;
+            }
+            true
+        }
+        "text-align-last" => {
+            let v = match kw.as_str() {
+                "auto" => None,
+                "start" => Some(TextAlign::Start),
+                "end" => Some(TextAlign::End),
+                "left" => Some(TextAlign::Left),
+                "right" => Some(TextAlign::Right),
+                "center" => Some(TextAlign::Center),
+                "justify" => Some(TextAlign::Justify),
+                _ => return Some(false),
+            };
+            if v.is_some() || s.inh.is_some() {
+                s.inh_mut().align_last = v;
+            }
+            true
+        }
+        "text-underline-offset" => {
+            let v = match length(v0, c) {
+                _ if kw == "auto" => None,
+                Some(Len::Auto | Len::Fit(_)) | None => return Some(false),
+                v => v,
+            };
+            if v.is_some() || s.inh.is_some() {
+                s.inh_mut().underline_offset = v;
             }
             true
         }

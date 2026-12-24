@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use rush_engine::{
-    BodySink, Request, ResourceLoader, Response, ResponseType, SocketEvent, SocketHandle,
+    BodySink, Encoding, Request, ResourceLoader, Response, ResponseType, SocketEvent, SocketHandle,
     SocketRequest,
 };
 use rush_js::embed as E;
@@ -61,6 +61,7 @@ struct Job {
     req: Request,
     loader: Arc<dyn ResourceLoader>,
     stream: bool,
+    encoding: &'static Encoding,
 }
 
 #[derive(Default)]
@@ -90,7 +91,7 @@ fn whole_sheet(mut r: Response, job: &Job) -> Response {
     if !(200..300).contains(&r.status) {
         return r;
     }
-    let css = rush_engine::decode_text(&r.body, &r.content_type());
+    let css = rush_engine::decode_in(&r.body, &r.content_type(), Some(job.encoding)).0;
     let page = job.req.referrer.as_deref().unwrap_or(&r.url);
     r.body = rush_engine::css::flatten(&css, &r.url, page, job.loader.as_ref()).into_bytes();
     r.headers.retain(|(k, _)| k != "content-type");
@@ -140,6 +141,8 @@ pub(crate) struct Net {
     next_id: u32,
     /// Pedidos enviados e ainda não terminados.
     pub in_flight: usize,
+    /// Codificação do documento: a das folhas e scripts que não dizem a sua.
+    pub encoding: &'static Encoding,
     /// URL de cada pedido em curso (diagnóstico).
     urls: HashMap<u32, String>,
     pub waker: Arc<Mutex<Option<Waker>>>,
@@ -226,6 +229,7 @@ impl Net {
             done_rx,
             next_id: 1,
             in_flight: 0,
+            encoding: &rush_engine::encoding::UTF_8,
             urls: HashMap::new(),
             waker: Arc::new(Mutex::new(None)),
             streaming: HashSet::new(),
@@ -309,6 +313,7 @@ impl Net {
                 req,
                 loader,
                 stream,
+                encoding: self.encoding,
             });
         }
         self.shared.cv.notify_one();

@@ -3,12 +3,19 @@ use rush_css::parse_stylesheet;
 use rush_gfx::LineMetrics;
 use rush_style::{compute_styles, StyleContext};
 
+mod canvas;
+mod grid;
+mod pintura;
+mod sticky;
+mod texto;
+
 /// Fonte monoespaçada fictícia: cada caractere mede metade do tamanho.
 struct Fixed;
 
 impl TextMeasurer for Fixed {
     fn advance(&self, text: &str, font: &FontSpec) -> f32 {
         text.chars().count() as f32 * (font.size * 0.5 + font.letter_spacing)
+            + text.matches(' ').count() as f32 * font.word_spacing
     }
 
     fn line_metrics(&self, font: &FontSpec) -> LineMetrics {
@@ -548,6 +555,49 @@ fn blend_mode_makes_a_layer_and_isolation_alone_does_not() {
     );
 }
 
+/// Sem `viewBox`, uma unidade do desenho é um px CSS, qualquer que seja o
+/// tamanho da caixa (o texto do botão da stripe.com saía pela metade).
+#[test]
+fn svg_without_a_viewbox_uses_css_pixels() {
+    for attrs in ["", "width=30 height=30"] {
+        let t = lay(
+            &format!("<svg {attrs}><rect width=50 height=10 fill=red></rect></svg>"),
+            "body{margin:0} svg{display:block;width:100px;height:20px}",
+            400.0,
+        );
+        let [DisplayItem::Image { image, .. }] = &t.items[..] else {
+            panic!("{:?}", t.items);
+        };
+        let row = |x: u32| image.px[(5 * image.width + x) as usize] >> 24;
+        let edge = image.width / 2;
+        assert_eq!((row(edge - 2), row(edge + 2)), (255, 0), "{attrs}");
+    }
+}
+
+/// SVGs grandes que passam do teto do cache, mas estão na página: o layout
+/// seguinte usa os mesmos pixels em vez de desenhar tudo de novo.
+#[test]
+fn shown_svgs_stay_in_the_cache() {
+    let svgs: String = (0..6)
+        .map(|i| {
+            format!(
+                "<svg width=900 height=700><rect x={i} width=90 height=50 fill=red></rect></svg>"
+            )
+        })
+        .collect();
+    let (first, second) = (lay(&svgs, "", 1000.0), lay(&svgs, "", 1000.0));
+    let pixels = |t: &LayoutTree| -> Vec<std::sync::Arc<rush_gfx::Image>> {
+        let img = |it: &DisplayItem| match it {
+            DisplayItem::Image { image, .. } => Some(image.clone()),
+            _ => None,
+        };
+        t.items.iter().filter_map(img).collect()
+    };
+    let (a, b) = (pixels(&first), pixels(&second));
+    assert_eq!(a.len(), 6);
+    assert!(a.iter().zip(&b).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)));
+}
+
 #[test]
 fn floats_shorten_lines_and_stack() {
     // Linhas de 16px; o flutuante de 40px encurta as três primeiras.
@@ -709,20 +759,14 @@ fn sticky_and_overflow_scroll_clamp_correctly() {
         &rush_dom::NodeMap::default(),
     );
     assert_eq!(tree.sticky.len(), 1);
-    let sb = &tree.sticky[0];
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 0.0, 200.0, 100.0), &[]),
-        (0.0, 10.0)
-    );
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 80.0, 200.0, 100.0), &[]),
-        (0.0, 90.0)
-    );
+    let off = |y: f32| {
+        let view = Rect::new(0.0, y, 200.0, 100.0);
+        crate::sticky::offsets(&tree.sticky, view, &|_| [0.0; 2])[0]
+    };
+    assert_eq!(off(0.0), (0.0, 10.0));
+    assert_eq!(off(80.0), (0.0, 90.0));
     // Clampado no limite inferior do contêiner (bounds.bottom() - rect.h = 300 - 40 = 260).
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 500.0, 200.0, 100.0), &[]),
-        (0.0, 260.0)
-    );
+    assert_eq!(off(500.0), (0.0, 260.0));
 
     // Caixa com overflow:auto desloca o conteúdo interno quando há box_scroll.
     let sdoc = rush_html::parse(
@@ -2847,4 +2891,28 @@ fn find_handles_ten_thousand_matches_in_one_line() {
     assert_eq!(f.len(), 10_000);
     assert!((f[9_999].rects[0].x - 9_999.0 * 32.0).abs() < 1.0);
     assert!(at.elapsed().as_secs() < 3, "{:?}", at.elapsed());
+}
+
+#[test]
+fn select_arrow_stays_by_the_border() {
+    // Texto de 144px; a seta (8px) fica entre ele e a borda, sem encostar.
+    let html = "<select><option>Português (pt-BR)</select>";
+    let ends = |css: &str| {
+        let css = format!("body{{margin:0}} select{{font:16px x;margin:0;{css}}}");
+        let t = lay(html, &css, 400.0);
+        let dots = t.items.iter().filter_map(|i| match i {
+            DisplayItem::RoundRect { rect, .. } if rect.w < 2.0 => Some(rect.x + rect.w / 2.0),
+            _ => None,
+        });
+        let (lo, hi) = dots.fold((f32::MAX, f32::MIN), |m, x| (m.0.min(x), m.1.max(x)));
+        (texts(&t)[0].0, lo, hi)
+    };
+    let text = "Português (pt-BR)".chars().count() as f32 * 8.0;
+    let end = 1.0 + 4.0 + text;
+    assert_eq!(ends(""), (5.0, end + 4.0, end + 12.0));
+    // O `padding` afasta o texto, não a seta.
+    let x = ends("padding:0 30px");
+    assert_eq!(x, (35.0, end + 64.0, end + 72.0));
+    // Da direita para a esquerda, ela fica do outro lado.
+    assert_eq!(ends("direction:rtl"), (17.0, 5.0, 13.0));
 }

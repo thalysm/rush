@@ -162,6 +162,17 @@ fn links_added_by_script_obey_the_policy() {
     assert!(!t.asked("mau"));
 }
 
+/// Ler as regras de uma folha aceita não conta como outro pedido, sem nonce.
+#[test]
+fn rules_of_an_allowed_sheet_can_be_read() {
+    let html = format!("<script nonce=n>{LISTEN}</script><link nonce=n rel=stylesheet href=a.css>");
+    let rules = "script-src 'nonce-n'; style-src 'nonce-n'";
+    let mut t = Tab::open(&[(false, rules)], &html);
+    assert_eq!(t.eval("document.styleSheets[0].cssRules.length"), "0");
+    t.settle();
+    assert_eq!(t.eval("seen.join()"), "");
+}
+
 /// `data:` se responde sem rede, mas conta como o que o pediu: script é
 /// script, e só `fetch` é conexão.
 #[test]

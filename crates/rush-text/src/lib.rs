@@ -1655,6 +1655,15 @@ impl Fonts {
     /// Mantém só as fontes da web cujos donos passam em `keep`; as faces
     /// sem nenhum dono são descartadas (memória).
     pub fn retain_owners(&self, keep: impl Fn(u64) -> bool) {
+        self.retain(|_, o| keep(o));
+    }
+
+    /// `owner` não usa mais a face `desc`.
+    pub fn unregister_web_font(&self, owner: u64, desc: &FaceDescriptor) {
+        self.retain(|d, o| o != owner || d != desc);
+    }
+
+    fn retain(&self, keep: impl Fn(&FaceDescriptor, u64) -> bool) {
         let mut r = self.reg.borrow_mut();
         let mut changed = false;
         for si in 0..r.sources.len() {
@@ -1663,7 +1672,8 @@ impl Fonts {
                 continue;
             }
             let before = s.owners.len();
-            s.owners.retain(|&o| keep(o));
+            let desc = &s.desc;
+            s.owners.retain(|&o| keep(desc, o));
             if s.owners.is_empty() {
                 r.unload(si);
                 changed = true;
@@ -1726,7 +1736,7 @@ impl TextMeasurer for Fonts {
             if space {
                 let c = seg.chars().next().unwrap_or(' ');
                 if let Some(g) = r.resolve(chain, c, font.size) {
-                    w += g.advance + ls;
+                    w += g.advance + ls + font.word_spacing;
                 }
             } else {
                 let s = r.word(chain, font, seg);
@@ -1841,7 +1851,7 @@ impl GlyphSource for Fonts {
                 if space {
                     let c = seg.chars().next().unwrap_or(' ');
                     if let Some(g) = r.resolve(chain, c, font.size) {
-                        pen += g.advance + ls;
+                        pen += g.advance + ls + font.word_spacing;
                     }
                     continue;
                 }
@@ -1890,7 +1900,7 @@ impl rush_gfx::GlyphRuns for Fonts {
                         color: false,
                         chars: (ci, ci + 1),
                     });
-                    pen += g.advance + ls;
+                    pen += g.advance + ls + font.word_spacing;
                 }
                 ci += n;
                 continue;

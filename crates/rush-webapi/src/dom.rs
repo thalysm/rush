@@ -3578,6 +3578,19 @@ pub(crate) fn form_of_control(s: &State, id: NodeId) -> Option<NodeId> {
     None
 }
 
+/// A codificação dos campos: a primeira conhecida do `accept-charset`, ou a
+/// da página.
+pub(crate) fn form_encoding(s: &State, form: NodeId) -> &'static rush_engine::Encoding {
+    s.doc
+        .element(form)
+        .and_then(|e| e.attr("accept-charset"))
+        .into_iter()
+        .flat_map(|l| l.split([' ', ',', '\t', '\n']))
+        .find_map(rush_engine::Encoding::from_label)
+        .unwrap_or(s.net.encoding)
+        .output()
+}
+
 fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
     let nav = with(|s| {
         let form_el = s.doc.element(form_id)?;
@@ -3877,19 +3890,8 @@ fn set_script_async(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 /// Decomposição de URL de `<a>`/`<area>` (`a.pathname`, `a.host`...).
 fn anchor_part(rt: &mut Runtime, this: Value, part: &str) -> R {
     let id = this_node(rt, this)?;
-    let (href, base) = with(|s| {
-        (
-            s.doc
-                .element(id)
-                .and_then(|e| e.attr("href"))
-                .map(str::to_string),
-            s.url.clone(),
-        )
-    });
-    let v = href
-        .and_then(|h| base.join(&h))
-        .map(|u| u.get(part))
-        .unwrap_or_default();
+    let v = with(|s| Some(s.link(s.doc.element(id)?.attr("href")?)?.get(part)));
+    let v = v.unwrap_or_default();
     Ok(js_str(rt, &v))
 }
 

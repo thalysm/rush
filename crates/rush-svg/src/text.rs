@@ -363,6 +363,7 @@ impl Run {
             k = (font.size / 64.0).max(1e-6);
             font.size = 64.0;
             font.letter_spacing /= k;
+            font.word_spacing /= k;
         }
         Run {
             width: m.advance(&p.text, &font) * k,

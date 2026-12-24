@@ -100,11 +100,7 @@ rasterização por CPU (ADR 0006) e nos crates do núcleo, sem dependências (AD
 
 - `background-blend-mode` é lido mas ainda não pinta (as camadas de fundo se compõem
   normalmente).
-- `background-size`/`-position`/`-repeat` têm um valor só para todas as camadas;
-  `background-origin`/`-clip` (inclusive `background-clip: text`) não existem: os
-  ladrilhos partem da border box.
-- Máscara só em caixas de bloco (não em elementos inline); `mask-clip`/`-origin`
-  fixos na border box; `mask-border` ignorado.
+- Máscara só em caixas de bloco (não em elementos inline); `mask-border` ignorado.
 - Recorte arredondado só com `overflow` recortando nos dois eixos.
 - `perspective` e 3D real ignorados (achatados).
 - `backdrop-filter` não acompanha a transformação/opacidade do próprio elemento.

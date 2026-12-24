@@ -18,15 +18,17 @@ pub mod pictures;
 pub mod print;
 pub mod repaint;
 pub mod sheets;
+mod sprites;
 
 pub use fetch::{
     forbidden_request_header, origin_of, same_origin, status_text, BodySink, CacheMode,
-    Credentials, Destination, RedirectMode, Request, RequestMode, Response, ResponseType,
-    SocketEvent, SocketHandle, SocketRequest,
+    Credentials, Destination, FetchTiming, RedirectMode, Request, RequestMode, Response,
+    ResponseType, SocketEvent, SocketHandle, SocketRequest,
 };
 pub use guard::{asker_of, may_request, meta_policies, Guarded};
 pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
+pub use sprites::{fetch_sprites, SpriteRequest};
 
 pub use rush_css::{
     prefers_dark, prefers_reduced_motion, set_prefers_dark, set_prefers_reduced_motion, FontDisplay,
@@ -34,6 +36,7 @@ pub use rush_css::{
 pub use rush_dom::{Change, Document};
 pub use rush_font::FaceDescriptor;
 pub use rush_gfx::{Color, DisplayItem, Image, TextMeasurer};
+pub use rush_html::encoding::{self, Encoding};
 pub use rush_svg::set_system_text;
 
 static SVG_DECODER: std::sync::OnceLock<&'static dyn ImageDecoder> = std::sync::OnceLock::new();
@@ -80,6 +83,11 @@ pub struct Resource {
 /// dos testes) implementa só `fetch` e ganha um `request` que faz `GET`.
 pub trait ResourceLoader: Send + Sync {
     fn fetch(&self, url: &str) -> Result<Resource, String>;
+    /// Pedidos da página terminados desde a última pergunta. O padrão não
+    /// mede.
+    fn take_timings(&self) -> Vec<FetchTiming> {
+        Vec::new()
+    }
     /// Resolve `href` relativo a `base`. `None` se inválido.
     fn resolve(&self, base: &str, href: &str) -> Option<String>;
     /// Busca de sub-recurso (CSS, imagem): o adaptador pode usar um prazo
@@ -154,6 +162,8 @@ pub struct ImageRequest {
     pub target_px: Option<(u32, u32)>,
     /// `loading="lazy"` no HTML: adiada até ficar perto do viewport.
     pub lazy: bool,
+    /// Quem a pediu ([`Request::initiator`]); vazio: a página já soube dela.
+    pub initiator: &'static str,
 }
 
 /// Buscas de imagens simultâneas. O adaptador limita as conexões por host
@@ -245,7 +255,8 @@ pub fn fetch_images_in_parts(
             allowed(loader, rush_csp::Kind::Image, &r.url)?;
             decode_data_uri(&r.url)?
         } else {
-            let req = Request::subresource(&r.url, Destination::Image, r.referrer.as_deref());
+            let mut req = Request::subresource(&r.url, Destination::Image, r.referrer.as_deref());
+            req.initiator = r.initiator;
             let res = loader.request(&req).ok()?;
             if !res.ok() {
                 return None;
@@ -383,6 +394,26 @@ pub struct FontRequest {
 }
 
 impl FontRequest {
+    /// O pedido de um `@font-face`, já com as URLs absolutas. `None`: nenhuma
+    /// das origens dele serve aqui.
+    pub fn new(ff: &rush_css::FontFace, document: &str) -> Option<FontRequest> {
+        let source = best_source(&ff.src)?;
+        let mut desc = FaceDescriptor::new(rush_gfx::family::id(&ff.family));
+        desc.weight = ff.weight.unwrap_or((400, 400));
+        desc.italic = ff.italic;
+        desc.ranges = rush_font::UnicodeRanges::new(ff.unicode_range.clone());
+        desc.size_adjust = ff.size_adjust.unwrap_or(1.0);
+        desc.ascent_override = ff.ascent_override;
+        desc.descent_override = ff.descent_override;
+        desc.line_gap_override = ff.line_gap_override;
+        Some(FontRequest {
+            desc,
+            source,
+            display: ff.display,
+            referrer: Some(document.to_string()),
+        })
+    }
+
     /// Identifica o pedido entre os já feitos pela página. O prefixo deixa
     /// guardar no mesmo conjunto das chaves de imagens.
     pub fn key(&self) -> String {
@@ -401,6 +432,8 @@ pub enum FontData {
 /// Uma face carregada.
 #[derive(Clone, Debug)]
 pub struct WebFont {
+    /// O pedido que a trouxe ([`FontRequest::key`]).
+    pub key: String,
     pub desc: FaceDescriptor,
     pub data: FontData,
     pub display: FontDisplay,
@@ -408,6 +441,27 @@ pub struct WebFont {
     pub transfer: usize,
     /// Tempo de decodificação (WOFF/WOFF2 → sfnt), em µs.
     pub decode_us: u32,
+}
+
+/// Quais de `faces` desenham `text` com as famílias, o peso e o estilo
+/// pedidos (índices), como na escolha das fontes da página.
+pub fn matching_faces(
+    faces: &[&FaceDescriptor],
+    want: &rush_gfx::FontSpec,
+    text: &str,
+) -> Vec<usize> {
+    let mut chars = CharSet::new();
+    text.chars().for_each(|c| chars.insert(c));
+    let mut out = Vec::new();
+    for fam in want.families.iter().copied().take_while(|&f| f != 0) {
+        let of = faces.iter().enumerate().filter(|(_, f)| f.family == fam);
+        for i in rush_font::face::select(of.map(|(i, f)| (i, *f)), want.weight, want.italic) {
+            if chars.any_in(faces[i].ranges.ranges()) && !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    }
+    out
 }
 
 /// Conjunto de pontos de código presentes na página.
@@ -515,6 +569,7 @@ pub fn fetch_fonts_each(
         let url = match &r.source {
             FontSource::Local(n) => {
                 return Some(WebFont {
+                    key: r.key(),
                     desc: r.desc.clone(),
                     data: FontData::Local(n.clone()),
                     display: r.display,
@@ -527,8 +582,13 @@ pub fn fetch_fonts_each(
         let bytes = if url.starts_with("data:") {
             allowed(loader, rush_csp::Kind::Font, url)?;
             decode_data_uri(url)?.0
+        } else if let Some(r) = blob::resource(url) {
+            if !url.starts_with(blob::FONT_BYTES) {
+                allowed(loader, rush_csp::Kind::Font, url)?;
+            }
+            r.ok()?.body
         } else {
-            let req = Request::subresource(url, Destination::Font, r.referrer.as_deref());
+            let req = Request::font(url, r.referrer.as_deref());
             let res = loader.request(&req).ok()?;
             if !res.ok() {
                 return None;
@@ -542,6 +602,7 @@ pub fn fetch_fonts_each(
             return None;
         }
         Some(WebFont {
+            key: r.key(),
             desc: r.desc.clone(),
             data: FontData::Sfnt(sfnt),
             display: r.display,
@@ -600,11 +661,15 @@ pub struct Page {
     pub stats: LoadStats,
     pub images: Images,
     pub frames: rush_layout::Frames,
+    /// Faces que os scripts puseram em `document.fonts`.
+    pub script_faces: Vec<rush_css::FontFace>,
     /// O documento é uma imagem aberta direto: o arquivo dela.
     pub doc_image: Option<FetchedImage>,
     /// `<script>` e `<style>` do HTML que a política da página barrou.
     pub blocked: HashSet<NodeId>,
     base: String,
+    /// Codificação em que o documento veio.
+    pub encoding: &'static Encoding,
     pictures: pictures::Pictures,
 }
 
@@ -626,25 +691,33 @@ impl Page {
             stats: LoadStats::default(),
             images: Images::new(),
             frames: Default::default(),
+            script_faces: Vec::new(),
             doc_image: None,
             blocked: HashSet::new(),
             base: String::new(),
+            encoding: &encoding::UTF_8,
             pictures: Default::default(),
         }
     }
 
     /// Monta uma página a partir de HTML já em memória.
     pub fn from_html(url: &str, html: &str, loader: &dyn ResourceLoader) -> Page {
-        Self::from_html_depth(url, html, loader, 0)
+        Self::from_html_depth(url, html, &encoding::UTF_8, loader, 0)
     }
 
     /// Documento de um `srcdoc` que fica dentro da página (`url` é a base
     /// dela): segue a política da página, sem mudá-la.
     pub fn from_srcdoc(url: &str, html: &str, loader: &dyn ResourceLoader) -> Page {
-        Self::from_html_depth(url, html, loader, 1)
+        Self::from_html_depth(url, html, &encoding::UTF_8, loader, 1)
     }
 
-    fn from_html_depth(url: &str, html: &str, loader: &dyn ResourceLoader, depth: u8) -> Page {
+    fn from_html_depth(
+        url: &str,
+        html: &str,
+        encoding: &'static Encoding,
+        loader: &dyn ResourceLoader,
+        depth: u8,
+    ) -> Page {
         let t0 = Instant::now();
         let mut doc = rush_html::parse(html);
         let parse_ms = t0.elapsed().as_millis() as u32;
@@ -658,8 +731,8 @@ impl Page {
             .unwrap_or_else(|| url.to_string());
 
         let t1 = Instant::now();
-        let sheets = collect_stylesheets(&doc, &base, loader, &blocked);
-        css::load_shadow_sheets(&mut doc, &base, loader);
+        let sheets = collect_stylesheets(&doc, &base, encoding, loader, &blocked);
+        css::load_shadow_sheets(&mut doc, &base, encoding, loader);
         let css_ms = t1.elapsed().as_millis() as u32;
 
         let mut frames = rush_layout::Frames::default();
@@ -667,7 +740,7 @@ impl Page {
             for n in doc.descendants(NodeId::ROOT) {
                 if let Some(e) = doc.element(n).filter(|e| &*e.tag == "iframe") {
                     if let Some(srcdoc) = e.attr("srcdoc") {
-                        let sub = Page::from_html_depth(&base, srcdoc, loader, depth + 1);
+                        let sub = Page::from_html_depth(&base, srcdoc, encoding, loader, depth + 1);
                         frames.insert(
                             n,
                             rush_layout::FrameDoc {
@@ -692,6 +765,7 @@ impl Page {
             ..Default::default()
         };
         let mut page = Page {
+            script_faces: Vec::new(),
             url: url.to_string(),
             title,
             status: 200,
@@ -703,6 +777,7 @@ impl Page {
             blocked,
             frames,
             base,
+            encoding,
             pictures: Default::default(),
         };
         page.settle_pictures(1280.0, 800.0);
@@ -825,6 +900,7 @@ impl Page {
     ) -> Vec<FontRequest> {
         // Tudo já pedido, ou nada a pedir: nem percorre o documento.
         let faces: usize = self.sheets.iter().map(|s| s.font_faces.len()).sum();
+        let faces = faces + self.script_faces.len();
         if faces == 0 || seen.iter().filter(|k| k.starts_with("font:")).count() >= faces {
             return Vec::new();
         }
@@ -843,26 +919,14 @@ impl Page {
             dark: rush_css::prefers_dark(),
         };
         // Todas as faces, na ordem das folhas.
-        let mut faces: Vec<(FaceDescriptor, FontSource, FontDisplay)> = Vec::new();
-        for sheet in &self.sheets {
-            for ff in &sheet.font_faces {
-                if ff.media.as_ref().is_some_and(|m| !m.matches(&env)) {
-                    continue;
-                }
-                let Some(source) = best_source(&ff.src) else {
-                    continue;
-                };
-                let mut desc = FaceDescriptor::new(rush_gfx::family::id(&ff.family));
-                desc.weight = ff.weight.unwrap_or((400, 400));
-                desc.italic = ff.italic;
-                desc.ranges = rush_font::UnicodeRanges::new(ff.unicode_range.clone());
-                desc.size_adjust = ff.size_adjust.unwrap_or(1.0);
-                desc.ascent_override = ff.ascent_override;
-                desc.descent_override = ff.descent_override;
-                desc.line_gap_override = ff.line_gap_override;
-                faces.push((desc, source, ff.display));
-            }
-        }
+        let faces: Vec<FontRequest> = self
+            .sheets
+            .iter()
+            .flat_map(|s| &s.font_faces)
+            .filter(|f| f.media.as_ref().map_or(true, |m| m.matches(&env)))
+            .chain(&self.script_faces)
+            .filter_map(|f| FontRequest::new(f, &self.url))
+            .collect();
         if faces.is_empty() {
             return Vec::new();
         }
@@ -923,10 +987,10 @@ impl Page {
                 let of_family = faces
                     .iter()
                     .enumerate()
-                    .filter(|(_, f)| f.0.family == fam)
-                    .map(|(i, f)| (i, &f.0));
+                    .filter(|(_, f)| f.desc.family == fam)
+                    .map(|(i, f)| (i, &f.desc));
                 for i in rush_font::face::select(of_family, weight, italic) {
-                    if chars.any_in(faces[i].0.ranges.ranges()) {
+                    if chars.any_in(faces[i].desc.ranges.ranges()) {
                         wanted[i] = true;
                     }
                 }
@@ -936,12 +1000,7 @@ impl Page {
             .into_iter()
             .zip(wanted)
             .filter(|(_, w)| *w)
-            .map(|((desc, source, display), _)| FontRequest {
-                desc,
-                source,
-                display,
-                referrer: Some(self.url.clone()),
-            })
+            .map(|(r, _)| r)
             .collect();
         // Mesma URL e descritores repetidos (folha incluída duas vezes).
         let mut seen = HashSet::new();
@@ -1074,6 +1133,7 @@ impl Page {
                                 referrer: Some(self.url.clone()),
                                 target_px: (a.rect.w >= 1.0 && a.rect.h >= 1.0).then_some((tw, th)),
                                 lazy: false,
+                                initiator: "img",
                             });
                         }
                     }
@@ -1101,7 +1161,7 @@ impl Page {
     ) -> Vec<ImageRequest> {
         let mut seen = HashSet::new();
         let mut out: Vec<ImageRequest> = Vec::new();
-        let mut want = |key: &str, target_px: Option<(u32, u32)>, lazy: bool| {
+        let mut want = |key: &str, target_px, lazy: bool, initiator| {
             if out.len() < MAX_IMAGES
                 && !self.images.contains_key(key)
                 && !exclude.is_some_and(|e| e.contains(key))
@@ -1119,6 +1179,7 @@ impl Page {
                         referrer: Some(self.url.clone()),
                         target_px,
                         lazy,
+                        initiator,
                     });
                 }
             }
@@ -1169,18 +1230,23 @@ impl Page {
             let target_px = target(tw, th);
             if matches!(&*e.tag, "img" | "object" | "embed") && self.may_embed(e, loader) {
                 if let Some(k) = img_key(e) {
-                    want(k, target_px, lazy);
+                    want(k, target_px, lazy, "img");
                 }
             } else if &*e.tag == "video" {
                 if let Some(p) = e.attr("poster").map(str::trim).filter(|s| !s.is_empty()) {
-                    want(p, target_px, false);
+                    want(p, target_px, false, "video");
                 }
             }
             each_style_image(s, &mut |u, own| {
                 if std::ptr::eq(own, s) {
-                    want(u, target_px, false);
+                    want(u, target_px, false, "css");
                 } else {
-                    want(u, target(len_px(own.width), len_px(own.height)), false);
+                    want(
+                        u,
+                        target(len_px(own.width), len_px(own.height)),
+                        false,
+                        "css",
+                    );
                 }
             });
         }
@@ -1220,8 +1286,8 @@ impl Page {
             .collect();
         for (n, abs) in iframe_nodes {
             if let Ok(r) = loader.fetch_subresource(&abs) {
-                let html = decode_text(&r.body, &r.content_type);
-                let mut sub = Page::from_html_depth(&abs, &html, loader, 1);
+                let (html, enc) = decode_in(&r.body, &r.content_type, None);
+                let mut sub = Page::from_html_depth(&abs, &html, enc, loader, 1);
                 let sreqs = sub.image_requests(loader);
                 let sgot = fetch_images(&sreqs, loader, decoder);
                 sub.images.extend(sgot);
@@ -1263,7 +1329,7 @@ impl Page {
 
     /// Resolve um link relativo ao documento (respeitando `<base>`).
     pub fn resolve(&self, href: &str, loader: &dyn ResourceLoader) -> Option<String> {
-        loader.resolve(&self.base, href)
+        loader.resolve(&self.base, &self.encoding.encode_query(href))
     }
 
     /// Diagrama e pagina a página para impressão (`@media print`, `@page`,
@@ -1353,6 +1419,8 @@ pub fn load_with(
 ) -> Result<Page, LoadError> {
     let mut page = load_document(url, loader, decoder)?;
     page.fetch_images(loader, decoder);
+    let reqs = page.sprite_requests(loader, &HashSet::new());
+    fetch_sprites(&reqs, loader, &mut |file, doc| page.add_sprite(&file, doc));
     Ok(page)
 }
 
@@ -1379,10 +1447,16 @@ pub fn load_document(
     let fetch_ms = t0.elapsed().as_millis() as u32;
     let ct = res.content_type.to_ascii_lowercase();
     let mime = ct.split(';').next().unwrap_or("").trim();
+    let mut encoding = &encoding::UTF_8;
+    let mut read = || {
+        let (text, e) = decode_in(&res.body, &ct, None);
+        encoding = e;
+        text
+    };
     let html = if is_markup(&ct, &res.body) {
-        decode_text(&res.body, &ct)
+        read()
     } else if mime.starts_with("text/") || mime.contains("json") || mime.contains("javascript") {
-        format!("<pre>{}</pre>", escape_html(&decode_text(&res.body, &ct)))
+        format!("<pre>{}</pre>", escape_html(&read()))
     } else if mime.starts_with("image/") {
         if let Some(pic) = picture_from_bytes(&res.body, &ct, decoder) {
             let name = res.url.rsplit('/').next().unwrap_or("imagem");
@@ -1426,7 +1500,7 @@ pub fn load_document(
             res.body.len()
         )
     };
-    let mut page = Page::from_html(&res.url, &html, loader);
+    let mut page = Page::from_html_depth(&res.url, &html, encoding, loader, 0);
     page.status = res.status;
     page.stats.fetch_ms = fetch_ms;
     page.stats.bytes = res.body.len();
@@ -1659,7 +1733,7 @@ fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
             dark: rush_css::prefers_dark(),
         };
         let styles = compute_styles(&doc, &sheets, &ctx);
-        rush_layout::raster_svg(&doc, &styles, root, pw, ph, Color::BLACK, None)
+        rush_layout::raster_svg(&doc, &styles, root, pw, ph, None, Color::BLACK, None)
     };
     let meet = vb.len() == 4
         && !e
@@ -1806,59 +1880,43 @@ fn absolutize_urls(sheet: &mut Stylesheet, base: &str, loader: &dyn ResourceLoad
     }
 }
 
-/// Decodifica bytes de texto: BOM, `charset` do cabeçalho ou de `<meta>`.
+/// Decodifica bytes de texto que não pertencem a nenhuma página (ver
+/// [`decode_in`]).
 pub fn decode_text(bytes: &[u8], content_type: &str) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    if bytes.len() >= 2 && (bytes[..2] == [0xff, 0xfe] || bytes[..2] == [0xfe, 0xff]) {
-        let le = bytes[0] == 0xff;
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| {
-                if le {
-                    u16::from_le_bytes([c[0], c[1]])
-                } else {
-                    u16::from_be_bytes([c[0], c[1]])
-                }
-            })
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    // Só páginas declaram a codificação no texto (`<meta charset>`); num
-    // script, `charset=` é uma string qualquer.
-    let kind = content_type.to_ascii_lowercase();
-    let page = !["script", "css", "json", "text/plain"]
-        .iter()
-        .any(|k| kind.contains(k));
-    let charset = charset_of(content_type).or_else(|| {
-        if !page {
-            return None;
-        }
-        let head = &bytes[..bytes.len().min(2048)];
-        let head = String::from_utf8_lossy(head).to_ascii_lowercase();
-        let i = head.find("charset=")?;
-        let rest = head[i + 8..].trim_start_matches(['"', '\'']);
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            .unwrap_or(rest.len());
-        Some(rest[..end].to_string())
-    });
-    match charset.as_deref() {
-        Some(
-            "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" | "us-ascii" | "ascii"
-            | "iso-8859-15",
-        ) => bytes.iter().map(|&b| rush_html::cp1252(b)).collect(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
-    }
+    decode_in(bytes, content_type, None).0
 }
 
-fn charset_of(content_type: &str) -> Option<String> {
-    let i = content_type.find("charset=")?;
-    let v =
-        content_type[i + 8..].trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace());
-    let v = v.split(';').next().unwrap_or("").trim();
-    (!v.is_empty()).then(|| v.to_ascii_lowercase())
+/// Decodifica bytes de texto: vale a marca de ordem, o `charset` do
+/// cabeçalho, o que o próprio texto declara (`<meta>`, `@charset`) e, sem
+/// nada disso, a codificação da página que o usa (ou um palpite). Devolve
+/// também a codificação.
+pub fn decode_in(
+    bytes: &[u8],
+    content_type: &str,
+    page: Option<&'static Encoding>,
+) -> (String, &'static Encoding) {
+    if let Some((e, n)) = Encoding::bom(bytes) {
+        return (e.decode(&bytes[n..]), e);
+    }
+    let kind = content_type.to_ascii_lowercase();
+    let is = |k: &str| kind.contains(k);
+    let e = encoding::label_after_charset(content_type)
+        .and_then(Encoding::from_label)
+        .or_else(|| {
+            if is("css") {
+                let rest = bytes.strip_prefix(b"@charset \"")?;
+                let end = rest.iter().take(64).position(|&c| c == b'"')?;
+                Encoding::from_label(std::str::from_utf8(&rest[..end]).ok()?)
+            } else if ["script", "json", "text/plain"].iter().any(|k| is(k)) {
+                // Num script, `charset=` é uma string qualquer.
+                None
+            } else {
+                encoding::declared(bytes)
+            }
+        })
+        .or(page)
+        .unwrap_or_else(|| encoding::guess(bytes));
+    (e.decode(bytes), e)
 }
 
 enum SheetSource {
@@ -1871,6 +1929,7 @@ enum SheetSource {
 fn collect_stylesheets(
     doc: &Document,
     base: &str,
+    encoding: &'static Encoding,
     loader: &dyn ResourceLoader,
     blocked: &HashSet<NodeId>,
 ) -> Vec<Stylesheet> {
@@ -1936,7 +1995,7 @@ fn collect_stylesheets(
         if !res.ok() {
             return None;
         }
-        Some(decode_text(&res.body, &res.content_type()))
+        Some(decode_in(&res.body, &res.content_type(), Some(encoding)).0)
     };
 
     // Busca as externas (e o que cada folha importa) em paralelo,
@@ -2365,6 +2424,7 @@ mod tests {
             referrer: None,
             target_px: None,
             lazy: false,
+            initiator: "img",
         });
         let mut parts: Vec<Vec<String>> = Vec::new();
         fetch_images_in_parts(&reqs, &L, None, &mut |p, _| {

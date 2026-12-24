@@ -200,6 +200,7 @@ impl Fx {
                 }
             }
         }
+        self.add(u64::from(g.repeating));
         for (c, p) in &g.stops {
             c.hash(self);
             self.f(*p);

@@ -204,7 +204,8 @@ pub(super) fn paint_containers(
         let (dx, dy) = if b.fixed { (0.0, 0.0) } else { scroll };
         let dev = |r: Rect| Rect::new(r.x * s - dx, r.y * s - dy, r.w * s, r.h * s);
         outline(c, dev(b.border_box), 1.5 * s, ink);
-        match (container_kind(p, n), rush_layout::probe::grid_lines(n)) {
+        let lines = p.live.as_ref().and_then(|l| l.tree.grids.get(&n));
+        match (container_kind(p, n), lines) {
             (Some("grid"), Some(lines)) => {
                 let cb = b.content_box;
                 for (k, &(x, w)) in lines.cols.iter().enumerate() {

@@ -80,6 +80,9 @@ pub struct Styles {
     /// O layout registra a caixa de todos os elementos, não só a dos marcados
     /// com [`ComputedStyle::anchor`].
     pub all_boxes: bool,
+    /// Nós de texto que mostram um trecho de outro (a primeira letra e o
+    /// resto): o nó do documento e o byte em que o trecho começa.
+    pub excerpts: rush_dom::NodeMap<(NodeId, u32)>,
 }
 
 impl Styles {
@@ -486,6 +489,7 @@ fn never_applies(sel: &Selector) -> bool {
             None | Some(
                 PseudoElement::Before
                     | PseudoElement::After
+                    | PseudoElement::FirstLetter
                     | PseudoElement::Marker
                     | PseudoElement::Placeholder
                     | PseudoElement::Selection
@@ -1319,6 +1323,32 @@ pub(crate) fn static_match(doc: &Document, c: &Compound, id: NodeId) -> bool {
     })
 }
 
+/// O seletor inteiro casa com `el`, com cada composto pela parte fixa dele
+/// ([`static_match`])? É quem a regra pode alcançar em algum estado.
+pub(crate) fn static_selector(doc: &Document, sel: &Selector, el: NodeId) -> bool {
+    fn from(doc: &Document, sel: &Selector, idx: usize, el: NodeId) -> bool {
+        if !static_match(doc, &sel.compounds[idx], el) {
+            return false;
+        }
+        let Some(k) = idx.checked_sub(1) else {
+            return true;
+        };
+        let up = |n| climb(doc, n, &sel.compounds[k]);
+        let prev = |n| doc.prev_element_sibling(n);
+        match sel.combinators[k] {
+            Combinator::Child => up(el).is_some_and(|p| from(doc, sel, k, p)),
+            Combinator::NextSibling => prev(el).is_some_and(|p| from(doc, sel, k, p)),
+            Combinator::Descendant => {
+                std::iter::successors(up(el), |&n| up(n)).any(|p| from(doc, sel, k, p))
+            }
+            Combinator::SubsequentSibling => {
+                std::iter::successors(prev(el), |&n| prev(n)).any(|p| from(doc, sel, k, p))
+            }
+        }
+    }
+    from(doc, sel, sel.compounds.len() - 1, el)
+}
+
 // ----------------------------------------------------------------- cascade
 
 /// Propriedades personalizadas em vigor num elemento: as que ele declara
@@ -2013,6 +2043,7 @@ impl<'a> Cascade<'a> {
                     pe,
                     PseudoElement::Before
                         | PseudoElement::After
+                        | PseudoElement::FirstLetter
                         | PseudoElement::Marker
                         | PseudoElement::Placeholder
                         | PseudoElement::Selection
@@ -2422,6 +2453,7 @@ impl<'a> Cascade<'a> {
         for pe in [
             PseudoElement::Before,
             PseudoElement::After,
+            PseudoElement::FirstLetter,
             PseudoElement::Marker,
             PseudoElement::Placeholder,
             PseudoElement::Selection,
@@ -2446,6 +2478,7 @@ impl<'a> Cascade<'a> {
                 PseudoElement::Before | PseudoElement::After => {
                     list.iter().any(|d| &*d.4.name == "content")
                 }
+                PseudoElement::FirstLetter => holds_first_letter(host),
                 PseudoElement::Marker => host.display == Display::ListItem,
                 PseudoElement::Placeholder => matches!(&*el.tag, "input" | "textarea"),
                 PseudoElement::SpinButton
@@ -2474,6 +2507,11 @@ impl<'a> Cascade<'a> {
             };
             let mut ps = ComputedStyle::inherit_from(host);
             self.cascade_decls(&mut ps, id, &list, &scope, root_font, Some(host));
+            if pe == PseudoElement::FirstLetter {
+                // Só `float` o tira da linha (css-pseudo-4, 2.2).
+                ps.display = Display::Inline;
+                ps.position = Position::Static;
+            }
             if pe == PseudoElement::Backdrop {
                 if !ps.is_out_of_flow() {
                     ps.position = Position::Fixed;
@@ -2495,6 +2533,7 @@ impl<'a> Cascade<'a> {
             let slot = match pe {
                 PseudoElement::Before => &mut out.before,
                 PseudoElement::After => &mut out.after,
+                PseudoElement::FirstLetter => &mut out.first_letter,
                 PseudoElement::Marker => &mut out.marker,
                 PseudoElement::Placeholder => &mut out.placeholder,
                 PseudoElement::SpinButton => &mut out.spin_button,
@@ -2510,6 +2549,14 @@ impl<'a> Cascade<'a> {
         decls.clear();
         any.then(|| Arc::new(out))
     }
+}
+
+/// `::first-letter` só existe em contêineres de bloco.
+fn holds_first_letter(s: &ComputedStyle) -> bool {
+    matches!(
+        s.display,
+        Display::Block | Display::ListItem | Display::InlineBlock | Display::TableCell
+    )
 }
 
 /// Ordem de entrada na camada de cima (`popover` aberto, `showModal()`, tela
@@ -2577,6 +2624,7 @@ pub fn compute_styles_memo(
     let _has = HasMemo::open();
     let cascade = Cascade::new(doc, author, ctx);
     let mut styles = Styles {
+        excerpts: Default::default(),
         map: vec![u32::MAX; doc.len()],
         table: Vec::new(),
         all_boxes: false,
@@ -3336,6 +3384,8 @@ fn is_inherited(name: &str) -> bool {
             | "white-space"
             | "white-space-collapse"
             | "letter-spacing"
+            | "word-spacing"
+            | "text-underline-offset"
             | "visibility"
             | "list-style"
             | "list-style-type"
@@ -3374,6 +3424,7 @@ fn copy_all(s: &mut ComputedStyle, k: &str, parent: Option<&ComputedStyle>) {
             anchor: false,
             will_animate: false,
             anim_contains: false,
+            anim_stacks: false,
             paint_tag: 0,
             tag_node: 0,
             pseudo: None,
@@ -3531,7 +3582,12 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "min-width" => s.min_width = src.min_width,
         "min-height" => s.min_height = src.min_height,
         "max-height" => s.max_height = src.max_height,
-        "text-decoration" | "text-decoration-line" => s.decoration = src.decoration,
+        "text-decoration" | "text-decoration-line" => {
+            s.decoration = (src.decoration & DECO_LINES) | (s.decoration & DECORATED);
+            if name == "text-decoration" && s.ext().deco != src.ext().deco {
+                s.ext_mut().deco = src.ext().deco;
+            }
+        }
         "vertical-align" => s.valign = src.valign,
         "font" => {
             s.font_size = src.font_size;
@@ -3574,11 +3630,14 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "overflow" => {
             s.overflow = src.overflow;
             s.overflow_scroll = src.overflow_scroll;
+            let clip = HINT_CLIP[0] | HINT_CLIP[1];
+            ext::set_hints(s, clip, src.ext().hints & clip);
         }
         "overflow-x" | "overflow-y" => {
             let i = usize::from(name.ends_with('y'));
             s.overflow[i] = src.overflow[i];
             s.overflow_scroll[i] = src.overflow_scroll[i];
+            ext::set_hints(s, HINT_CLIP[i], src.ext().hints & HINT_CLIP[i]);
         }
         "object-fit" => s.object_fit = src.object_fit,
         "aspect-ratio" => s.aspect_ratio = src.aspect_ratio,
@@ -3635,9 +3694,13 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "gap" | "grid-gap" => {
             s.row_gap = src.row_gap;
             s.col_gap = src.col_gap;
+            s.row_gap_normal = src.row_gap_normal;
             s.col_gap_normal = src.col_gap_normal;
         }
-        "row-gap" | "grid-row-gap" => s.row_gap = src.row_gap,
+        "row-gap" | "grid-row-gap" => {
+            s.row_gap = src.row_gap;
+            s.row_gap_normal = src.row_gap_normal;
+        }
         "column-gap" | "grid-column-gap" => {
             s.col_gap = src.col_gap;
             s.col_gap_normal = src.col_gap_normal;

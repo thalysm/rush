@@ -711,11 +711,12 @@ fn draw_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let y = num_arg(rt, args, 4)? as f32;
     let max_w = opt_num(rt, arg(args, 5))?.map(|v| v as f32);
     with(|s| {
+        let fonts = crate::geom::measurer(s);
         let ctx = &mut ensure_ctx(s, id).ctx;
         if stroke {
-            ctx.stroke_text(&text, x, y, max_w, None);
+            ctx.stroke_text(&text, x, y, max_w, Some(&*fonts));
         } else {
-            ctx.fill_text(&text, x, y, max_w, None);
+            ctx.fill_text(&text, x, y, max_w, Some(&*fonts));
         }
     });
     Ok(Value::Undefined)
@@ -724,7 +725,10 @@ fn draw_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 fn measure_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = node_arg(rt, args, 0)?;
     let text = str_arg(rt, args, 1)?;
-    let tm = with(|s| ensure_ctx(s, id).ctx.measure_text(&text, None));
+    let tm = with(|s| {
+        let fonts = crate::geom::measurer(s);
+        ensure_ctx(s, id).ctx.measure_text(&text, Some(&*fonts))
+    });
     let vals = [
         tm.width,
         tm.actual_left,

@@ -347,6 +347,40 @@ pub(crate) enum Task {
     Frame(NodeId),
 }
 
+/// Marca na fila de tarefas: um timer só passa na frente do que chegou
+/// depois do prazo dele. Sem isso, numa página ocupada, o `setTimeout` que
+/// aborta um pedido demorado rodava com a resposta já na fila.
+#[derive(Default)]
+pub(crate) struct Served {
+    /// Tudo o que chegou antes disto já rodou.
+    pub until: f64,
+    /// Tarefas que faltam para a fila chegar a `next`.
+    left: usize,
+    next: f64,
+}
+
+impl Served {
+    /// As `len` tarefas da fila chegaram antes de `now`.
+    pub fn mark(&mut self, len: usize, now: f64) {
+        if self.left == 0 {
+            (self.left, self.next) = (len, now);
+            self.settle();
+        }
+    }
+
+    /// Uma tarefa saiu da fila e rodou.
+    pub fn ran(&mut self) {
+        self.left = self.left.saturating_sub(1);
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        if self.left == 0 {
+            self.until = self.next;
+        }
+    }
+}
+
 impl Task {
     /// `load` ou `error` de um elemento.
     pub fn is_load(&self) -> bool {
@@ -568,6 +602,9 @@ pub struct BoxRect {
     pub fixed: bool,
 }
 
+/// [`rush_layout::LayoutTree::spills`], por elemento.
+pub(crate) type Spills = rush_dom::NodeMap<rush_gfx::Rect>;
+
 /// Rolagem própria de uma caixa (`overflow: auto/scroll`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BoxScroll {
@@ -600,6 +637,9 @@ pub(crate) struct State {
     pub script_nonce: String,
     /// `document.write` em curso: o que entra conta como vindo do HTML.
     pub writing: bool,
+    pub(crate) fonts: crate::fontset::FontSet,
+    /// Pedidos terminados que o JS ainda não viu (`performance`).
+    pub(crate) timings: Vec<rush_engine::FetchTiming>,
     /// Objeto JS de cada nó (identidade: o mesmo objeto sempre).
     pub wrappers: Vec<Option<Root>>,
     /// Nós com objeto JS que estão destacados (candidatos a coleta).
@@ -629,6 +669,8 @@ pub(crate) struct State {
     /// página em uso): depois de uma, espera um múltiplo da pausa dela.
     pub(crate) next_detached_gc: Instant,
     pub tasks: VecDeque<Task>,
+    /// Até que hora (do `performance`) a fila já foi atendida.
+    pub(crate) served: Served,
     pub timers: Timers,
     pub raf: Vec<(u32, Root)>,
     pub raf_next: u32,
@@ -681,6 +723,11 @@ pub(crate) struct State {
     pub scroll_request: Option<(f32, f32)>,
     /// Caixas com rolagem própria (`overflow: auto/scroll`), do último layout.
     pub box_scrolls: rush_dom::NodeMap<BoxScroll>,
+    /// Os elementos `sticky` do layout das caixas.
+    pub stuck: std::cell::RefCell<crate::geom::StuckAt>,
+    pub spills: Spills,
+    pub grids: rush_layout::Grids,
+    pub motion: crate::motion::Motion,
     /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
     pub box_scroll_requests: rush_dom::NodeMap<[f32; 2]>,
     /// Caixas que rolaram e ainda não receberam o evento `scroll`.
@@ -923,6 +970,8 @@ impl State {
             reported: HashSet::new(),
             script_nonce: String::new(),
             writing: false,
+            timings: Vec::new(),
+            fonts: Default::default(),
             wrappers: Vec::new(),
             detached_wrapped: 0,
             protos: Vec::new(),
@@ -940,6 +989,7 @@ impl State {
             removed_since_gc: 0,
             next_detached_gc: Instant::now(),
             tasks: VecDeque::new(),
+            served: Served::default(),
             timers: Timers::default(),
             raf: Vec::new(),
             raf_next: 1,
@@ -973,6 +1023,10 @@ impl State {
             scroll: (0.0, 0.0),
             scroll_request: None,
             box_scrolls: rush_dom::NodeMap::default(),
+            stuck: Default::default(),
+            spills: Default::default(),
+            grids: Default::default(),
+            motion: Default::default(),
             box_scroll_requests: rush_dom::NodeMap::default(),
             box_scrolled: Vec::new(),
             dark: false,
@@ -1157,6 +1211,20 @@ impl State {
             .and_then(|h| crate::url::resolve(&href, h))
             .filter(|u| self.policy.allows_base(u))
             .unwrap_or(href)
+    }
+
+    /// O endereço de um atributo da página, como a navegação o lê. Procura o
+    /// `<base>` só no `<head>`: roteadores leem `a.href` de cada link.
+    pub fn link(&self, href: &str) -> Option<Url> {
+        let head = self.doc.find_element("head");
+        let base = head
+            .into_iter()
+            .flat_map(|h| self.doc.children(h))
+            .filter(|&n| self.doc.is_tag(n, "base"))
+            .find_map(|n| self.doc.element(n)?.attr("href"))
+            .and_then(|h| self.url.join(h));
+        let href = self.net.encoding.encode_query(href);
+        base.as_ref().unwrap_or(&self.url).join(&href)
     }
 
     /// Pede um recurso do documento (script, folha) à rede; a resposta volta

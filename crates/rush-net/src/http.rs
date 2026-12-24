@@ -17,8 +17,9 @@
 //!
 //! Repetição: um pedido idempotente que falhou sem receber nenhum byte (a
 //! conexão reaproveitada estava morta, o servidor fechou, o fluxo HTTP/2
-//! foi recusado, ou ficou parado além do prazo de "parado") é repetido
-//! numa conexão nova, até 2 vezes, dentro do prazo total. Um fluxo HTTP/2
+//! foi recusado) é repetido numa conexão nova, até 2 vezes, dentro do prazo
+//! total. Conta como morta a conexão reaproveitada que fica em silêncio; numa
+//! nova o silêncio é do servidor, que só é lento. Um fluxo HTTP/2
 //! recusado (`REFUSED_STREAM`, GOAWAY) é repetido qualquer que seja o
 //! método: o servidor garante que não o processou.
 //!
@@ -53,6 +54,8 @@ const IDLE_MAX: Duration = Duration::from_secs(90);
 const H2_IDLE_MAX: Duration = Duration::from_secs(120);
 /// Tentativas de um pedido (a primeira e até duas repetições).
 const ATTEMPTS: usize = 3;
+/// Quanto se espera por uma conexão nova (DNS, TCP e TLS).
+const DIAL_MAX: Duration = Duration::from_secs(30);
 
 /// Maior corpo juntado na memória (respostas gigantes). Quem recebe em
 /// pedaços ([`crate::BodySink`]) decide o próprio teto: um download não tem.
@@ -82,11 +85,16 @@ fn is_stall(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<Stalled>())
 }
 
-/// Prazos de um pedido: o total e o de "parado" (sem bytes por N s).
+/// Prazos de um pedido: o total até o cabeçalho da resposta e o de "parado"
+/// (sem bytes por N s). O corpo só tem o segundo ([`Clock::body`]): um
+/// arquivo que vem devagar numa rede ruim não se perde no meio.
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     pub deadline: Instant,
     pub stall: Duration,
+    /// O silêncio que faz desistir de uma conexão reaproveitada, que pode
+    /// estar morta: o pedido vai por uma nova, e essa tem o prazo inteiro.
+    pub probe: Duration,
     total: Duration,
 }
 
@@ -95,7 +103,25 @@ impl Clock {
         Clock {
             deadline: Instant::now() + total,
             stall: stall.min(total),
+            probe: stall.min(total),
             total,
+        }
+    }
+
+    pub fn with_probe(self, probe: Duration) -> Clock {
+        Clock {
+            probe: probe.min(self.stall),
+            ..self
+        }
+    }
+
+    /// Os do corpo: enquanto os bytes chegam, não há prazo total.
+    pub fn body(self) -> Clock {
+        let long = Duration::from_secs(30 * 24 * 3600);
+        Clock {
+            deadline: Instant::now() + long,
+            total: long,
+            ..self
         }
     }
 
@@ -520,7 +546,9 @@ fn definitive(e: &io::Error) -> bool {
 impl Fail {
     /// Não deu para abrir a conexão: nada foi enviado.
     fn dial(e: io::Error) -> Fail {
-        let nothing = !definitive(&e);
+        // Uma conexão que não se abriu em [`DIAL_MAX`] também não se abre logo
+        // depois (o sistema já insistiu).
+        let nothing = !definitive(&e) && e.kind() != io::ErrorKind::TimedOut;
         Fail::io(e, nothing)
     }
 
@@ -625,6 +653,10 @@ pub struct Transport {
     pub log: bool,
 }
 
+fn idempotent(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE")
+}
+
 impl Transport {
     pub fn new(proxy: ProxyConfig, log: bool) -> Transport {
         Transport {
@@ -647,7 +679,7 @@ impl Transport {
     /// Envia um salto, repetindo numa conexão nova o que falhou sem
     /// resposta (ver o comentário do módulo).
     pub fn send(&self, hop: &Hop) -> Result<Raw, String> {
-        let idempotent = matches!(hop.method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE");
+        let idempotent = idempotent(hop.method);
         let mut fresh = false;
         let mut force_h1 = false;
         let mut retries = 0;
@@ -857,9 +889,16 @@ impl Transport {
         ) {
             return Err(Fail::io(e, true));
         }
-        let (head, framing) = conn
-            .read_head(&hop.clock, hop.method)
-            .map_err(Fail::from_recv)?;
+        // Numa conexão nova, silêncio é um servidor lento: repetir o pedido
+        // só o atrasaria mais.
+        let mut clock = hop.clock;
+        if reused && idempotent(hop.method) {
+            clock.stall = clock.probe;
+        }
+        let (head, framing) = conn.read_head(&clock, hop.method).map_err(|mut e| {
+            e.nothing &= reused || e.err.kind() != io::ErrorKind::TimedOut;
+            Fail::from_recv(e)
+        })?;
         let keep = h1::keep_alive(&head, framing);
         let pool = self.pool.clone();
         let k = key.clone();
@@ -867,7 +906,7 @@ impl Transport {
             conn,
             framing,
             keep,
-            hop.clock,
+            hop.clock.body(),
             Box::new(move |c| pool.put(&k, c)),
         );
         let empty = framing == Framing::Empty;
@@ -944,6 +983,10 @@ impl Transport {
             };
             headers.push(("priority".into(), v));
         }
+        let mut clock = hop.clock;
+        if !(reused && idempotent(hop.method)) {
+            clock.probe = clock.stall;
+        }
         let (head, body): (Head, H2Body) = c
             .request(
                 hop.method,
@@ -952,7 +995,7 @@ impl Transport {
                 &path_of(url),
                 &headers,
                 hop.body,
-                &hop.clock,
+                &clock,
             )
             .map_err(Fail::from_recv)?;
         Ok(self.finish(
@@ -978,7 +1021,8 @@ impl Transport {
         let port = url.port_or_known_default().unwrap_or(0);
         // Resolve antes: outra conexão HTTP/2 talvez sirva (mesmo IP).
         if proxy.is_none() && offer_h2 && https {
-            let _ = self.dns.lookup(host, hop.clock.deadline);
+            let until = hop.clock.deadline.min(Instant::now() + DIAL_MAX);
+            let _ = self.dns.lookup(host, until);
             let key = Self::key_of(url, None);
             if let Some(c) = self.h2_for(&key, url, false) {
                 return Ok(Dialed::H2(c));
@@ -991,7 +1035,7 @@ impl Transport {
                 port,
                 offer_h2: offer_h2 && https,
                 proxy,
-                deadline: hop.clock.deadline,
+                deadline: hop.clock.deadline.min(Instant::now() + DIAL_MAX),
             },
             &self.dns,
         )

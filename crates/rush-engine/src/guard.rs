@@ -9,8 +9,8 @@ use rush_csp::{Asker, Inline, Kind, Policy, Referrer};
 use rush_dom::{Document, ElementData, NodeId};
 
 use crate::{
-    BodySink, Destination, Request, Resource, ResourceLoader, Response, SocketEvent, SocketHandle,
-    SocketRequest,
+    BodySink, Destination, FetchTiming, Request, Resource, ResourceLoader, Response, SocketEvent,
+    SocketHandle, SocketRequest,
 };
 
 const REFUSED: &str = "a política de segurança (CSP) da página não deixa buscar isto";
@@ -142,6 +142,10 @@ impl ResourceLoader for Guarded {
             return Err(REFUSED.into());
         }
         r
+    }
+
+    fn take_timings(&self) -> Vec<FetchTiming> {
+        self.inner.take_timings()
     }
 
     fn document_cookie(&self, url: &str) -> Option<String> {
@@ -356,6 +360,43 @@ mod tests {
         };
         assert_eq!(g.open_socket(&ws, Box::new(|_| {})).err().unwrap(), REFUSED);
         assert!(!g.rules().take_violations().is_empty());
+    }
+
+    /// As fontes e os desenhos de outro arquivo (`<use>`): pedidos à rede,
+    /// `data:` e `blob:`.
+    #[test]
+    fn fonts_and_sprites_follow_the_policy() {
+        use crate::{fetch_fonts, fetch_sprites, FontRequest, SpriteRequest};
+        let given = format!("{}1/1", crate::blob::FONT_BYTES);
+        for url in ["blob:https://a.test/f", &given] {
+            crate::blob::put(url, b"nada".to_vec(), "");
+        }
+        let seen = |rules: &str| {
+            let g = guard(rules);
+            for url in [
+                "https://b.test/f.woff2",
+                "data:font/woff2,nada",
+                "blob:https://a.test/f",
+                &given,
+            ] {
+                let css = format!("@font-face{{font-family:F;src:url({url})}}");
+                let face = rush_css::parse_stylesheet(&css).font_faces.remove(0);
+                let req = FontRequest::new(&face, "https://a.test/").unwrap();
+                fetch_fonts(&[req], &*g);
+            }
+            let sprite = SpriteRequest {
+                file: "i.svg".into(),
+                url: "https://a.test/i.svg".into(),
+                referrer: "https://a.test/".into(),
+            };
+            fetch_sprites(&[sprite], &*g, &mut |_, _| {});
+            let v = g.rules().take_violations();
+            v.into_iter().map(|v| v.directive).collect::<Vec<_>>()
+        };
+        let font = "font-src";
+        assert_eq!(seen("default-src 'none'"), [font, font, font, "img-src"]);
+        assert!(seen("font-src https://b.test data: blob:; img-src 'self'").is_empty());
+        assert_eq!(seen("font-src data:; img-src *"), [font, font]);
     }
 
     #[test]

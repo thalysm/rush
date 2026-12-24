@@ -38,17 +38,19 @@ mod dom;
 mod edit;
 mod embedder;
 mod eme;
-mod encoding;
 mod fields;
+mod fontset;
 pub mod frames;
 mod geom;
 mod icu;
 pub mod idna;
 mod imgs;
 mod importmap;
+mod intersect;
 mod keyfmt;
 mod mo;
 mod modules;
+mod motion;
 mod mse;
 mod net;
 mod nodes;
@@ -88,6 +90,7 @@ pub use ctxmenu::EditCmd;
 pub use dialogs::DialogPort;
 pub use dom::is_contenteditable;
 pub use fields::PickerAsk;
+pub use fontset::FontWork;
 pub use icu::{set_local_zone, system_zone_name};
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{DialogKind, PVal, PermissionKind, PermissionState};
@@ -335,6 +338,7 @@ impl WarmRuntime {
         page.doc.scripted = true;
         let base = page.sheets.len();
         let blocked = std::mem::take(&mut page.blocked);
+        let page_encoding = page.encoding;
         let s = w.st_mut();
         s.denied = blocked;
         debug_assert_eq!(s.doc.len(), 1, "o prelúdio criou nós no documento vazio");
@@ -343,6 +347,7 @@ impl WarmRuntime {
         s.boxes = None;
         w.enter(page);
         with(|s| {
+            s.net.encoding = page_encoding;
             sheets::init(s, base);
             scripts::discover(s);
             s.parser_script_count = s.scripts.len();
@@ -552,23 +557,45 @@ impl WebRuntime {
     /// Roda tarefas prontas (scripts, respostas, eventos) até esvaziar a
     /// fila ou passar `budget`. Devolve quantas rodaram.
     pub fn run_tasks(&mut self, page: &mut Page, budget: Duration) -> usize {
-        self.poll_network();
         let t0 = std::time::Instant::now();
+        self.run_tasks_while(page, || t0.elapsed() <= budget)
+    }
+
+    /// Como [`WebRuntime::run_tasks`], perguntando a `more` depois de cada
+    /// tarefa se dá para rodar outra.
+    pub fn run_tasks_while(&mut self, page: &mut Page, more: impl Fn() -> bool) -> usize {
+        // O que chegar durante um script daqui para baixo ainda não está na
+        // fila: ela só responde pelo que veio antes desta hora.
+        let seen = self.st().now();
+        self.poll_network();
         self.inside(page, |rt| {
             crate::worker::poll(rt);
             crate::platform::poll(rt);
             let mut n = 0;
+            if with(|s| std::mem::take(&mut s.fonts.news)) {
+                dom::call_hook(rt, "fontsChanged", &[]);
+            }
             if with(|s| std::mem::take(&mut s.after_layout_pending)) {
                 dom::call_hook(rt, "afterLayout", &[]);
             }
+            let timed = with(|s| {
+                let fresh = s.loader.take_timings();
+                s.timings.extend(fresh);
+                !s.timings.is_empty()
+            });
+            if timed {
+                dom::call_hook(rt, "resourceTimings", &[]);
+            }
             scripts::pump(rt);
             checkpoint(rt);
+            with(|s| s.served.mark(s.tasks.len(), seen));
             while let Some(task) = with(|s| s.tasks.pop_front()) {
                 run_task(rt, task);
                 checkpoint(rt);
                 scripts::pump(rt);
+                with(|s| s.served.ran());
                 n += 1;
-                if t0.elapsed() > budget {
+                if !more() {
                     break;
                 }
             }
@@ -580,7 +607,8 @@ impl WebRuntime {
         })
     }
 
-    /// Roda os timers vencidos (cada um como tarefa). Devolve quantos.
+    /// Roda os timers vencidos (cada um como tarefa). Devolve quantos. Com
+    /// tarefas na fila, só os que venceram antes de elas chegarem.
     pub fn run_timers(&mut self, page: &mut Page) -> usize {
         let has_playing_media = self
             .st()
@@ -590,9 +618,16 @@ impl WebRuntime {
         if self.st().timers.heap.is_empty() && !has_playing_media {
             return 0;
         }
+        self.poll_network();
         self.inside(page, |rt| {
             with(dom::media_tick);
-            let now_us = with(|s| (s.now() * 1000.0) as u64);
+            let now_us = with(|s| {
+                let until = match s.tasks.is_empty() {
+                    true => s.now(),
+                    false => s.served.until,
+                };
+                (until * 1000.0) as u64
+            });
             let mut fired = 0;
             while fired < 1000 {
                 let next = with(|s| {
@@ -657,15 +692,20 @@ impl WebRuntime {
     /// houver tempo). No máximo um a cada [`FRAME_MS`] do relógio da página.
     pub fn run_animation_frame(&mut self, page: &mut Page) {
         let s = self.st();
-        if s.raf.is_empty() && s.idle.is_empty() {
+        let now = s.now();
+        let moves = s.motion.wake(now).is_some_and(|t| t <= now);
+        if s.raf.is_empty() && s.idle.is_empty() && !moves {
             return;
         }
-        let now = s.now();
         if now - s.last_frame < s.frame_ms - 0.5 {
             return;
         }
         self.st_mut().last_frame = now;
         self.inside(page, |rt| {
+            if moves {
+                motion::step(rt);
+                checkpoint(rt);
+            }
             let (cbs, now) = with(|s| {
                 s.stats.frames += 1;
                 (std::mem::take(&mut s.raf), s.now())
@@ -704,7 +744,8 @@ impl WebRuntime {
     /// Há `requestAnimationFrame` esperando quadro (ver
     /// [`WebRuntime::next_wake_time`] para quando).
     pub fn wants_frame(&self) -> bool {
-        !self.st().raf.is_empty() || !self.st().idle.is_empty()
+        let s = self.st();
+        !s.raf.is_empty() || !s.idle.is_empty() || s.motion.gliding()
     }
 
     /// Quando há trabalho (relógio da página, ms): já (`now`) se há
@@ -712,7 +753,12 @@ impl WebRuntime {
     pub fn next_wake_time(&self) -> Option<f64> {
         let s = self.st();
         let now = s.now();
-        if !s.tasks.is_empty() || !s.box_scrolled.is_empty() || s.platform.has_work() {
+        if !s.tasks.is_empty()
+            || !s.box_scrolled.is_empty()
+            || s.after_layout_pending
+            || s.fonts.news
+            || s.platform.has_work()
+        {
             return Some(now);
         }
         let mut t: Option<f64> = s
@@ -722,9 +768,12 @@ impl WebRuntime {
             .filter(|k| s.timers.map.contains_key(&k.0 .2))
             .map(|k| k.0 .0 as f64 / 1000.0)
             .reduce(f64::min);
+        let frame = now.max(s.last_frame + s.frame_ms - 0.5);
         if !s.raf.is_empty() || !s.idle.is_empty() {
-            let frame = now.max(s.last_frame + s.frame_ms - 0.5);
             t = Some(t.map_or(frame, |x| x.min(frame)));
+        }
+        if let Some(m) = s.motion.wake(frame) {
+            t = Some(t.map_or(m, |x| x.min(m)));
         }
         for m in s.media.values() {
             if !m.paused && !m.has_external_engine {
@@ -800,9 +849,17 @@ impl WebRuntime {
         s.rendered_sheets_gen = s.sheets_gen;
     }
 
+    /// Os elementos presos na rolagem do layout dado a [`WebRuntime::set_boxes`].
+    pub fn set_stuck(&mut self, stuck: rush_layout::sticky::Stuck) {
+        self.st_mut().stuck = std::cell::RefCell::new(stuck.into());
+    }
+
     /// A árvore que está na tela, para saber onde cai o cursor de quem edita.
     pub fn set_texts(&mut self, page: &Page, tree: &LayoutTree) {
-        edit::note_tree(self.st_mut(), page.doc.epoch(), tree);
+        let s = self.st_mut();
+        s.spills = tree.spills.iter().copied().collect();
+        s.grids = tree.grids.clone();
+        edit::note_tree(s, page.doc.epoch(), tree);
     }
 
     /// Chegaram fontes ou imagens: o layout síncrono guardado não vale mais.
@@ -814,6 +871,27 @@ impl WebRuntime {
     /// chegada das imagens `keys`.
     pub fn images_arrived(&mut self, page: &Page, keys: &std::collections::HashSet<String>) {
         geom::images_arrived(self.st_mut(), &page.doc, keys);
+    }
+
+    /// O embutidor começou a buscar as fontes `keys`
+    /// ([`rush_engine::FontRequest::key`]).
+    pub fn fonts_loading(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.st_mut().fonts.loading(keys);
+    }
+
+    /// Terminou a busca de fontes: a chave de cada uma e se ela serviu.
+    pub fn fonts_settled(&mut self, list: impl IntoIterator<Item = (String, bool)>) {
+        self.st_mut().fonts.settled(list);
+    }
+
+    /// O que os scripts pediram a `document.fonts` desde a última pergunta.
+    pub fn take_font_work(&mut self, page: &mut Page) -> FontWork {
+        let f = &mut self.st_mut().fonts;
+        let work = f.take_work();
+        if work.changed {
+            page.script_faces = f.script_faces();
+        }
+        work
     }
 
     /// O embutidor terminou de buscar estas imagens: a chave e o tamanho
@@ -982,6 +1060,10 @@ impl WebRuntime {
         {
             let s = self.st_mut();
             s.boxes = Some((epoch, boxes));
+            let stuck = rush_layout::sticky::Stuck::new(&page.doc, &tree.sticky);
+            s.stuck = std::cell::RefCell::new(stuck.into());
+            s.spills = tree.spills.iter().copied().collect();
+            s.grids = tree.grids.clone();
             geom::set_box_scrolls(s, &tree.scrolls);
             s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;
@@ -1089,6 +1171,11 @@ impl WebRuntime {
         }
         self.st_mut().scroll = (x, y);
         self.inside(page, |rt| {
+            with(|s| {
+                if let Some(root) = s.doc.document_element() {
+                    motion::note(s, root);
+                }
+            });
             dom::call_hook(rt, "scrolled", &[]);
             checkpoint(rt);
         });
@@ -1102,6 +1189,7 @@ impl WebRuntime {
         }
         self.inside(page, |rt| {
             for n in nodes {
+                with(|s| motion::note(s, n));
                 let t = wrap::wrap(rt, n);
                 dom::call_hook(rt, "boxScrolled", &[t]);
             }
@@ -1207,7 +1295,7 @@ impl WebRuntime {
                     bubbles,
                 );
             };
-            with(|s| s.pointer.moved(x, y));
+            let moved = with(|s| s.pointer.moved(x, y) || s.tapping);
             pointer::settle(rt, x, y, mods);
             let target = with(|s| pointer::held(s)).unwrap_or(hit);
             let prev = with(|s| s.hover.replace(target));
@@ -1234,9 +1322,11 @@ impl WebRuntime {
                 }
                 with(|s| s.pointer.related = None);
             }
-            ev(rt, "PointerEvent", target, "pointermove", true);
-            if !with(|s| s.pointer.muted) {
-                ev(rt, "MouseEvent", target, "mousemove", true);
+            if moved {
+                ev(rt, "PointerEvent", target, "pointermove", true);
+                if !with(|s| s.pointer.muted) {
+                    ev(rt, "MouseEvent", target, "mousemove", true);
+                }
             }
             checkpoint(rt);
             scripts::pump(rt);
@@ -1682,7 +1772,9 @@ impl WebRuntime {
     /// Rola até o `#fragmento` do endereço (documento que acabou de abrir).
     /// `false` se o elemento ainda não existe.
     pub fn to_fragment(&mut self, page: &mut Page) -> bool {
-        self.inside(page, |_| with(geom::to_fragment))
+        self.inside(page, |_| {
+            with(|s| geom::to_fragment(s, motion::Behavior::Instant))
+        })
     }
 
     /// URL atual do documento.
@@ -2476,15 +2568,24 @@ pub(crate) fn hit_tests_in(
     let Some((_, boxes)) = s.boxes.as_ref() else {
         return Vec::new();
     };
-    let to_hit = |b: &BoxRect| rush_style::hit::HitBox {
-        rect: rush_gfx::Rect::new(b.x, b.y, b.w, b.h),
-        fixed: b.fixed,
+    let stuck = geom::stuck_now(s);
+    let rolled = geom::rolled_unlaid(s);
+    let to_hit = |n: NodeId, b: &BoxRect| {
+        let [mut dx, mut dy] = stuck.shift(n, b.fixed);
+        if rolled {
+            let [x, y] = geom::unlaid_scroll(s, n);
+            (dx, dy) = (dx - x, dy - y);
+        }
+        rush_style::hit::HitBox {
+            rect: rush_gfx::Rect::new(b.x + dx, b.y + dy, b.w, b.h),
+            fixed: b.fixed,
+        }
     };
     rush_style::hit::hits_at(
         doc,
         styles,
-        &mut boxes.iter().map(|(&n, b)| (n, to_hit(b))),
-        &|n| boxes.get(&n).map(to_hit),
+        &mut boxes.iter().map(|(&n, b)| (n, to_hit(n, b))),
+        &|n| boxes.get(&n).map(|b| to_hit(n, b)),
         (x, y),
         s.scroll,
     )
@@ -2770,8 +2871,7 @@ fn media_controls_for_node(
         _ => return None,
     };
     e.attr("controls")?;
-    let (_, boxes) = s.boxes.as_ref()?;
-    let b = boxes.get(&id)?;
+    let b = geom::rect_in(s, id)?;
     let px = if b.fixed { x } else { x + s.scroll.0 };
     let py = if b.fixed { y } else { y + s.scroll.1 };
     let rect = rush_gfx::Rect::new(b.x, b.y, b.w, b.h);
@@ -2853,10 +2953,7 @@ fn handle_media_control_click(id: NodeId, x: f32, y: f32) -> bool {
 
 fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) {
     let changed = with(|s| {
-        let Some((_, boxes)) = &s.boxes else {
-            return None;
-        };
-        let b = boxes.get(&id)?;
+        let b = geom::rect_in(s, id)?;
         let e = s.doc.element(id)?;
         let num = |n: &str, d: f32| {
             e.attr(n)

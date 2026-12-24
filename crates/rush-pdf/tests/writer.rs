@@ -50,6 +50,7 @@ fn sample() -> Vec<DisplayItem> {
             (Color::rgb(255, 0, 0), 0.0),
             (Color::rgba(0, 0, 255, 0), 1.0),
         ],
+        repeating: false,
     });
     let radial = Arc::new(Gradient {
         kind: GradientKind::Radial {
@@ -59,6 +60,7 @@ fn sample() -> Vec<DisplayItem> {
             ry: 50.0,
         },
         stops: vec![(Color::WHITE, 0.0), (Color::BLACK, 1.0)],
+        repeating: false,
     });
     let mut layer = Layer::new(Rect::new(40.0, 400.0, 300.0, 100.0));
     layer.opacity = 0.5;

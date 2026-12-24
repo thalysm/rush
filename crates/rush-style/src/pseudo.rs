@@ -28,12 +28,16 @@ struct Gen<'a> {
 }
 
 impl Styles {
-    /// Algum elemento tem `::before`/`::after`/`::backdrop` gerado?
+    /// Algum elemento tem um pseudo-elemento que vira caixa (`::before`,
+    /// `::first-letter`...)?
     pub fn has_generated(&self) -> bool {
         self.table.iter().any(|s| {
-            s.pseudo
-                .as_ref()
-                .is_some_and(|p| p.before.is_some() || p.after.is_some() || p.backdrop.is_some())
+            s.pseudo.as_ref().is_some_and(|p| {
+                p.before.is_some()
+                    || p.after.is_some()
+                    || p.backdrop.is_some()
+                    || p.first_letter.is_some()
+            })
         })
     }
 
@@ -84,6 +88,7 @@ pub fn materialize_pseudos(doc: &Document, styles: &Styles) -> Option<(Document,
         flatten(doc, styles, &mut g.out);
     }
     g.walk(NodeId::ROOT);
+    g.cut_letters();
     if loose {
         g.wrap_cells();
     }
@@ -179,7 +184,113 @@ fn flatten(doc: &Document, st: &Styles, out: &mut Document) {
     }
 }
 
+/// Tamanho, em bytes, da primeira letra de `t`: com a pontuação em volta e
+/// os acentos combinados dela.
+fn first_letter_len(t: &str) -> usize {
+    use rush_unicode::{general_category as cat, GeneralCategory as G};
+    let punct = |c: char| matches!(cat(c), G::Ps | G::Pe | G::Pi | G::Pf | G::Po);
+    let lead: usize = t
+        .chars()
+        .take_while(|&c| punct(c))
+        .map(char::len_utf8)
+        .sum();
+    let mut rest = t[lead..].chars();
+    let Some(ch) = rest.next().filter(|c| !c.is_whitespace()) else {
+        return 0;
+    };
+    let tail: usize = rest
+        .take_while(|&c| punct(c) || matches!(cat(c), G::Mn | G::Mc | G::Me))
+        .map(char::len_utf8)
+        .sum();
+    lead + ch.len_utf8() + tail
+}
+
 impl Gen<'_> {
+    /// Separa a primeira letra dos blocos com `::first-letter`.
+    fn cut_letters(&mut self) {
+        let of = |s: &ComputedStyle| s.pseudo.as_ref().and_then(|p| p.first_letter.clone());
+        if !self.st.table.iter().any(|s| of(s).is_some()) {
+            return;
+        }
+        // De dentro para fora: a letra do parágrafo ganha da da seção.
+        let nodes: Vec<NodeId> = self.out.descendants(NodeId::ROOT).collect();
+        for n in nodes.into_iter().rev() {
+            let Some(style) = self.st.get(n).and_then(of) else {
+                continue;
+            };
+            let Some(text) = self.first_text(n) else {
+                continue;
+            };
+            self.cut_letter(text, style);
+        }
+    }
+
+    /// O nó de texto que abre a primeira linha de `n`.
+    fn first_text(&self, n: NodeId) -> Option<NodeId> {
+        for c in self.out.children(n) {
+            match self.out.data(c) {
+                NodeData::Text(t) if t.trim().is_empty() => continue,
+                NodeData::Text(_) => {
+                    let used = self.styles.excerpts.contains_key(&c);
+                    return (!used).then_some(c);
+                }
+                NodeData::Element(e) => {
+                    let Some(s) = self.styles.get(c) else {
+                        continue;
+                    };
+                    if s.display == Display::None || s.is_out_of_flow() || s.float != Float::None {
+                        continue;
+                    }
+                    let opens = matches!(
+                        s.display,
+                        Display::Block | Display::ListItem | Display::Inline | Display::Contents
+                    );
+                    if !opens || matches!(&*e.tag, "img" | "br" | "svg" | "input" | "button") {
+                        return None;
+                    }
+                    let mut kids = self.out.children(c);
+                    let blank = kids.all(
+                        |k| matches!(self.out.data(k), NodeData::Text(t) if t.trim().is_empty()),
+                    );
+                    if !blank {
+                        return self.first_text(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn cut_letter(&mut self, node: NodeId, style: ComputedStyle) {
+        let (Some(parent), NodeData::Text(t)) = (self.out.parent(node), self.out.data(node)) else {
+            return;
+        };
+        let start = t.len() - t.trim_start().len();
+        let len = first_letter_len(&t[start..]);
+        if len == 0 {
+            return;
+        }
+        let letter = t[start..start + len].to_string();
+        let rest = t[start + len..].to_string();
+        let el = self.out.create_element(PSEUDO_TAG);
+        self.out.insert_before(parent, el, Some(node));
+        self.styles.put(el, style);
+        self.out.append_text(el, &letter);
+        let from = self.styles.excerpts.get(&node).copied();
+        let (source, base) = from.unwrap_or((node, 0));
+        if let Some(l) = self.out.last_child(el) {
+            self.styles.share(l, el);
+            self.styles
+                .excerpts
+                .insert(l, (source, base + start as u32));
+        }
+        self.out.set_text(node, &rest);
+        self.styles
+            .excerpts
+            .insert(node, (source, base + (start + len) as u32));
+    }
+
     /// Peças de tabela soltas ganham uma tabela anônima em volta (CSS 2.1,
     /// 17.2.1): `<span>` e `<p>` com `display: table-cell` num `<div>` ficam
     /// lado a lado.

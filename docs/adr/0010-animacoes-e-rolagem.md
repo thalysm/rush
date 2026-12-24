@@ -82,7 +82,11 @@ por quadro.
 6. **Rolagem suave** (`rush-core::SmoothScroll`): roda com "dentes" (100 px, como o
    Chrome) e teclado (setas, PageUp/PageDown/Espaço, Home/End) animam com
    desaceleração cúbica (160/220 ms), acumulando no alvo; trackpad (pixels) vai direto.
-   Com `prefers-reduced-motion`, tudo vai direto.
+   Com `prefers-reduced-motion`, tudo vai direto. A rolagem suave pedida pela página
+   (`behavior: 'smooth'`, `scroll-behavior`) é outra: anda um passo por quadro no relógio
+   do JavaScript (`rush-webapi::motion`), para se a pessoa rolar no meio e avisa com
+   `scrollend`. Os pontos de `scroll-snap` são os mesmos para a roda e para o JavaScript
+   (`rush-layout::snap`).
 
 ## Medidas (release, 1280×900, escala 1)
 

@@ -852,23 +852,21 @@ pub(crate) fn sync_shadow(s: &mut State, root: NodeId) {
 
 /// Texto da folha de um `<style>`/`<link>` como carregada.
 fn source_text(id: NodeId) -> Option<String> {
-    let (url, loader, base) = with(|s| {
-        if !s.doc.is_tag(id, "link") {
-            return (None, s.loader.clone(), String::new());
-        }
-        let base = s.base_url();
-        let u = s
-            .doc
-            .element(id)
-            .and_then(|e| e.attr("href"))
-            .and_then(|h| crate::url::resolve(&base, h));
-        (u, s.loader.clone(), base)
+    let (req, loader) = with(|s| {
+        let link = s.doc.element(id).filter(|e| &*e.tag == "link");
+        let req = link.and_then(|e| {
+            let base = s.base_url();
+            let url = crate::url::resolve(&base, e.attr("href")?)?;
+            let dest = rush_engine::Destination::Style;
+            let mut req = rush_engine::Request::subresource(&url, dest, Some(&base));
+            req.asker = rush_engine::asker_of(e, false);
+            Some(req)
+        });
+        (req, s.loader.clone())
     });
-    match url {
+    match req {
         // A folha já veio uma vez: sai do cache HTTP.
-        Some(u) => {
-            let req =
-                rush_engine::Request::subresource(&u, rush_engine::Destination::Style, Some(&base));
+        Some(req) => {
             let res = loader.request(&req).ok()?;
             res.ok()
                 .then(|| rush_engine::decode_text(&res.body, &res.content_type()))

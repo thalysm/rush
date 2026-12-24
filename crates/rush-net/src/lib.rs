@@ -111,17 +111,19 @@ fn accept_for(d: Destination) -> &'static str {
     }
 }
 
-/// Prazos de um pedido por destino: o total e o de "parado" (nenhum byte
-/// por N s). Parado antes de qualquer byte da resposta, um pedido
-/// idempotente é repetido numa conexão nova (ver [`http`]).
+/// Prazos de um pedido por destino: até o cabeçalho da resposta, o de
+/// "parado" (nenhum byte por N s) e o de desconfiar de uma conexão
+/// reaproveitada (ver [`http`]). Folgados como os dos outros navegadores: uma
+/// folha de estilo que demora ainda é melhor que a página sem ela.
 fn clock_for(d: Destination) -> http::Clock {
-    let (total, stall) = match d {
-        Destination::Document | Destination::Iframe => (30, 10),
+    let (total, stall, probe) = match d {
+        Destination::Document | Destination::Iframe => (300, 120, 10),
         // `fetch` pode ser uma consulta lenta ou *long polling*.
-        Destination::Fetch | Destination::EventSource => (60, 30),
-        _ => (12, 5),
+        Destination::Fetch | Destination::EventSource => (300, 300, 60),
+        _ => (120, 60, 5),
     };
-    http::Clock::new(Duration::from_secs(total), Duration::from_secs(stall))
+    let s = Duration::from_secs;
+    http::Clock::new(s(total), s(stall)).with_probe(s(probe))
 }
 
 /// Cabeçalhos que o autor não controla (Fetch: "forbidden request-header").

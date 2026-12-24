@@ -106,7 +106,7 @@
     }
     def(es, '_req', rawStream({
       url: es._url, method: 'GET', headers: headers, body: null,
-      mode: 'cors', credentials: es._cred ? 'include' : 'same-origin', redirect: 'follow', cache: 'no-store', events: true
+      mode: 'cors', credentials: es._cred ? 'include' : 'same-origin', redirect: 'follow', cache: 'no-store', by: 'eventsource'
     }, function (kind, a, b, c, d) {
       if (es._rs === 2) { if (kind === 'data') N.chunksFree([a]); return; }
       if (kind === 'head') {

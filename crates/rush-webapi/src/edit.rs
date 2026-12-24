@@ -634,7 +634,7 @@ pub(crate) fn reveal(s: &mut State) {
         let Some(sc) = s.box_scrolls.get(&n).copied() else {
             continue;
         };
-        let Some(b) = crate::geom::rect_in(s, n) else {
+        let Some(b) = crate::geom::flow_rect(s, n) else {
             continue;
         };
         let mut to = sc.pos;
@@ -656,12 +656,15 @@ pub(crate) fn reveal(s: &mut State) {
                 b.pos = to;
             }
             s.box_scroll_requests.insert(n, to);
+            crate::geom::unstick(s);
         }
     }
     s.edit.caret = Some((c, fixed));
     if fixed {
         return;
     }
+    let [_, dy] = crate::geom::stuck_now(s).shift(root, false);
+    c.y += dy;
     let (top, h) = (s.scroll.1, s.viewport.1);
     let to = if c.y < top {
         c.y - 8.0

@@ -245,6 +245,36 @@ mod tests {
         assert!(police(Some("https://a.com/"), r).is_err());
     }
 
+    /// Fonte (CORS) e desenho do `<use>` (só a mesma origem): o renderer
+    /// escolhe o modo, mas quem pede é sempre o documento da trava. Sem
+    /// CORS, os dados de outra origem não chegam a ele.
+    #[test]
+    fn fonts_and_sprites_ask_as_the_locked_document() {
+        let lie = Some("https://banco.test/");
+        let font = Request::font("https://banco.test/conta.json", lie);
+        let mut sprite = Request::subresource("https://banco.test/i.svg", Destination::Image, lie);
+        sprite.mode = RequestMode::SameOrigin;
+        for r in [font.clone(), sprite] {
+            let mode = r.mode;
+            let r = police(Some("https://a.com/x"), r).unwrap();
+            assert_eq!(r.origin.as_deref(), Some("https://a.com"));
+            assert_eq!(r.referrer.as_deref(), Some("https://a.com/x"));
+            assert_eq!(r.mode, mode);
+        }
+        for u in ["file:///C:/x.ttf", "about:settings"] {
+            assert!(police(Some("https://a.com/"), Request::font(u, None)).is_err());
+        }
+        let mut r = font;
+        r.mode = RequestMode::NoCors;
+        let r = police(Some("https://a.com/"), r).unwrap();
+        let res = rush_engine::Response {
+            url: r.url.clone(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            ..Default::default()
+        };
+        assert!(crate::host::orb_should_strip(&r, &res));
+    }
+
     #[test]
     fn a_document_only_moves_inside_itself() {
         assert!(same_document("https://a.com/x", "https://a.com/y?z"));
