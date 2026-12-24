@@ -7,6 +7,7 @@
 
 mod ambient;
 pub mod anim;
+pub mod animatable;
 mod apply;
 mod computed;
 mod cursor;

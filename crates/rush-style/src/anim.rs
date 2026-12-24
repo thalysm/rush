@@ -19,6 +19,7 @@ use rush_css::{Keyframes, MediaEnv, Pseudo, Selector, Stylesheet, Value};
 use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, Filter, Mat4, Shadow};
 
+use crate::animatable::{self, Other, Rare};
 use crate::{BgPos, ComputedStyle, Len, LenCtx, StyleContext, Styles, TransformFn};
 
 // ------------------------------------------------------------------ hover
@@ -342,14 +343,14 @@ impl HoverIndex {
         for sheet in author {
             for rule in sheet.rules.iter() {
                 let layer = rule.declarations.iter().any(|d| {
-                    props_of(&d.name).iter().any(|p| p.is_layer())
+                    core_props(&d.name).iter().any(|p| p.is_layer())
                         || (d.name.starts_with("--")
                             && ["translate", "scale", "rotate", "opacity", "blur", "skew"]
                                 .iter()
                                 .any(|w| d.name.contains(w)))
                 });
                 let color = rule.declarations.iter().any(|d| {
-                    props_of(&d.name)
+                    core_props(&d.name)
                         .iter()
                         .any(|p| p.is_color() || *p == Prop::BoxShadow)
                         || (d.name.starts_with("--") && d.name.contains("color"))
@@ -1014,6 +1015,8 @@ pub struct TransitionLists {
     pub durations: Vec<f32>,
     pub timings: Vec<Timing>,
     pub delays: Vec<f32>,
+    /// `transition-behavior: allow-discrete`.
+    pub discrete: Vec<bool>,
 }
 
 /// Parâmetros de transição de uma propriedade.
@@ -1022,6 +1025,8 @@ pub struct TransitionSpec {
     pub duration: f32,
     pub delay: f32,
     pub timing: Timing,
+    /// Vale também para valores sem meio do caminho.
+    pub discrete: bool,
 }
 
 impl TransitionLists {
@@ -1032,6 +1037,7 @@ impl TransitionLists {
             duration: cyc(&self.durations, i, 0.0),
             delay: cyc(&self.delays, i, 0.0),
             timing: cyc(&self.timings, i, Timing::EASE),
+            discrete: cyc(&self.discrete, i, false),
         })
     }
 
@@ -1070,6 +1076,15 @@ fn kw_fill(k: &str) -> Option<FillMode> {
         "both" => FillMode::Both,
         _ => return None,
     })
+}
+
+/// `transition-behavior`: `allow-discrete`?
+fn kw_behavior(k: &str) -> Option<bool> {
+    match k {
+        "normal" => Some(false),
+        "allow-discrete" => Some(true),
+        _ => None,
+    }
 }
 
 fn iteration(v: &Value) -> Option<f32> {
@@ -1166,6 +1181,7 @@ fn transition_shorthand(vals: &[Value]) -> Option<TransitionLists> {
     let mut none = false;
     for layer in layers(vals) {
         let (mut prop, mut dur, mut delay, mut timing) = (None, None, None, None);
+        let mut discrete = None;
         for v in layer {
             if let Some(t) = time_ms(v) {
                 if dur.is_none() {
@@ -1183,11 +1199,11 @@ fn transition_shorthand(vals: &[Value]) -> Option<TransitionLists> {
                     continue;
                 }
             }
-            match v {
-                Value::Ident(k)
-                    if k.eq_ignore_ascii_case("allow-discrete")
-                        || k.eq_ignore_ascii_case("normal") => {}
-                Value::Ident(k) if prop.is_none() => prop = Some(k.to_ascii_lowercase()),
+            let Value::Ident(k) = v else { return None };
+            let k = k.to_ascii_lowercase();
+            match kw_behavior(&k) {
+                Some(b) if discrete.is_none() => discrete = Some(b),
+                None if prop.is_none() => prop = Some(k),
                 _ => return None,
             }
         }
@@ -1200,6 +1216,7 @@ fn transition_shorthand(vals: &[Value]) -> Option<TransitionLists> {
         l.durations.push(dur.unwrap_or(0.0));
         l.timings.push(timing.unwrap_or(Timing::EASE));
         l.delays.push(delay.unwrap_or(0.0));
+        l.discrete.push(discrete.unwrap_or(false));
     }
     if none && !l.props.is_empty() {
         return None; // `none` só vale sozinho
@@ -1300,6 +1317,11 @@ pub(crate) fn apply(
                 .map(|n| t.timings = n)
                 .is_some(),
             "transition-delay" => list_of(vals, time_ms).map(|n| t.delays = n).is_some(),
+            "transition-behavior" => {
+                list_of(vals, |v| kw_behavior(&v.ident()?.to_ascii_lowercase()))
+                    .map(|n| t.discrete = n)
+                    .is_some()
+            }
             _ => false,
         };
         if ok {
@@ -1332,9 +1354,12 @@ pub enum Prop {
     Left,
     /// `background-position` (todas as camadas de fundo).
     BackgroundPosition,
+    /// As que só o layout aplica (ver [`Other`]).
+    Other(Other),
 }
 
 impl Prop {
+    /// As que têm caminho próprio na pintura (sem as de [`Prop::Other`]).
     pub const ALL: [Prop; 17] = [
         Prop::Opacity,
         Prop::Transform,
@@ -1359,7 +1384,13 @@ impl Prop {
     pub fn needs_layout(self) -> bool {
         matches!(
             self,
-            Prop::Width | Prop::Height | Prop::Top | Prop::Right | Prop::Bottom | Prop::Left
+            Prop::Width
+                | Prop::Height
+                | Prop::Top
+                | Prop::Right
+                | Prop::Bottom
+                | Prop::Left
+                | Prop::Other(_)
         )
     }
 
@@ -1397,6 +1428,11 @@ impl Prop {
 
 /// Propriedades afetadas por uma declaração (atalhos incluídos).
 pub fn props_of(name: &str) -> &'static [Prop] {
+    animatable::props_of(name, core_props)
+}
+
+/// As de [`Prop::ALL`] que a declaração afeta.
+fn core_props(name: &str) -> &'static [Prop] {
     match name {
         "opacity" => &[Prop::Opacity],
         "transform" => &[Prop::Transform],
@@ -1449,6 +1485,7 @@ pub enum AnimValue {
     Shadows(Option<Arc<[Shadow]>>),
     Len(Len),
     BgPos([BgPos; 2]),
+    Rare(Rare),
 }
 
 /// Lê o valor computado de `p`.
@@ -1471,6 +1508,7 @@ pub fn read(p: Prop, s: &ComputedStyle) -> AnimValue {
         Prop::Bottom => AnimValue::Len(s.inset[crate::BOTTOM]),
         Prop::Left => AnimValue::Len(s.inset[crate::LEFT]),
         Prop::BackgroundPosition => AnimValue::BgPos(s.bg_position),
+        Prop::Other(o) => o.read(s),
     }
 }
 
@@ -1518,13 +1556,14 @@ pub fn write(p: Prop, s: &mut ComputedStyle, v: &AnimValue) {
         (Prop::Bottom, AnimValue::Len(l)) => s.inset[crate::BOTTOM] = *l,
         (Prop::Left, AnimValue::Len(l)) => s.inset[crate::LEFT] = *l,
         (Prop::BackgroundPosition, AnimValue::BgPos(p)) => s.bg_position = *p,
+        (Prop::Other(o), v) => o.write(s, v),
         _ => {}
     }
 }
 
 // -------------------------------------------------------------- interpolação
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub(crate) fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
@@ -1858,7 +1897,11 @@ fn lerp_shadows(a: &Option<Arc<[Shadow]>>, b: &Option<Arc<[Shadow]>>, t: f32) ->
 /// (listas de filtros diferentes, `auto`...), troca na metade (`None` em
 /// [`interpolable`]).
 pub fn interpolate(a: &AnimValue, b: &AnimValue, t: f32, bx: (f32, f32)) -> AnimValue {
-    try_interpolate(a, b, t, bx).unwrap_or_else(|| if t < 0.5 { a.clone() } else { b.clone() })
+    try_interpolate(a, b, t, bx).unwrap_or_else(|| match (a, b) {
+        (AnimValue::Rare(a), AnimValue::Rare(b)) => AnimValue::Rare(a.flip(b, t)),
+        _ if t < 0.5 => a.clone(),
+        _ => b.clone(),
+    })
 }
 
 /// Os dois valores interpolam suavemente (senão a transição não roda)?
@@ -1902,6 +1945,7 @@ fn try_interpolate(a: &AnimValue, b: &AnimValue, t: f32, bx: (f32, f32)) -> Opti
             frac: lerp(x[i].frac, y[i].frac, t),
             px: lerp(x[i].px, y[i].px, t),
         })),
+        (AnimValue::Rare(x), AnimValue::Rare(y)) => AnimValue::Rare(x.mix(y, t)?),
         _ => return None,
     })
 }
@@ -2123,6 +2167,9 @@ impl Transition {
 
     /// Valor em `now` (o inicial durante o atraso).
     pub fn sample(&self, now: f64, bx: (f32, f32)) -> AnimValue {
+        if self.finished(now) {
+            return self.to.clone();
+        }
         match self.eased(now) {
             None => self.from.clone(),
             Some(p) => interpolate(&self.from, &self.to, p, bx),
@@ -2159,6 +2206,7 @@ impl Transition {
             Prop::Right => &["right"],
             Prop::Bottom => &["bottom"],
             Prop::Left => &["left"],
+            Prop::Other(o) => return vec![o.css()],
             Prop::BorderColor => {
                 let sides = [
                     (crate::BOTTOM, "border-bottom-color"),
@@ -2203,10 +2251,14 @@ pub fn update_transitions(
     bx: (f32, f32),
 ) {
     let lists = new.transition.as_deref();
-    for p in Prop::ALL {
-        let spec = lists.and_then(|l| l.spec_for(p));
+    let others = Other::ALL.iter().map(|o| Prop::Other(*o));
+    for p in Prop::ALL.into_iter().chain(others) {
         let (a, b) = (read(p, old), read(p, new));
         let idx = running.iter().position(|t| t.prop == p);
+        if idx.is_none() && a == b {
+            continue;
+        }
+        let spec = lists.and_then(|l| l.spec_for(p));
         let Some(spec) = spec.filter(|s| s.duration + s.delay.max(0.0) > 0.0 && s.duration > 0.0)
         else {
             // A propriedade não transiciona mais: cancela a que houver.
@@ -2225,7 +2277,7 @@ pub fn update_transitions(
             let cur = t.sample(now, bx);
             let reversing = t.reversing_from == b;
             let prev = running.remove(i);
-            if cur == b || !interpolable(&cur, &b) {
+            if cur == b || !(spec.discrete || interpolable(&cur, &b)) {
                 continue;
             }
             let (mut duration, mut delay, mut shortening) = (spec.duration, spec.delay, 1.0);
@@ -2255,12 +2307,9 @@ pub fn update_transitions(
             });
             continue;
         }
-        if a == b {
-            continue;
-        }
         let cur = current(p);
         let from = if cur != b { cur } else { a };
-        if from == b || !interpolable(&from, &b) {
+        if from == b || !(spec.discrete || interpolable(&from, &b)) {
             continue;
         }
         running.push(Transition {
@@ -2498,6 +2547,7 @@ mod tests {
             durations: vec![100.0],
             timings: vec![Timing::Linear],
             delays: vec![0.0],
+            discrete: Vec::new(),
         }));
         let mut new = old.clone();
         new.opacity = 0.0;

@@ -461,6 +461,9 @@ fn part(from: &str, name: &str, v: &[Css]) -> Option<Vec<Css>> {
                     x.ident().is_some() && !is_easing(x) && !one_of(x, "allow-discrete normal")
                 })
             }),
+            "transition-behavior" => per_item(v, "normal", |i| {
+                pick(i, |x| one_of(x, "allow-discrete normal"))
+            }),
             _ => return None,
         }),
         "animation" | "-webkit-animation" => {
@@ -1576,9 +1579,15 @@ pub(crate) fn shorthand(s: &mut State, t: Target, name: &str) -> Option<String> 
             out.join(", ")
         }
         "transition" => {
-            let lists = ["property", "duration", "timing-function", "delay"]
-                .map(|k| layers(&get(&format!("transition-{k}"))));
-            timeline(&lists, &["", "0s", "ease", "0s"], &[1])
+            let lists = [
+                "property",
+                "duration",
+                "timing-function",
+                "delay",
+                "behavior",
+            ]
+            .map(|k| layers(&get(&format!("transition-{k}"))));
+            timeline(&lists, &["", "0s", "ease", "0s", "normal"], &[1])
         }
         "animation" => {
             let lists = [

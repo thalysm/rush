@@ -56,6 +56,8 @@ struct NodeState {
     trans: Vec<Transition>,
     /// Último instante em que os valores do elemento foram aplicados.
     patched: f64,
+    /// Os que só o layout aplica, como o último layout os usou.
+    laid: Vec<(Prop, AnimValue)>,
 }
 
 /// Border box de um elemento marcado; `fixed`: em coordenadas da janela.
@@ -187,6 +189,9 @@ pub struct Live {
     shadow_sensitive: Vec<NodeId>,
     hover: Vec<NodeId>,
     state: rush_dom::NodeMap<NodeState>,
+    /// Os `<svg>` com algo animado dentro, e quem anima: o desenho é
+    /// rasterizado de novo, sem layout.
+    drawings: rush_dom::NodeMap<Vec<NodeId>>,
     anchors: rush_dom::NodeMap<Anchor>,
     /// Elementos inline com mais de um fragmento: os retângulos de cada um
     /// (o `Anchor` tem a união).
@@ -545,6 +550,7 @@ impl Live {
             shadow_sensitive: Vec::new(),
             hover: Vec::new(),
             state: rush_dom::NodeMap::default(),
+            drawings: rush_dom::NodeMap::default(),
             anchors: rush_dom::NodeMap::default(),
             parts: rush_dom::NodeMap::default(),
             boxless: rush_dom::NodeSet::default(),
@@ -1412,8 +1418,29 @@ impl Live {
 
     /// As faixas ativas de `n` têm onde ser aplicadas sem layout?
     fn prepared_for_tracks(&self, n: NodeId) -> bool {
+        self.track_props(n)
+            .all(|p| p.is_patchable() && self.prepared(n, p))
+    }
+
+    /// `p` de `n` tem onde ser remendada na lista de pintura?
+    fn prepared(&self, n: NodeId, p: Prop) -> bool {
+        if p.is_layer() {
+            self.layer_nodes.contains(&n) || self.blank_layers.contains(&n)
+        } else {
+            self.color_nodes.contains(&(n, p))
+        }
+    }
+
+    /// O `<svg>` de `n`, se ele é redesenhado sem layout.
+    fn drawing_of(&self, n: NodeId) -> Option<NodeId> {
+        let mut all = self.drawings.iter();
+        all.find(|(_, l)| l.contains(&n)).map(|(r, _)| *r)
+    }
+
+    /// As propriedades com alguma animação ou transição em `n`.
+    fn track_props(&self, n: NodeId) -> impl Iterator<Item = Prop> {
         let Some(st) = self.state.get(&n) else {
-            return true;
+            return Vec::new().into_iter();
         };
         let style = self.base.get(n);
         let mut props: Vec<Prop> = st.trans.iter().map(|t| t.prop).collect();
@@ -1422,15 +1449,14 @@ impl Live {
                 props.extend(set.props.iter().map(|p| p.prop));
             }
         }
-        props.iter().all(|&p| {
-            if p.is_layer() {
-                self.layer_nodes.contains(&n) || self.blank_layers.contains(&n)
-            } else if p.is_patchable() {
-                self.color_nodes.contains(&(n, p))
-            } else {
-                false
-            }
-        })
+        props.into_iter()
+    }
+
+    /// Os valores de `n` em `now` que só o layout aplica.
+    fn layout_values(&self, n: NodeId, now: f64) -> Vec<(Prop, AnimValue)> {
+        let mut vals = self.sampled(n, now);
+        vals.retain(|(p, _)| !p.is_patchable());
+        vals
     }
 
     /// Começa, mantém ou encerra as animações conforme `animation-name`.
@@ -1605,15 +1631,39 @@ impl Live {
         win
     }
 
-    /// As faixas de `n` pedem layout a cada quadro (caminho lento)?
-    fn slow(&self, n: NodeId) -> bool {
+    /// Mostrar os valores de `n` em `now` pede um layout (caminho lento)?
+    /// Uma propriedade de layout que não mudou desde o último não pede: a
+    /// `visibility` de um menu troca uma vez só, e o resto do tempo a
+    /// opacidade dele é remendada.
+    fn slow(&self, n: NodeId, now: f64) -> bool {
         let Some(st) = self.state.get(&n) else {
             return false;
         };
-        if st.trans.iter().any(|t| !t.prop.is_patchable()) {
-            return true;
+        if self.drawing_of(n).is_some() {
+            return false;
         }
-        !self.prepared_for_tracks(n)
+        self.unready(n) && self.changing(n, now)
+            || self.track_props(n).any(|p| !p.is_patchable())
+                && self.layout_values(n, now) != st.laid
+    }
+
+    /// Alguma faixa de `n` que daria para remendar ficou sem preparo?
+    fn unready(&self, n: NodeId) -> bool {
+        self.track_props(n)
+            .any(|p| p.is_patchable() && !self.prepared(n, p))
+    }
+
+    /// Os valores de `n` mudaram desde a última vez que foram aplicados?
+    fn changing(&self, n: NodeId, now: f64) -> bool {
+        let last = self.state.get(&n).map_or(0.0, |s| s.patched);
+        self.change_window(n)
+            .is_some_and(|(a, b)| a <= now && b > last)
+    }
+
+    /// Fora da tela uma animação não custa layouts, mas o valor final dela
+    /// vale para o resto da página.
+    fn settled(&self, n: NodeId, now: f64) -> bool {
+        self.change_window(n).map_or(true, |(_, b)| b <= now)
     }
 
     /// Área do elemento na tela da última vez (para não animar fora dela).
@@ -1678,19 +1728,12 @@ impl Live {
         }
         let nodes: Vec<NodeId> = self.state.keys().copied().collect();
         // Caminho lento: alguma faixa visível que só o layout aplica.
-        let slow = nodes.iter().any(|&n| {
-            self.slow(n)
-                && self.visible(n, view)
-                && self.change_window(n).is_some_and(|(a, b)| {
-                    a <= now && b > self.state.get(&n).map_or(0.0, |s| s.patched)
-                })
-        });
+        let needs =
+            |n: NodeId| self.slow(n, now) && (self.visible(n, view) || self.settled(n, now));
+        let slow = nodes.iter().any(|&n| needs(n));
         if slow && now >= self.slow_at {
             if damage_debug() {
-                for &n in nodes
-                    .iter()
-                    .filter(|&&n| self.slow(n) && self.visible(n, view))
-                {
+                for &n in nodes.iter().filter(|&&n| needs(n)) {
                     let class = page
                         .doc
                         .element(n)
@@ -1718,15 +1761,22 @@ impl Live {
         let t_anim = std::time::Instant::now();
         let mut patched = 0;
         for n in nodes {
-            let Some((a, b)) = self.change_window(n) else {
+            if !self.changing(n, now) || self.unready(n) || self.drawing_of(n).is_some() {
                 continue;
-            };
-            let last = self.state.get(&n).map_or(0.0, |s| s.patched);
-            if a > now || b <= last || self.slow(n) || !self.visible(n, view) {
+            }
+            if !self.visible(n, view) {
                 continue;
             }
             patched += 1;
             up.merge(self.patch_node(&page.doc, n, m, now));
+        }
+        let drawings: Vec<NodeId> = self.drawings.keys().copied().collect();
+        for svg in drawings {
+            if self.drawings[&svg].iter().any(|&n| self.changing(n, now)) && self.visible(svg, view)
+            {
+                patched += 1;
+                self.redraw(&page.doc, svg, m, now, &mut up);
+            }
         }
         let t_sticky = std::time::Instant::now();
         if view != self.last_view || !self.tree.sticky.is_empty() {
@@ -1986,10 +2036,19 @@ impl Live {
 
     /// Remove transições terminadas (o valor final já é o da base).
     fn drop_finished(&mut self, now: f64) {
-        for st in self.state.values_mut() {
+        let inside: rush_dom::NodeSet = self.drawings.values().flatten().copied().collect();
+        for (n, st) in self.state.iter_mut() {
             // Um layout pode já ter mostrado o fim num quadro anterior.
             let shown = st.patched.min(now);
-            st.trans.retain(|t| !t.finished(shown));
+            let laid = &st.laid;
+            st.trans.retain(|t| {
+                // O fim de uma propriedade de layout só saiu se um layout a
+                // usou: os quadros entre um e outro só remendam.
+                let out = t.prop.is_patchable()
+                    || inside.contains(n)
+                    || laid.iter().any(|(p, v)| *p == t.prop && *v == t.to);
+                !(t.finished(shown) && out)
+            });
         }
         self.state
             .retain(|_, s| !s.anims.is_empty() || !s.trans.is_empty());
@@ -2007,17 +2066,22 @@ impl Live {
             let Some((a, b)) = self.change_window(n) else {
                 continue;
             };
-            if !self.visible(n, view) {
+            let drawing = self.drawing_of(n);
+            if !self.visible(drawing.unwrap_or(n), view) {
+                // Só o valor final, que muda o resto da página.
+                let boxes = drawing.is_none() && self.track_props(n).any(|p| !p.is_patchable());
+                if boxes && b.is_finite() && (b > now || self.slow(n, now)) {
+                    want(b.max(self.slow_at).max(now));
+                }
                 continue;
             }
             if a > now {
                 want(a);
-            } else if b > st.patched {
-                if self.slow(n) {
-                    want(self.slow_at.max(now));
-                } else {
-                    want(now);
-                }
+            } else if self.slow(n, now) || b > st.patched || b > now {
+                // Só valores de layout: nada muda antes do próximo.
+                let paints = drawing.is_some()
+                    || !self.unready(n) && self.track_props(n).any(Prop::is_patchable);
+                want(if paints { now } else { self.slow_at.max(now) });
             }
         }
         best
@@ -2118,6 +2182,16 @@ impl Live {
         } else {
             rush_dom::NodeSet::default()
         };
+        let mut drawings: rush_dom::NodeMap<Vec<NodeId>> = Default::default();
+        for &n in self.state.keys() {
+            if let Some(svg) = svg_root(doc, n).filter(|_| !self.settled(n, now)) {
+                drawings.entry(svg).or_default().push(n);
+            }
+        }
+        self.drawings = drawings;
+        // Valores animados que os filhos herdam: (propriedade, valor sem
+        // animação, valor mostrado). Um filho com o mesmo valor segue o pai.
+        let mut handed: rush_dom::NodeMap<Vec<(Prop, AnimValue, AnimValue)>> = Default::default();
         let mut requested: Vec<NodeId> = Vec::new();
         let mut wrote: rush_dom::NodeSet = rush_dom::NodeSet::default();
         // Dono da cor do texto de cada elemento (índice + 1, 0 = nenhum): quem
@@ -2154,7 +2228,35 @@ impl Live {
             }
             let canvas = matches!(tag, "html" | "body");
             let live = self.change_window(n).is_some_and(|(_, b)| b > now);
-            let vals = self.sampled(n, now);
+            let mut vals = self.sampled(n, now);
+            let mut from_parent = Vec::new();
+            if !handed.is_empty() || vals.iter().any(|v| inherits(v.0)) {
+                let list = parent.and_then(|p| handed.get(&p)).into_iter().flatten();
+                from_parent.extend(
+                    list.filter(|(p, b, _)| {
+                        anim::read(*p, base) == *b && !vals.iter().any(|v| v.0 == *p)
+                    })
+                    .cloned(),
+                );
+                let own = vals.iter().filter(|v| inherits(v.0));
+                let own = own.map(|(p, v)| (*p, anim::read(*p, base), v.clone()));
+                let down: Vec<_> = from_parent.iter().cloned().chain(own).collect();
+                if !down.is_empty() {
+                    handed.insert(n, down);
+                }
+            }
+            // Dentro de um SVG não há camadas nem itens: os valores entram
+            // no desenho, e o `<svg>` é marcado para ser redesenhado.
+            if inside_svg && !(vals.is_empty() && from_parent.is_empty()) {
+                if let Some(s) = ls.get_mut(n) {
+                    for (p, _, v) in &from_parent {
+                        anim::write(*p, s, v);
+                    }
+                    vals.drain(..).for_each(|(p, v)| anim::write(p, s, &v));
+                }
+                wrote.insert(n);
+                continue;
+            }
             let mut props: Vec<Prop> = vals.iter().map(|v| v.0).collect();
             if let Some(a) = base.animation.as_ref() {
                 for (_, _, set) in a.specs() {
@@ -2163,9 +2265,10 @@ impl Live {
             }
             let hot = self.hot.get(&n).copied().unwrap_or(0);
             let wants_layer = !canvas
+                && !inside_svg
                 && ((live && props.iter().any(|p| p.is_layer()))
                     || hot & HOT_LAYER != 0
-                    || (hover_layers.contains(&n) && !inside_svg));
+                    || hover_layers.contains(&n));
             // Cores: quem anima cor, quem tem `:hover` e quem transiciona cor.
             let color_trans = base
                 .transition
@@ -2174,6 +2277,7 @@ impl Live {
             let wants_colors = !canvas
                 && ((live && props.iter().any(|p| p.is_color()))
                     || hot & HOT_COLOR != 0
+                    || self.drawings.contains_key(&n)
                     || sensitive.contains(&n)
                     || hover_colors.contains(&n)
                     || color_trans);
@@ -2195,7 +2299,11 @@ impl Live {
                 || color_trans
                 || containers.contains(&n)
                 || base.ext().scroll.snap_align != [Snap::None; 2];
-            let plain = !needs_anchor && !wants_colors && !wants_shadow && vals.is_empty();
+            let plain = !needs_anchor
+                && !wants_colors
+                && !wants_shadow
+                && vals.is_empty()
+                && from_parent.is_empty();
             if plain && heir_of == 0 {
                 continue;
             }
@@ -2209,10 +2317,17 @@ impl Live {
             }
             // Valores que só o layout aplica (ou animações já paradas):
             // entram direto no estilo.
-            let mut wrote_layout_prop = false;
+            let mut wrote_layout_prop = !from_parent.is_empty();
+            for (p, b, v) in &from_parent {
+                hand_down(s, *p, b, v);
+            }
             for (p, v) in &vals {
                 if !live || !p.is_patchable() {
-                    anim::write(*p, s, v);
+                    if inherits(*p) {
+                        hand_down(s, *p, &anim::read(*p, base), v);
+                    } else {
+                        anim::write(*p, s, v);
+                    }
                     wrote_layout_prop = true;
                 }
             }
@@ -2471,8 +2586,13 @@ impl Live {
             self.patch_node(doc, n, m, now);
         }
         // Quem não tem camada nem marca teve os valores postos pelo layout.
-        for st in self.state.values_mut() {
-            st.patched = now;
+        let nodes: Vec<NodeId> = self.state.keys().copied().collect();
+        for n in nodes {
+            let laid = self.layout_values(n, now);
+            if let Some(st) = self.state.get_mut(&n) {
+                st.patched = now;
+                st.laid = laid;
+            }
         }
         let cost = t0.elapsed().as_secs_f32() * 1000.0;
         if damage_debug() {
@@ -2495,6 +2615,69 @@ impl Live {
     }
 
     // ----------------------------------------------------------- remendos
+
+    /// Os estilos com os valores de `now` em quem anima dentro de `svg`.
+    fn drawing_styles(&self, svg: NodeId, now: f64) -> Styles {
+        let mut out = self.base.clone();
+        for &n in self.drawings.get(&svg).into_iter().flatten() {
+            if let (Some(s), Some(v)) = (out.get_mut(n), self.shown(n, now)) {
+                *s = (*v).clone();
+            }
+        }
+        out
+    }
+
+    /// Desenha de novo o `<svg>` com algo animado dentro.
+    fn redraw(
+        &mut self,
+        doc: &Document,
+        svg: NodeId,
+        m: &dyn TextMeasurer,
+        now: f64,
+        up: &mut Update,
+    ) {
+        for n in self.drawings.get(&svg).cloned().unwrap_or_default() {
+            if let Some(st) = self.state.get_mut(&n) {
+                st.patched = now;
+            }
+        }
+        let styles = self.drawing_styles(svg, now);
+        self.stats.patches += 1;
+        let slots: Vec<ColorSlot> = self
+            .colors
+            .iter()
+            .filter(|s| s.svg.is_some_and(|(e, _)| e == svg))
+            .cloned()
+            .collect();
+        for slot in slots {
+            let list = if slot.fixed {
+                &mut self.tree.fixed
+            } else {
+                &mut self.tree.items
+            };
+            let color = slot.svg.map_or(Color::BLACK, |s| s.1);
+            let Some(DisplayItem::Image { image, .. }) = list.get_mut(slot.index) else {
+                continue;
+            };
+            let (w, h) = (image.width, image.height);
+            *image = Arc::new(rush_layout::raster_svg(
+                doc,
+                &styles,
+                svg,
+                w,
+                h,
+                color,
+                Some(m),
+            ));
+            let b = map_chain(list, &slot.chain, list[slot.index].bounds());
+            let out = if slot.fixed {
+                &mut up.fixed
+            } else {
+                &mut up.page
+            };
+            out.push(b);
+        }
+    }
 
     /// Aplica os valores de `now` de `n` na display list e devolve as áreas
     /// mudadas.
@@ -2608,6 +2791,10 @@ impl Live {
                 Prop::BackgroundColor => fade(shown.background),
                 _ => sides[0],
             };
+            let styled = slot
+                .svg
+                .filter(|(e, _)| self.drawings.contains_key(e))
+                .map(|(e, _)| self.drawing_styles(e, now));
             let list = if slot.fixed {
                 &mut self.tree.fixed
             } else {
@@ -2656,7 +2843,7 @@ impl Live {
                 if c != drawn {
                     *image = Arc::new(rush_layout::raster_svg(
                         doc,
-                        &self.base,
+                        styled.as_ref().unwrap_or(&self.base),
                         svg,
                         image.width,
                         image.height,
@@ -3061,6 +3248,28 @@ fn inside_svg(page: &Page, n: NodeId) -> bool {
 }
 
 /// O `<svg>` mais externo que contém `n` (sem contar o próprio `n`).
+/// Põe em `s` e nos pseudo-elementos que herdam dele o valor animado de `p`,
+/// que sem a animação vale `base`.
+fn hand_down(s: &mut ComputedStyle, p: Prop, base: &AnimValue, v: &AnimValue) {
+    anim::write(p, s, v);
+    let follows = |q: &Option<ComputedStyle>| q.as_ref().is_some_and(|q| anim::read(p, q) == *base);
+    let Some(ps) = s.pseudo.as_mut() else { return };
+    if !(follows(&ps.before) || follows(&ps.after) || follows(&ps.marker)) {
+        return;
+    }
+    let ps = Arc::make_mut(ps);
+    for q in [&mut ps.before, &mut ps.after, &mut ps.marker] {
+        if let Some(q) = q.as_mut().filter(|q| anim::read(p, q) == *base) {
+            anim::write(p, q, v);
+        }
+    }
+}
+
+/// Os filhos seguem o valor animado de `p`?
+fn inherits(p: Prop) -> bool {
+    matches!(p, Prop::Other(o) if o.inherited())
+}
+
 fn svg_root(doc: &Document, n: NodeId) -> Option<NodeId> {
     let mut found = None;
     let mut cur = doc.parent(n);
