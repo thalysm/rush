@@ -424,3 +424,63 @@ fn pseudo_elementos_animam_e_avisam() {
         "SyntaxError,NotSupportedError"
     );
 }
+
+#[test]
+fn quem_aparece_parte_do_starting_style_e_quem_sai_espera() {
+    let mut a = Aba::new(
+        "<style>.t{height:20px;opacity:1;transition:opacity .1s linear,display .1s allow-discrete}
+         .t.off{display:none;opacity:0}
+         @starting-style{.t{opacity:0}}</style>
+         <div id=a class='t off'><i id=i>x</i></div><div id=b>b</div>",
+    );
+    a.js("document.addEventListener('transitionend', e => ordem.push(e.target.id + ':' + e.propertyName))");
+    assert_eq!(a.js("$('b').getBoundingClientRect().top"), "0");
+    // Entra: parte do `@starting-style`, e não do estilo de escondido.
+    a.js("($('a').className = 't')");
+    a.volta(10.0);
+    a.volta(60.0);
+    assert_eq!(
+        a.js("[cs($('a')).opacity, $('b').getBoundingClientRect().top]"),
+        "0.5,20"
+    );
+    a.volta(120.0);
+    assert!(a.anotado().contains("a:opacity"));
+    // Sai: fica no lugar até a transição acabar, com o conteúdo.
+    a.js("($('a').className = 't off')");
+    a.volta(130.0);
+    a.volta(180.0);
+    assert_eq!(
+        a.js("[cs($('a')).opacity, cs($('a')).display, $('b').getBoundingClientRect().top, $('i').offsetWidth]"),
+        "0.5,block,20,10"
+    );
+    a.volta(240.0);
+    a.volta(250.0);
+    assert_eq!(
+        a.js("[cs($('a')).display, $('b').getBoundingClientRect().top]"),
+        "none,0"
+    );
+    // O elemento criado e medido no mesmo script também entra.
+    a.js(
+        "(() => { const e = document.createElement('p'); e.id = 'p'; e.className = 't';
+        document.body.append(e); e.offsetWidth; ordem.push(cs(e).opacity); })()",
+    );
+    assert!(a.anotado().ends_with('0'));
+    a.volta(260.0);
+    a.volta(310.0);
+    assert_eq!(a.js("cs($('p')).opacity"), "0.5");
+}
+
+#[test]
+fn a_forma_do_svg_parte_do_atributo() {
+    let mut a = Aba::new(
+        "<style>#c{transition:stroke-dashoffset .1s linear}#c.on{stroke-dashoffset:0}</style>
+         <svg width=50 height=50><circle id=c r=20 cx=25 cy=25 stroke-dasharray=100 stroke-dashoffset=100 /></svg>",
+    );
+    a.js("$('c').addEventListener('transitionend', e => ordem.push(e.propertyName))");
+    a.js("$('c').classList.add('on')");
+    a.volta(10.0);
+    a.volta(60.0);
+    assert_eq!(a.js("parseFloat(cs($('c')).strokeDashoffset)"), "50");
+    a.volta(120.0);
+    assert_eq!(a.anotado(), "stroke-dashoffset");
+}

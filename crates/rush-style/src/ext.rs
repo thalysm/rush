@@ -437,6 +437,8 @@ const SVG_PROPS: &[&str] = &[
 /// Propriedades raras não herdadas.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ext {
+    /// O estilo de `@starting-style`, em quem tem transições.
+    pub starting: Option<Arc<ComputedStyle>>,
     /// `None` = `normal`/`none` (sem caixa gerada em `::before`/`::after`).
     pub content: Option<Arc<[ContentItem]>>,
     pub counter_reset: Vec<(Box<str>, i32)>,

@@ -51,7 +51,8 @@ fn ensure_index(s: &mut State) {
     let all = std::iter::once((UA, ua_sheet()))
         .chain(s.sheets.iter().enumerate().map(|(i, s)| (i as u32, s)));
     for (si, sheet) in all {
-        for (ri, r) in sheet.rules.iter().enumerate() {
+        let rules = sheet.rules.iter().enumerate();
+        for (ri, r) in rules.filter(|(_, r)| !r.starting) {
             let at = (si, ri as u32);
             for d in &r.declarations {
                 match by_name.get_mut(&d.name) {

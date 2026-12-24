@@ -652,12 +652,17 @@ pub fn rule_matches(
     in_scope(doc, rule, el, || matches_selector(doc, sel, el))
 }
 
+/// As de `@starting-style` nunca valem no estilo do elemento.
 fn in_scope(
     doc: &Document,
     rule: &rush_css::StyleRule,
     el: NodeId,
     test: impl Fn() -> bool,
 ) -> bool {
+    !rule.starting && scoped(doc, rule, el, test)
+}
+
+fn scoped(doc: &Document, rule: &rush_css::StyleRule, el: NodeId, test: impl Fn() -> bool) -> bool {
     let Some(scopes) = &rule.scope else {
         return test();
     };
@@ -2006,12 +2011,23 @@ impl<'a> Cascade<'a> {
         let mut raw_vars: Vec<(u32, usize)> = Vec::new();
         // Declarações dos pseudo-elementos do elemento.
         let mut pseudo: Vec<(PseudoElement, Decl)> = Vec::new();
+        // As de `@starting-style`, dele e dos pseudo-elementos.
+        let mut starting: Vec<(Option<PseudoElement>, Decl)> = Vec::new();
         let top = top_layer(el);
         for r in cands.iter() {
             if let Some(cq) = &r.rule.container {
                 if !container_matches(doc, id, cq) {
                     continue;
                 }
+            }
+            if r.rule.starting {
+                if scoped(doc, r.rule, id, || matches_host(doc, r.sel, id)) {
+                    let pe = r.sel.pseudo_element();
+                    let decls = r.rule.declarations.iter();
+                    let ranked = |d| (r.origin, r.layer, r.sel.specificity, r.order, d);
+                    starting.extend(decls.map(|d| (pe, ranked(d))));
+                }
+                continue;
             }
             if let Some(pe) = r.sel.pseudo_element() {
                 let wanted = matches!(
@@ -2104,6 +2120,14 @@ impl<'a> Cascade<'a> {
         for d in &inline {
             matched.push((AUTHOR, UNLAYERED, u32::MAX, u32::MAX, d));
         }
+        // Uma forma do SVG que anima parte do que os atributos dela dizem.
+        let drawn = match svg_shape(&el.tag) && matched.iter().any(|m| moves(m.4)) {
+            true => svg_attributes(el),
+            false => Vec::new(),
+        };
+        for d in &drawn {
+            matched.push((HINTS, 0, 0, 0, d));
+        }
         sort_cascade(&mut matched);
 
         // Propriedades personalizadas: herdadas, copiadas só quando o elemento declara alguma.
@@ -2195,7 +2219,20 @@ impl<'a> Cascade<'a> {
             s.ext_mut().top = Some(2 * n + 1);
         }
         if !pseudo.is_empty() {
-            s.pseudo = self.pseudos(el, id, &s, pseudo, &vars, from.root_font);
+            s.pseudo = self.pseudos(el, id, &s, (pseudo, &starting), &vars, from.root_font);
+        }
+        starting.retain(|(pe, _)| pe.is_none());
+        if !starting.is_empty() && s.transition.is_some() {
+            matched.extend(starting.iter().map(|(_, d)| *d));
+            sort_cascade(&mut matched);
+            let mut from_here = match parent_style {
+                Some(p) => ComputedStyle::inherit_from(p),
+                None => ComputedStyle::initial(),
+            };
+            let root = from.root_font;
+            self.cascade_decls(&mut from_here, id, &matched, &vars, root, parent_style);
+            from_here.finalize();
+            s.ext_mut().starting = Some(Arc::new(from_here));
         }
         if parent_style.is_none() {
             s.display = if s.display == Display::None {
@@ -2431,7 +2468,7 @@ impl<'a> Cascade<'a> {
         el: &ElementData,
         id: NodeId,
         host: &ComputedStyle,
-        mut decls: Vec<(PseudoElement, Decl)>,
+        (mut decls, starting): (Vec<(PseudoElement, Decl)>, &[(Option<PseudoElement>, Decl)]),
         vars: &Vars,
         root_font: f32,
     ) -> Option<Arc<Pseudos>> {
@@ -2494,6 +2531,15 @@ impl<'a> Cascade<'a> {
             };
             let mut ps = ComputedStyle::inherit_from(host);
             let units = self.cascade_decls(&mut ps, id, &list, &scope, root_font, Some(host));
+            if ps.transition.is_some() && starting.iter().any(|(p, _)| *p == Some(pe)) {
+                let first = starting.iter().filter(|(p, _)| *p == Some(pe));
+                list.extend(first.map(|(_, d)| *d));
+                sort_cascade(&mut list);
+                let mut from_here = ComputedStyle::inherit_from(host);
+                self.cascade_decls(&mut from_here, id, &list, &scope, root_font, Some(host));
+                from_here.finalize();
+                ps.ext_mut().starting = Some(Arc::new(from_here));
+            }
             if pe == PseudoElement::FirstLetter {
                 // Só `float` o tira da linha (css-pseudo-4, 2.2).
                 ps.display = Display::Inline;
@@ -2558,6 +2604,36 @@ pub fn top_layer(el: &ElementData) -> Option<u32> {
     of("data-rush-fullscreen")
         .max(of("data-rush-popover-open"))
         .max(of("data-rush-modal"))
+}
+
+/// As formas do SVG que costumam ser animadas sozinhas.
+fn svg_shape(tag: &str) -> bool {
+    matches!(
+        tag,
+        "path" | "circle" | "line" | "rect" | "ellipse" | "polyline" | "polygon" | "g" | "stop"
+    )
+}
+
+/// `d` faz o elemento animar?
+fn moves(d: &Declaration) -> bool {
+    let name = d.name.strip_prefix("-webkit-").unwrap_or(&d.name);
+    name.starts_with("transition") || name.starts_with("animation")
+}
+
+/// Os atributos de apresentação do SVG que também são propriedades: o
+/// desenho os lê direto, mas uma transição precisa saber de onde parte.
+fn svg_attributes(el: &ElementData) -> Vec<Declaration> {
+    let mut css = String::new();
+    for a in &el.attrs {
+        let known = &*a.name == "opacity"
+            || animatable::Other::ALL
+                .iter()
+                .any(|o| o.is_svg() && o.css() == [&*a.name]);
+        if known && !a.value.contains([';', '!', '}']) {
+            css.push_str(&format!("{}: {};", a.name, a.value));
+        }
+    }
+    parse_declarations(&css)
 }
 
 /// Uma declaração casada: (origem, camada, especificidade, ordem, declaração).
@@ -2909,7 +2985,7 @@ impl Tree<'_> {
             if let Some(p) = from_id.filter(|p| {
                 self.styles
                     .get(*p)
-                    .is_some_and(|s| s.display == Display::None)
+                    .is_some_and(ComputedStyle::skips_children)
             }) {
                 self.styles.map[id.index()] = self.styles.map[p.index()];
                 continue;
@@ -3102,11 +3178,9 @@ pub fn restyle(
         let old_idx = styles.map[id.index()];
         let old = (old_idx != u32::MAX).then(|| styles.table[old_idx as usize].clone());
         let parent_style = from_id.and_then(|p| styles.shared(p));
-        if let Some(p) = from_id.filter(|_| {
-            parent_style
-                .as_ref()
-                .is_some_and(|s| s.display == Display::None)
-        }) {
+        if let Some(p) =
+            from_id.filter(|_| parent_style.as_ref().is_some_and(|s| s.skips_children()))
+        {
             // Dentro de `display: none`: mesma entrada do pai.
             let pi = styles.map[p.index()];
             styles.map[id.index()] = pi;

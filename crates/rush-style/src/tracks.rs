@@ -300,12 +300,10 @@ impl Tracks {
             return;
         }
         // Sem caixa antes ou depois não há de onde nem para onde ir, a não
-        // ser que o próprio `display` faça a troca.
-        let leaves = new.transition.as_ref().is_some_and(|l| {
-            let spec = l.spec_for(Prop::Other(Other::Display));
-            spec.is_some_and(|s| s.discrete && s.duration > 0.0)
-        });
-        if old.display == Display::None || new.display == Display::None && !leaves {
+        // ser que o próprio `display` faça a troca (ou ainda a esteja fazendo).
+        if old.display == Display::None && !self.leaving(now)
+            || new.display == Display::None && !new.leaves()
+        {
             self.trans.clear();
             return;
         }
@@ -315,6 +313,24 @@ impl Tracks {
         };
         let current = |p: Prop| under(&shown, old, p);
         anim::update_transitions(&mut self.trans, old, new, now, fresh, &current, bx);
+    }
+
+    /// O elemento acaba de aparecer: as transições que partem do
+    /// `@starting-style`. `true`: alguma começou.
+    pub fn enter(&mut self, new: &ComputedStyle, now: f64, fresh: Clock, bx: (f32, f32)) -> bool {
+        let Some(start) = &new.ext().starting else {
+            return false;
+        };
+        let before = self.trans.len();
+        let current = |p: Prop| anim::read(p, start);
+        anim::update_transitions(&mut self.trans, start, new, now, fresh, &current, bx);
+        self.trans.len() != before
+    }
+
+    /// A troca de `display` ainda está em curso?
+    pub fn leaving(&self, now: f64) -> bool {
+        let mut all = self.trans.iter();
+        all.any(|t| t.prop == Prop::Other(Other::Display) && !t.finished(now))
     }
 
     /// Segue de onde `old`, as faixas do mesmo elemento em outro motor,
@@ -472,6 +488,22 @@ pub fn compose(how: Composite, below: &AnimValue, v: AnimValue) -> AnimValue {
         (AnimValue::Shadows(a), AnimValue::Shadows(b)) => AnimValue::Shadows(join(a, b)),
         (AnimValue::Color(a), AnimValue::Color(b)) => AnimValue::Color(color(*a, *b)),
         _ => v,
+    }
+}
+
+impl ComputedStyle {
+    /// O `display` faz transição: quem o perde ainda aparece até o fim dela.
+    pub fn leaves(&self) -> bool {
+        self.transition.as_ref().is_some_and(|l| {
+            let spec = l.spec_for(Prop::Other(Other::Display));
+            spec.is_some_and(|s| s.discrete && s.duration > 0.0)
+        })
+    }
+
+    /// `display: none` que esconde os filhos na hora: ninguém pergunta pelo
+    /// estilo deles.
+    pub fn skips_children(&self) -> bool {
+        self.display == Display::None && !self.leaves()
     }
 }
 

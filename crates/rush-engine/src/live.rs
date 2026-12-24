@@ -55,6 +55,8 @@ pub struct Touched {
     /// O estilo de antes e o de depois que a página viu, se ela recalculou
     /// o do elemento.
     pub seen: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>)>,
+    /// Já entrou em cena ([`Live::entered`]).
+    pub entered: bool,
 }
 
 /// Border box de um elemento marcado; `fixed`: em coordenadas da janela.
@@ -205,6 +207,8 @@ pub struct Live {
     /// Elementos inline com mais de um fragmento: os retângulos de cada um
     /// (o `Anchor` tem a união).
     parts: rush_dom::NodeMap<Vec<Rect>>,
+    /// Quem já entrou em cena com o `@starting-style` dele.
+    entered: rush_dom::NodeSet,
     /// As caixas dos pseudo-elementos que animam ([`part`]).
     generated: rush_dom::NodeMap<Anchor>,
     /// Elementos que pediram caixa e não ganharam nenhuma (sem box, ex.
@@ -569,6 +573,7 @@ impl Live {
             drawings: rush_dom::NodeMap::default(),
             anchors: rush_dom::NodeMap::default(),
             parts: rush_dom::NodeMap::default(),
+            entered: rush_dom::NodeSet::default(),
             generated: rush_dom::NodeMap::default(),
             boxless: rush_dom::NodeSet::default(),
             layers: Vec::new(),
@@ -1579,6 +1584,26 @@ impl Live {
                 continue;
             };
             for (n, style) in std::iter::once((n, style)).chain(part::list(n, style)) {
+                if style.animation.is_none() && style.ext().starting.is_none() {
+                    if let Some(st) = self.state.get_mut(&n) {
+                        st.tracks.anims.clear();
+                    }
+                    continue;
+                }
+                if self.concealed(page, n, now) {
+                    self.entered.remove(&n);
+                    if let Some(st) = self.state.get_mut(&n) {
+                        st.tracks.anims.clear();
+                    }
+                    continue;
+                }
+                if style.ext().starting.is_some() && self.entered.insert(n) {
+                    let bx = self.box_size(n);
+                    let st = self.state.entry(n).or_default();
+                    if st.tracks.enter(style, now, Clock::at(now), bx) {
+                        started.push(n);
+                    }
+                }
                 if style.animation.is_none() {
                     if let Some(st) = self.state.get_mut(&n) {
                         st.tracks.anims.clear();
@@ -1599,6 +1624,7 @@ impl Live {
         self.state
             .retain(|n, s| alive(n) && (s.dirty || !s.tracks.is_empty()));
         self.version += 1;
+        self.entered.retain(alive);
         self.hot.retain(|n, _| alive(n));
         self.promoted.retain(|n| alive(n));
         started
@@ -1607,6 +1633,28 @@ impl Live {
     /// A caixa de `n`, elemento ou pseudo-elemento, no lugar dela no fluxo.
     fn laid(&self, n: NodeId) -> Option<&Anchor> {
         self.anchors.get(&n).or_else(|| self.generated.get(&n))
+    }
+
+    /// `n`, ou alguém em volta, está com `display: none` e sem a transição
+    /// que ainda o mostraria? (Quem tem essa transição guarda o estilo dos
+    /// filhos: [`ComputedStyle::skips_children`].)
+    fn concealed(&self, page: &Page, n: NodeId, now: f64) -> bool {
+        let mut cur = Some(part::owner(n));
+        while let Some(p) = cur {
+            let none = |s: &ComputedStyle| s.display == rush_style::Display::None;
+            if self.base.get(p).is_some_and(none)
+                && !self.state.get(&p).is_some_and(|s| s.tracks.leaving(now))
+            {
+                return true;
+            }
+            cur = page.doc.flat_parent(p);
+        }
+        false
+    }
+
+    /// Quem já entrou em cena, para a cópia da página.
+    pub fn entered(&self) -> &rush_dom::NodeSet {
+        &self.entered
     }
 
     /// Largura e altura da border box (para porcentagens em transformações).
@@ -1627,7 +1675,14 @@ impl Live {
 
     /// Este motor substitui outro, que tinha as faixas `old`: elas seguem de
     /// onde estavam (as do script só existem nele).
-    pub fn resume_tracks(&mut self, old: &rush_dom::NodeMap<Tracks>) {
+    /// `entered`: quem já tinha entrado em cena.
+    pub fn resume_tracks(&mut self, old: &rush_dom::NodeMap<Tracks>, entered: &rush_dom::NodeSet) {
+        for &n in entered {
+            if let Some(st) = self.state.get_mut(&n) {
+                st.tracks.trans.clear();
+            }
+            self.entered.insert(n);
+        }
         for (&n, t) in old {
             if self.base.get(n).is_none() {
                 continue;
@@ -1675,6 +1730,9 @@ impl Live {
                     }
                 }
             }
+            if t.entered {
+                self.entered.insert(t.node);
+            }
             let st = self.state.entry(t.node).or_default();
             st.tracks = t.tracks;
             st.tracks.begin(now);
@@ -1702,6 +1760,10 @@ impl Live {
 
     fn start_transition(&mut self, n: NodeId, old: &ComputedStyle, cur: &ComputedStyle, now: f64) {
         let old_or_new = |f: fn(&ComputedStyle) -> bool| f(old) || f(cur);
+        let leaving = |s: &NodeState| s.tracks.leaving(now);
+        if old.display == rush_style::Display::None && !self.state.get(&n).is_some_and(leaving) {
+            self.entered.remove(&n);
+        }
         if old_or_new(|s| s.transition.is_some()) {
             let bx = self.box_size(n);
             let st = self.state.entry(n).or_default();
@@ -2288,8 +2350,16 @@ impl Live {
             let Some(base) = self.base.get(n) else {
                 continue;
             };
+            // Quem sai com uma transição de `display` ainda aparece. Um
+            // `<dialog>` ou `popover` fechado já deixou a camada de cima, e
+            // apareceria em outro lugar.
             if base.display == rush_style::Display::None {
-                continue;
+                let left = |s: &NodeState| s.tracks.leaving(now);
+                let popup =
+                    tag == "dialog" || doc.element(n).is_some_and(|e| e.attr("popover").is_some());
+                if popup || !self.state.get(&n).is_some_and(left) {
+                    continue;
+                }
             }
             let heir_of = parent.map_or(0, |p| {
                 let o = color_owner[p.index()];
@@ -3840,6 +3910,7 @@ mod tests {
             f(&mut tracks);
             let seen = None;
             vec![Touched {
+                entered: false,
                 node: n,
                 tracks,
                 seen,

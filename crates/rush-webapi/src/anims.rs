@@ -64,6 +64,8 @@ pub(crate) struct Anims {
     touched: NodeMap<Option<Seen>>,
     /// O último estilo, na tela, de quem tem transições ou animações.
     rendered: NodeMap<Arc<ComputedStyle>>,
+    /// Quem já entrou em cena com o `@starting-style` dele.
+    entered: rush_dom::NodeSet,
     sources: HashMap<u64, Source>,
     watched: HashMap<u64, Watched>,
 }
@@ -201,6 +203,7 @@ pub(crate) fn give(s: &mut State, live: &mut Live, now: f64) -> bool {
     let list = touched.into_iter().map(|(node, seen)| Touched {
         node,
         tracks: s.anims.tracks.get(&node).cloned().unwrap_or_default(),
+        entered: s.anims.entered.contains(&node),
         seen,
     });
     live.adopt(list.collect(), now);
@@ -225,7 +228,7 @@ pub(crate) fn sync(s: &mut State, live: &mut Live, now: f64) {
     if s.anims.version.map(serial) != Some(serial(live.tracks_version())) {
         // O motor é outro: o que corria no anterior segue nele.
         s.anims.touched.clear();
-        live.resume_tracks(&s.anims.tracks);
+        live.resume_tracks(&s.anims.tracks, &s.anims.entered);
     }
     give(s, live, now);
     s.anims.now = now;
@@ -235,9 +238,7 @@ pub(crate) fn sync(s: &mut State, live: &mut Live, now: f64) {
     if s.anims.version != Some(live.tracks_version()) {
         s.anims.version = Some(live.tracks_version());
         s.anims.tracks = live.tracks();
-        let doc = &s.doc;
-        let alive = |n: NodeId| part::owner(n).index() < doc.len();
-        s.anims.rendered.retain(|n, _| alive(*n));
+        s.anims.entered.clone_from(live.entered());
     }
     s.anims.check(&mut s.tasks);
     crate::geom::set_moves(s, live.moves(now));
@@ -323,6 +324,9 @@ pub(crate) fn restyled(
         false => s.now() - s.anims.offset,
     };
     s.anims.now = now;
+    let tracks = &s.anims.tracks;
+    let kept = |n: &NodeId| tracks.contains_key(n) || styles.get(*n).is_some_and(animates);
+    s.anims.rendered.retain(|n, _| kept(n));
     for (n, old) in &changed {
         let Some(new) = styles.shared(*n) else {
             continue;
@@ -351,11 +355,12 @@ pub(crate) fn restyled(
         let old = changed.iter().find(|(c, _)| *c == n).map(|(_, old)| old);
         for (part, new) in part::list(n, &new) {
             let which = part::split(part).map_or(0, |p| p.1);
-            if old.and_then(|o| part_of(o, which)).is_none() {
+            let had = old.filter(|o| o.display != rush_style::Display::None);
+            if had.and_then(|o| part_of(o, which)).is_none() {
                 enter(s, part, new, now, fresh);
             }
         }
-        if old.is_none() {
+        if old.map_or(true, |o| o.display == rush_style::Display::None) {
             enter(s, n, &new, now, fresh);
         }
         if resolve_again(s, n) {
@@ -399,6 +404,9 @@ fn change(
     let bx = crate::geom::raw_size(s, n);
     let now = s.anims.now;
     let t = s.anims.tracks.entry(n).or_default();
+    if before.display == rush_style::Display::None && !t.leaving(now) {
+        s.anims.entered.remove(&n);
+    }
     let kept = t.clone();
     t.restyled(&before, &new, now, fresh, bx);
     let same = *t == kept;
@@ -418,14 +426,35 @@ fn change(
 
 /// `n` acaba de aparecer com o estilo `new`.
 fn enter(s: &mut State, n: NodeId, new: &ComputedStyle, now: f64, fresh: Clock) {
-    if new.animation.is_none() {
+    let first = new.ext().starting.is_some();
+    if new.animation.is_none() && !first || concealed(s, n) {
         return;
     }
     let mut t = s.anims.tracks.get(&n).cloned().unwrap_or_default();
-    if t.sync_css(new, now, fresh) {
+    let bx = crate::geom::raw_size(s, n);
+    let came = first && s.anims.entered.insert(n) && t.enter(new, now, fresh, bx);
+    if t.sync_css(new, now, fresh) || came {
         let kept = s.anims.tracks.insert(n, t).unwrap_or_default();
         touch(s, n, &kept);
     }
+}
+
+/// `n`, ou alguém em volta, está com `display: none`?
+fn concealed(s: &State, n: NodeId) -> bool {
+    let Some(styles) = s.styles() else {
+        return true;
+    };
+    let mut cur = Some(part::owner(n));
+    while let Some(p) = cur {
+        if styles
+            .get(p)
+            .is_some_and(|c| c.display == rush_style::Display::None)
+        {
+            return true;
+        }
+        cur = s.doc.flat_parent(p);
+    }
+    false
 }
 
 /// O pseudo-elemento `n` deixou de existir.

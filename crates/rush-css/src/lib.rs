@@ -282,6 +282,9 @@ pub struct StyleRule {
     pub container: Option<Arc<Vec<ContainerQuery>>>,
     /// `@scope` em volta da regra, de fora para dentro.
     pub scope: Option<Arc<Vec<ScopeRule>>>,
+    /// Dentro de `@starting-style`: só diz de onde partem as transições de
+    /// quem acaba de aparecer.
+    pub starting: bool,
     /// Linha (contada de 1) da regra na folha, para as ferramentas de
     /// desenvolvedor; 0 quando desconhecida.
     pub line: u32,
@@ -666,6 +669,7 @@ pub fn parse_stylesheet(src: &str) -> Stylesheet {
         layer_name: String::new(),
         container: None,
         scope: None,
+        starting: false,
     };
     p.rules(&mut sheet, &ctx, false);
     sheet.layers = p.layers.into_iter().map(Into::into).collect();
@@ -680,6 +684,7 @@ struct Ctx {
     layer_name: String,
     container: Option<Arc<Vec<ContainerQuery>>>,
     scope: Option<Arc<Vec<ScopeRule>>>,
+    starting: bool,
 }
 
 struct Parser<'a> {
@@ -937,6 +942,14 @@ impl<'a> Parser<'a> {
             layer_name: full,
             container: ctx.container.clone(),
             scope: ctx.scope.clone(),
+            starting: ctx.starting,
+        }
+    }
+
+    fn with_starting(ctx: &Ctx) -> Ctx {
+        Ctx {
+            starting: true,
+            ..ctx.clone()
         }
     }
 
@@ -1069,6 +1082,9 @@ impl<'a> Parser<'a> {
                                 let c = Self::with_scope(ctx, &prelude);
                                 self.rules(sheet, &c, true);
                             }
+                            "starting-style" => {
+                                self.rules(sheet, &Self::with_starting(ctx), true);
+                            }
                             "page" => {
                                 let body = self.block();
                                 sheet.pages.push(page_rule(&prelude, body, ctx));
@@ -1161,6 +1177,7 @@ impl<'a> Parser<'a> {
                     layer: ctx.layer,
                     container: ctx.container.clone(),
                     scope: ctx.scope.clone(),
+                    starting: ctx.starting,
                     line,
                 });
             }
@@ -1193,6 +1210,9 @@ impl<'a> Parser<'a> {
                     "scope" => {
                         let c = Self::with_scope(ctx, rest);
                         self.style_body(sheet, parents, body, &c);
+                    }
+                    "starting-style" => {
+                        self.style_body(sheet, parents, body, &Self::with_starting(ctx));
                     }
                     _ => {}
                 }
@@ -1568,7 +1588,7 @@ fn supports_in_parens(t: &[&Token], i: &mut usize) -> Option<bool> {
                 "at-rule" => matches!(args.first(), Some(Token::AtKeyword(k)) if matches!(
                     &*k.to_ascii_lowercase(),
                     "scope" | "container" | "layer" | "media" | "supports" | "property"
-                        | "font-face" | "keyframes" | "page" | "import"
+                        | "font-face" | "keyframes" | "page" | "import" | "starting-style"
                 )),
                 _ => false,
             })
