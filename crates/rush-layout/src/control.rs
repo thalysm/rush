@@ -1172,12 +1172,23 @@ impl Lay<'_> {
         let w = self.m.advance(&c.label, &font);
         let mut area = content;
         if c.kind == CtlKind::Select {
-            // Seta do Chrome: um "v" fino à direita.
-            let (ax, ay) = (content.right() - 14.0, content.y + content.h / 2.0 - 1.8);
+            // Seta do Chrome: um "v" fino a 4px da borda do fim, onde quer
+            // que o `padding` ponha o texto.
+            let rtl = s.inh().rtl;
+            let ax = if rtl {
+                content.x - s.padding[LEFT].or_zero(0.0) + 4.0
+            } else {
+                content.right() + s.padding[RIGHT].or_zero(0.0) - 12.0
+            };
+            let ay = content.y + content.h / 2.0 - 1.8;
             let tip = (ax + 4.0, ay + 4.0);
             self.stroke((ax, ay), tip, 1.7, s.color);
             self.stroke(tip, (ax + 8.0, ay), 1.7, s.color);
-            area.x += SELECT_PAD;
+            area.x += if rtl {
+                SELECT_ARROW - SELECT_PAD
+            } else {
+                SELECT_PAD
+            };
             area.w = (area.w - SELECT_ARROW).max(0.0);
         }
         if c.label.is_empty() {

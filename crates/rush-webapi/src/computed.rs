@@ -296,6 +296,30 @@ fn used_margin(s: &State, id: NodeId, st: &ComputedStyle, i: usize) -> Option<St
     .max(0.0)))
 }
 
+/// Trilhas usadas de uma grade: `[nome] 100px 20px`.
+fn used_tracks(s: &State, id: NodeId, st: &ComputedStyle, rows: bool) -> Option<String> {
+    let spec = if rows { &st.grid_rows } else { &st.grid_cols };
+    if !st.display.is_grid() || spec.as_ref().is_some_and(|g| g.subgrid) {
+        return None;
+    }
+    let g = s.grids.get(&id)?;
+    let (tracks, names) = if rows {
+        (&g.rows, &g.row_names)
+    } else {
+        (&g.cols, &g.col_names)
+    };
+    let mut out: Vec<String> = Vec::with_capacity(tracks.len());
+    for i in 0..=tracks.len() {
+        let here = names.iter().filter(|n| n.0 == i).map(|n| &*n.1);
+        let here = here.collect::<Vec<_>>().join(" ");
+        if !here.is_empty() {
+            out.push(format!("[{here}]"));
+        }
+        out.extend(tracks.get(i).map(|t| px(t.1)));
+    }
+    (!tracks.is_empty()).then(|| out.join(" "))
+}
+
 /// `min-width: auto` só existe em itens flexíveis e de grade; fora deles o
 /// Chrome responde `0px`.
 fn used_min(l: Len, item: bool) -> String {
@@ -464,6 +488,10 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
                 _ => len(if h { st.height } else { st.width }, 0.0),
             }
         }
+        "grid-template-columns" | "grid-template-rows" => {
+            bx?;
+            used_tracks(s, id, st, name == "grid-template-rows")?
+        }
         "min-width" => used_min(st.min_width, item),
         "max-width" => match st.max_width {
             Len::Auto => "none".into(),
@@ -565,6 +593,7 @@ fn style_of(s: &State, t: Style) -> Option<&ComputedStyle> {
     match t.pseudo? {
         PseudoElement::Before => p.before.as_ref(),
         PseudoElement::After => p.after.as_ref(),
+        PseudoElement::FirstLetter => p.first_letter.as_ref(),
         PseudoElement::Marker => p.marker.as_ref(),
         PseudoElement::Placeholder => p.placeholder.as_ref(),
         PseudoElement::Selection => p.selection.as_ref(),
@@ -580,6 +609,7 @@ fn needs_box(name: &str) -> bool {
         "width" | "height" | "top" | "right" | "bottom" | "left" | "transform" | "transform-origin"
     ) || name.starts_with("margin-")
         || name.starts_with("padding-")
+        || name.starts_with("grid-template-")
 }
 
 /// Medidas e cor de que os comprimentos relativos dependem.

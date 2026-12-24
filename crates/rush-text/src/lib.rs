@@ -1719,7 +1719,7 @@ impl TextMeasurer for Fonts {
             if space {
                 let c = seg.chars().next().unwrap_or(' ');
                 if let Some(g) = r.resolve(chain, c, font.size) {
-                    w += g.advance + ls;
+                    w += g.advance + ls + font.word_spacing;
                 }
             } else {
                 let s = r.word(chain, font, seg);
@@ -1834,7 +1834,7 @@ impl GlyphSource for Fonts {
                 if space {
                     let c = seg.chars().next().unwrap_or(' ');
                     if let Some(g) = r.resolve(chain, c, font.size) {
-                        pen += g.advance + ls;
+                        pen += g.advance + ls + font.word_spacing;
                     }
                     continue;
                 }
@@ -1883,7 +1883,7 @@ impl rush_gfx::GlyphRuns for Fonts {
                         color: false,
                         chars: (ci, ci + 1),
                     });
-                    pen += g.advance + ls;
+                    pen += g.advance + ls + font.word_spacing;
                 }
                 ci += n;
                 continue;

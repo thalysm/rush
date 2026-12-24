@@ -920,6 +920,7 @@ impl PageJs {
             .collect();
         let size = (live.tree.scroll_width, live.tree.height);
         self.web.set_boxes(page, size, boxes, &live.tree.scrolls);
+        self.web.set_stuck(live.stuck().clone());
         self.web.set_texts(page, &live.tree);
     }
 

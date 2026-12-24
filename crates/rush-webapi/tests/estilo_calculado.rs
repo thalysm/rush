@@ -469,6 +469,53 @@ fn zoom_aumenta_a_caixa_e_nao_o_valor_lido() {
 }
 
 #[test]
+fn rolagem_com_zoom_encaixa_e_respeita_as_margens() {
+    check(
+        "<!DOCTYPE html><style>body { margin: 0 } .c { zoom: 2; width: 50px; height: 50px; overflow: auto }
+         .c div { height: 100px } #s { scroll-snap-type: y mandatory } #s div { scroll-snap-align: start }
+         #m { scroll-padding-top: 5px } #d { scroll-margin-top: 10px }</style>
+         <div class=c id=s><div></div><div></div><div></div><div></div></div>
+         <div class=c id=m><div></div><div></div><div id=d></div><div></div></div>",
+        "",
+        &[
+            ("s.scrollTop = 80, s.scrollTop", "100"),
+            ("s.scrollBy(0, 10), s.scrollTop", "200"),
+            ("s.scrollTo({ top: 310 }), s.scrollTop", "300"),
+            ("s.scrollTo(0, 9999), s.scrollTop", "300"),
+            ("m.scrollTo(0, 30), m.scrollBy(0, 12), m.scrollTop", "42"),
+            ("d.scrollIntoView(), m.scrollTop", "185"),
+        ],
+    );
+}
+
+#[test]
+fn decoracao_do_texto_e_aceita_e_lida() {
+    check(
+        "<style>#a { zoom: 2; word-spacing: 3px; text-underline-offset: 4px;
+         text-decoration: underline wavy 2px; text-align-last: center }</style><p id=a>x</p>",
+        "const v = k => getComputedStyle(a)[k]; const ok = (p, x) => CSS.supports(p, x) + ''",
+        &[
+            ("v('wordSpacing') + v('textUnderlineOffset')", "3px4px"),
+            (
+                "v('textDecorationThickness') + v('textDecorationStyle')",
+                "2pxwavy",
+            ),
+            ("ok('text-decoration-style', 'wavy')", "true"),
+            ("ok('text-decoration', 'underline dotted red 2px')", "true"),
+            ("ok('text-decoration-thickness', 'from-font')", "true"),
+            (
+                "ok('text-underline-offset', '10%') + ok('word-spacing', '-1px')",
+                "truetrue",
+            ),
+            (
+                "ok('text-decoration-style', 'zigzag') + ok('word-spacing', 'auto')",
+                "falsefalse",
+            ),
+        ],
+    );
+}
+
+#[test]
 fn propriedade_animada_vale_para_quem_a_usa() {
     use rush_style::anim::{AnimValue, Prop, Shown};
     let (mut p, mut w) = page(

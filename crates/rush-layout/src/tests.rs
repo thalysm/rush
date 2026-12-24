@@ -3,12 +3,19 @@ use rush_css::parse_stylesheet;
 use rush_gfx::LineMetrics;
 use rush_style::{compute_styles, StyleContext};
 
+mod canvas;
+mod grid;
+mod pintura;
+mod sticky;
+mod texto;
+
 /// Fonte monoespaçada fictícia: cada caractere mede metade do tamanho.
 struct Fixed;
 
 impl TextMeasurer for Fixed {
     fn advance(&self, text: &str, font: &FontSpec) -> f32 {
         text.chars().count() as f32 * (font.size * 0.5 + font.letter_spacing)
+            + text.matches(' ').count() as f32 * font.word_spacing
     }
 
     fn line_metrics(&self, font: &FontSpec) -> LineMetrics {
@@ -709,20 +716,14 @@ fn sticky_and_overflow_scroll_clamp_correctly() {
         &rush_dom::NodeMap::default(),
     );
     assert_eq!(tree.sticky.len(), 1);
-    let sb = &tree.sticky[0];
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 0.0, 200.0, 100.0), &[]),
-        (0.0, 10.0)
-    );
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 80.0, 200.0, 100.0), &[]),
-        (0.0, 90.0)
-    );
+    let off = |y: f32| {
+        let view = Rect::new(0.0, y, 200.0, 100.0);
+        crate::sticky::offsets(&tree.sticky, view, &|_| [0.0; 2])[0]
+    };
+    assert_eq!(off(0.0), (0.0, 10.0));
+    assert_eq!(off(80.0), (0.0, 90.0));
     // Clampado no limite inferior do contêiner (bounds.bottom() - rect.h = 300 - 40 = 260).
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 500.0, 200.0, 100.0), &[]),
-        (0.0, 260.0)
-    );
+    assert_eq!(off(500.0), (0.0, 260.0));
 
     // Caixa com overflow:auto desloca o conteúdo interno quando há box_scroll.
     let sdoc = rush_html::parse(
@@ -2847,4 +2848,28 @@ fn find_handles_ten_thousand_matches_in_one_line() {
     assert_eq!(f.len(), 10_000);
     assert!((f[9_999].rects[0].x - 9_999.0 * 32.0).abs() < 1.0);
     assert!(at.elapsed().as_secs() < 3, "{:?}", at.elapsed());
+}
+
+#[test]
+fn select_arrow_stays_by_the_border() {
+    // Texto de 144px; a seta (8px) fica entre ele e a borda, sem encostar.
+    let html = "<select><option>Português (pt-BR)</select>";
+    let ends = |css: &str| {
+        let css = format!("body{{margin:0}} select{{font:16px x;margin:0;{css}}}");
+        let t = lay(html, &css, 400.0);
+        let dots = t.items.iter().filter_map(|i| match i {
+            DisplayItem::RoundRect { rect, .. } if rect.w < 2.0 => Some(rect.x + rect.w / 2.0),
+            _ => None,
+        });
+        let (lo, hi) = dots.fold((f32::MAX, f32::MIN), |m, x| (m.0.min(x), m.1.max(x)));
+        (texts(&t)[0].0, lo, hi)
+    };
+    let text = "Português (pt-BR)".chars().count() as f32 * 8.0;
+    let end = 1.0 + 4.0 + text;
+    assert_eq!(ends(""), (5.0, end + 4.0, end + 12.0));
+    // O `padding` afasta o texto, não a seta.
+    let x = ends("padding:0 30px");
+    assert_eq!(x, (35.0, end + 64.0, end + 72.0));
+    // Da direita para a esquerda, ela fica do outro lado.
+    assert_eq!(ends("direction:rtl"), (17.0, 5.0, 13.0));
 }

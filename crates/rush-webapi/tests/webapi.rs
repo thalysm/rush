@@ -476,6 +476,26 @@ fn history_push_state() {
     assert!(web.scroll_manual());
 }
 
+/// O que gruda na rolagem é medido (e achado pelo ponto) onde aparece.
+#[test]
+fn stuck_elements_are_measured_where_they_show() {
+    let html = "<style>body{margin:0} div{height:40px} .k{position:sticky;top:0}</style>
+        <div style='height:200px'></div><div class=k id=n><b id=b>x</b></div>
+        <div id=sc style='height:100px;overflow:auto'><div class=k id=t>t</div><div style='height:900px'></div></div>
+        <div style='height:3000px'></div>";
+    let (mut page, mut web) = page_with(html, &[]);
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    let r = eval(
+        &mut page,
+        &mut web,
+        "const y = e => e.getBoundingClientRect().top, dt = y(t) - y(sc);
+         scrollTo(0, 500); sc.scrollTop = 70;
+         [y(n), y(b) - y(n), n.offsetTop, document.elementFromPoint(5, 5) === b,
+          y(t) - y(sc) - dt, t.offsetTop - sc.offsetTop].join()",
+    );
+    assert_eq!(r, "0,0,500,true,0,70");
+}
+
 #[test]
 fn fragments_scroll_and_become_the_target() {
     let css = "html { scroll-padding-top: 50px } h2 { scroll-margin-top: 10px; height: 20px;
@@ -1759,6 +1779,9 @@ fn inner_boxes_scroll_from_js_and_fire_scroll() {
     // Rola, limita ao conteúdo e avisa uma vez só, sem subir na árvore.
     eval(&mut page, &mut web, "c.scrollTop = 250; c.scrollBy(0, 50)");
     assert_eq!(eval(&mut page, &mut web, "c.scrollTop"), "300");
+    // Antes do próximo quadro, o ponto já acha quem rolou até ali.
+    let hit = "document.elementFromPoint(5, 5).id";
+    assert_eq!(eval(&mut page, &mut web, hit), "l6");
     let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
     assert_eq!(
         eval(&mut page, &mut web, "log + ' ' + bubbled"),
@@ -1788,4 +1811,163 @@ fn inner_boxes_scroll_from_js_and_fire_scroll() {
         eval(&mut page, &mut web, "n.scrollTop = 30; n.scrollTop"),
         "0"
     );
+}
+
+#[test]
+fn scroll_size_counts_cut_lines() {
+    let (mut page, mut web) = page_with(
+        r#"<style>body{margin:0;font:20px/20px x} div{width:100px;overflow:hidden}
+           #a{white-space:nowrap;text-overflow:ellipsis} #b{height:40px} #b p{margin:0}
+           #c{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+           #d{overflow:visible;height:20px} #e{height:20px;padding-bottom:7px}
+           #f{overflow:visible;height:20px} #f div{height:20px}</style>
+           <div id=a>aaaaaaaaaa bbbbbbbbbb</div>
+           <div id=b><p>aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd</p></div>
+           <div id=c>aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd</div>
+           <div id=d>aaaaaaaaaa bbbbbbbbbb</div>
+           <div id=e>aaaaaaaaaa bbbbbbbbbb</div>
+           <div id=f><div>aaaaaaaaaa bbbbbbbbbb cccccccccc</div></div>
+           <div id=g>aaaa</div>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    let mut size = |id: &str| {
+        let js = format!(
+            "var x = document.getElementById('{id}'); x.scrollWidth + 'x' + x.scrollHeight"
+        );
+        eval(&mut page, &mut web, &js)
+    };
+    // Texto cortado por reticências: a largura inteira.
+    assert_eq!(size("a"), "210x20");
+    assert_eq!(size("b"), "100x80");
+    assert_eq!(size("c"), "100x80");
+    assert_eq!(size("d"), "100x40");
+    assert_eq!(size("e"), "100x47");
+    // O que a caixa de dentro recorta não conta na de fora.
+    assert_eq!(size("f"), "100x20");
+    assert_eq!(size("g"), "100x20");
+}
+
+#[test]
+fn grid_template_is_resolved_to_used_tracks() {
+    let (mut page, mut web) = page_with(
+        r#"<style>body{margin:0} div{display:grid;width:400px}
+           #a{grid-template-columns:[ini] 1fr [meio] 3fr [fim];gap:0}
+           #b{grid-template-columns:repeat(auto-fill,minmax(90px,1fr));column-gap:10px;grid-auto-rows:30px}
+           #c{display:none;grid-template-columns:1fr 2fr}</style>
+           <div id=a><i></i></div><div id=b><i></i><i></i></div><div id=c></div>
+           <div id=d></div>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    let mut get = |id: &str, prop: &str| {
+        let js = format!("getComputedStyle(document.getElementById('{id}')).{prop}");
+        eval(&mut page, &mut web, &js)
+    };
+    let cols = "gridTemplateColumns";
+    assert_eq!(get("a", cols), "[ini] 100px [meio] 300px [fim]");
+    assert_eq!(get("b", cols), "92.5px 92.5px 92.5px 92.5px");
+    assert_eq!(get("b", "gridTemplateRows"), "30px");
+    // Sem caixa, vale o que foi declarado.
+    assert_eq!(get("c", cols), "1fr 2fr");
+    assert_eq!(get("d", cols), "none");
+}
+
+#[test]
+fn smooth_scrolling_moves_a_frame_at_a_time() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0;height:3000px} #c{width:100px;height:100px;overflow:auto;scroll-behavior:smooth}
+         #c div{height:1000px}</style><div id=c><div></div></div>
+         <script>var c = document.getElementById('c'), log = [], ends = [];
+           addEventListener('scroll', function () { log.push(scrollY) });
+           addEventListener('scrollend', function (e) { ends.push('janela ' + scrollY) });
+           c.addEventListener('scrollend', function (e) { ends.push('caixa ' + c.scrollTop + e.bubbles) });
+           function now(s) { return Math.round(eval(s)) }</script>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    let frame = |page: &mut Page, web: &mut WebRuntime, ms: f64| {
+        web.advance_clock(ms);
+        web.run_animation_frame(page);
+        let _ = web.layout(page, 800.0, 600.0, &FixedMeasurer);
+    };
+    eval(
+        &mut page,
+        &mut web,
+        "scrollTo({top: 900, behavior: 'smooth'})",
+    );
+    assert_eq!(eval(&mut page, &mut web, "scrollY"), "0");
+    // 30 quadros (a raiz de 900): na metade, meio caminho.
+    frame(&mut page, &mut web, 250.0);
+    assert_eq!(eval(&mut page, &mut web, "now('scrollY')"), "450");
+    assert_eq!(eval(&mut page, &mut web, "ends.length"), "0");
+    frame(&mut page, &mut web, 300.0);
+    frame(&mut page, &mut web, 20.0);
+    assert_eq!(eval(&mut page, &mut web, "ends.join()"), "janela 900");
+    assert_eq!(eval(&mut page, &mut web, "log.length"), "2");
+    // `scroll-behavior` vale para `scrollTop`, menos com `instant`.
+    eval(&mut page, &mut web, "ends = []; c.scrollTop = 400");
+    assert_eq!(eval(&mut page, &mut web, "c.scrollTop"), "0");
+    for _ in 0..4 {
+        frame(&mut page, &mut web, 200.0);
+    }
+    assert_eq!(eval(&mut page, &mut web, "ends.join()"), "caixa 400false");
+    let js = "c.scrollTo({top: 50, behavior: 'instant'}); c.scrollTop";
+    assert_eq!(eval(&mut page, &mut web, js), "50");
+    // A pessoa rola no meio: a rolagem suave para ali.
+    eval(
+        &mut page,
+        &mut web,
+        "scrollTo({top: 0, behavior: 'smooth'})",
+    );
+    frame(&mut page, &mut web, 100.0);
+    web.scrolled(&mut page, 0.0, 700.0);
+    frame(&mut page, &mut web, 300.0);
+    assert_eq!(eval(&mut page, &mut web, "scrollY"), "700");
+    // A página larga também anda para o lado aos poucos.
+    let js = "document.body.style.width = '2000px'; document.body.offsetWidth";
+    assert_eq!(eval(&mut page, &mut web, js), "2000");
+    let js = "scrollTo({left: 5000, behavior: 'smooth'}); scrollX";
+    assert_eq!(eval(&mut page, &mut web, js), "0");
+    frame(&mut page, &mut web, 100.0);
+    let js = "scrollX > 0 && scrollX < 1200";
+    assert_eq!(eval(&mut page, &mut web, js), "true");
+    frame(&mut page, &mut web, 800.0);
+    assert_eq!(
+        eval(&mut page, &mut web, "scrollX + ',' + scrollY"),
+        "1200,700"
+    );
+    let bad = "try { scrollTo({behavior: 'x'}) } catch (e) { e.name }";
+    assert_eq!(eval(&mut page, &mut web, bad), "TypeError");
+}
+
+#[test]
+fn script_scrolling_snaps_and_honors_margins() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0} #c{display:flex;width:300px;height:100px;overflow:auto;
+         scroll-snap-type:x mandatory;scroll-padding-left:10px}
+         #c div{flex:none;width:200px;scroll-snap-align:start;background:red}
+         #v{height:100px;overflow:auto;scroll-padding:5px 0} #v div{height:80px} #x{scroll-margin:7px}</style>
+         <div id=c><div></div><div></div><div></div><div></div><div></div></div>
+         <div id=v><div></div><div></div><div id=x></div><div></div><div></div></div>
+         <script>var c = document.getElementById('c'), v = document.getElementById('v')</script>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    let mut x = |js: &str| {
+        let got = eval(&mut page, &mut web, &format!("{js}; c.scrollLeft"));
+        let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+        got
+    };
+    assert_eq!(x("c.scrollLeft = 260"), "190");
+    // Um pouco adiante já leva ao próximo.
+    assert_eq!(x("c.scrollBy(30, 0)"), "390");
+    assert_eq!(x("c.scrollBy(-30, 0)"), "190");
+    assert_eq!(x("c.scrollTo(0, 0)"), "0");
+    let js = "document.getElementById('x').scrollIntoView(); v.scrollTop";
+    assert_eq!(eval(&mut page, &mut web, js), "148");
 }
