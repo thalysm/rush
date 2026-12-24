@@ -21,6 +21,7 @@ pub mod inspect;
 mod invalidation;
 pub mod matched;
 mod par;
+pub mod part;
 mod pseudo;
 mod sheets;
 pub mod state;
@@ -85,24 +86,42 @@ pub struct Styles {
     /// Nós de texto que mostram um trecho de outro (a primeira letra e o
     /// resto): o nó do documento e o byte em que o trecho começa.
     pub excerpts: rush_dom::NodeMap<(NodeId, u32)>,
+    /// O endereço ([`part`]) dos pseudo-elementos que viraram nós numa cópia
+    /// do documento, para os que o motor marcou.
+    pub parts: rush_dom::NodeMap<NodeId>,
 }
 
 impl Styles {
     pub fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
-        let i = *self.map.get(id.index())?;
-        self.table.get(i as usize).map(|s| &**s)
+        match self.map.get(id.index()) {
+            Some(&i) => self.table.get(i as usize).map(|s| &**s),
+            None => self.part(id),
+        }
+    }
+
+    #[cold]
+    fn part(&self, id: NodeId) -> Option<&ComputedStyle> {
+        let (host, which) = part::split(id)?;
+        self.get(host)?.pseudo.as_deref()?.part(which)
     }
 
     /// Como [`Styles::get`], para guardar sem copiar o estilo.
     pub fn shared(&self, id: NodeId) -> Option<Arc<ComputedStyle>> {
-        let i = *self.map.get(id.index())?;
-        self.table.get(i as usize).cloned()
+        match self.map.get(id.index()) {
+            Some(&i) => self.table.get(i as usize).cloned(),
+            None => self.part(id).cloned().map(Arc::new),
+        }
     }
 
     /// Estilo de `id` para mudar só este elemento (a entrada deixa de ser
     /// compartilhada com os irmãos). Usado pelo motor para aplicar valores
     /// animados antes do layout.
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut ComputedStyle> {
+        if let Some((host, which)) = part::split(id) {
+            self.part(id)?;
+            let p = self.get_mut(host)?.pseudo.as_mut()?;
+            return Arc::make_mut(p).part_mut(which);
+        }
         let i = *self.map.get(id.index())? as usize;
         let s = self.table.get(i)?.clone();
         self.table.push(s);
@@ -2197,21 +2216,33 @@ impl<'a> Cascade<'a> {
             };
         }
         s.finalize();
-        if s.animation.is_some() {
-            let resolve = |v: &[Value]| {
-                if has_var(v) {
-                    substitute(v, &vars, 0)
-                } else {
-                    Some(v.to_vec())
-                }
-            };
-            self.keyframes.bind(&mut s, &resolve, &c, parent_style);
-        }
+        self.bind_keyframes(&mut s, &vars, &c, parent_style);
         One {
             style: s,
             vars,
             raw,
         }
+    }
+
+    /// Liga as animações de `s` aos quadros das `@keyframes`.
+    fn bind_keyframes(
+        &self,
+        s: &mut ComputedStyle,
+        vars: &Vars,
+        c: &LenCtx,
+        parent_style: Option<&ComputedStyle>,
+    ) {
+        if s.animation.is_none() {
+            return;
+        }
+        let resolve = |v: &[Value]| {
+            if has_var(v) {
+                substitute(v, vars, 0)
+            } else {
+                Some(v.to_vec())
+            }
+        };
+        self.keyframes.bind(s, &resolve, c, parent_style);
     }
 
     /// Aplica as declarações já ordenadas pela cascata: primeiro o tamanho
@@ -2462,7 +2493,7 @@ impl<'a> Cascade<'a> {
                 VarScope::child(vars, &own)
             };
             let mut ps = ComputedStyle::inherit_from(host);
-            self.cascade_decls(&mut ps, id, &list, &scope, root_font, Some(host));
+            let units = self.cascade_decls(&mut ps, id, &list, &scope, root_font, Some(host));
             if pe == PseudoElement::FirstLetter {
                 // Só `float` o tira da linha (css-pseudo-4, 2.2).
                 ps.display = Display::Inline;
@@ -2475,6 +2506,7 @@ impl<'a> Cascade<'a> {
                 ps.ext_mut().top = host.ext().top.map(|t| t - 1);
             }
             ps.finalize();
+            self.bind_keyframes(&mut ps, &scope, &units, Some(host));
             let keep = match pe {
                 PseudoElement::Before | PseudoElement::After => {
                     ps.display != Display::None && ps.ext().content.is_some()
@@ -2581,6 +2613,7 @@ pub fn compute_styles_memo(
     let cascade = Cascade::new(doc, author, ctx);
     let mut styles = Styles {
         excerpts: Default::default(),
+        parts: Default::default(),
         map: vec![u32::MAX; doc.len()],
         table: Vec::new(),
         all_boxes: false,

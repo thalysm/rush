@@ -140,17 +140,25 @@
     if (!new.target) throw new TypeError("Failed to construct 'KeyframeEffect': Please use the 'new' operator.");
     if (target instanceof KeyframeEffectC) {
       var s = target._e;
-      def(this, '_e', { target: s.target, timing: Object.assign({}, s.timing), frames: s.frames, composite: s.composite, anim: null });
+      def(this, '_e', { target: s.target, pseudo: s.pseudo, timing: Object.assign({}, s.timing), frames: s.frames, composite: s.composite, anim: null });
       return;
     }
     if (target !== null && !(target instanceof G.Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
     def(this, '_e', newEffect(target, frames, o));
   });
+  // Os pseudo-elementos que têm caixa própria no motor.
+  function pseudoOf(v) {
+    if (v === null || v === undefined) return '';
+    v = String(v).toLowerCase();
+    if (/^:(before|after)$/.test(v)) v = ':' + v;
+    if (/^::(before|after|backdrop)$/.test(v)) return v;
+    if (!/^::[a-z-]+(\(.*\))?$/.test(v)) throw new DOMException("'" + v + "' is not a valid pseudo-element selector.", 'SyntaxError');
+    throw new DOMException("Animating '" + v + "' is not supported.", 'NotSupportedError');
+  }
   function newEffect(target, frames, o) {
     if (typeof o === 'number' || o === undefined || o === null) o = o ? { duration: o } : {};
-    if (o.pseudoElement) throw new DOMException('Animating a pseudo-element from script is not supported.', 'NotSupportedError');
     return {
-      target: target, timing: setTiming(NO_TIMING, o), frames: readFrames(frames),
+      target: target, pseudo: pseudoOf(o.pseudoElement), timing: setTiming(NO_TIMING, o), frames: readFrames(frames),
       composite: o.composite === undefined ? 'replace' : oneOf(COMPOSITES, o.composite, 'CompositeOperation'), anim: null
     };
   }
@@ -208,7 +216,10 @@
     this._e.composite = String(v);
     effectChanged(this._e);
   });
-  getter(KeyframeEffectC.prototype, 'pseudoElement', function () { return null; });
+  getter(KeyframeEffectC.prototype, 'pseudoElement', function () { return this._e.pseudo || null; }, function (v) {
+    this._e.pseudo = pseudoOf(v);
+    effectChanged(this._e);
+  });
   function effectChanged(e) {
     if (!e.anim) return;
     var a = e.anim._a;
@@ -308,7 +319,7 @@
       var row = [f.computed, f.easing, f.composite === 'auto' ? 'replace' : f.composite];
       f.props.forEach(function (p) { row.push(p[1], p[2]); });
       return row;
-    }));
+    }), e.pseudo);
     a.on = true;
   }
   function detach(a) {
@@ -371,12 +382,12 @@
   // Uma animação que terminou e segura o valor (`fill`) sai quando outras
   // mais novas, também terminadas, cobrem tudo o que ela mostra (seção 5.5).
   function replaceOlder(a) {
-    var target = a.effect && a.effect._e.target, covered = {};
+    var target = a.effect && a.effect._e.target, pseudo = a.effect && a.effect._e.pseudo, covered = {};
     if (!target || a.css) return;
     var list = [];
     ANIMS.forEach(function (o) {
       var b = o._a;
-      if (!b.css && b.on && b.effect && b.effect._e.target === target && stateOf(b) === 'finished') list.push(b);
+      if (!b.css && b.on && b.effect && b.effect._e.target === target && b.effect._e.pseudo === pseudo && stateOf(b) === 'finished') list.push(b);
     });
     list.sort(function (x, y) { return y.id - x.id; }).forEach(function (b) {
       var props = [];
@@ -600,7 +611,7 @@
     commitStyles: function () {
       var a = this._a, e = a.effect && a.effect._e, el = e && e.target;
       if (!el) return;
-      if (!(el instanceof G.HTMLElement || el instanceof G.SVGElement)) throw new DOMException("Failed to execute 'commitStyles' on 'Animation': Target element does not support 'style' attribute.", 'NoModificationAllowedError');
+      if (e.pseudo || !(el instanceof G.HTMLElement || el instanceof G.SVGElement)) throw new DOMException("Failed to execute 'commitStyles' on 'Animation': Target element does not support 'style' attribute.", 'NoModificationAllowedError');
       if (!el.isConnected || !N.rect(el)) invalid('commitStyles', 'Target element is not rendered.');
       pull(a);
       if (computedTiming(e).progress === null) return;
@@ -637,7 +648,7 @@
       if (!f) at.set(x[0], f = { offset: x[0], computed: x[0], easing: x[3], composite: 'auto', props: [] });
       f.props.push([x[1].replace(/^-/, '').replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); }), x[1], x[2]]);
     });
-    def(e, '_e', { target: r[1], timing: { delay: t[0], endDelay: 0, fill: t[4], iterationStart: 0, iterations: t[2], duration: t[1], direction: t[3], easing: t[5] }, frames: Array.from(at.values()), composite: 'replace', anim: null });
+    def(e, '_e', { target: r[1], pseudo: r[4], timing: { delay: t[0], endDelay: 0, fill: t[4], iterationStart: 0, iterations: t[2], duration: t[1], direction: t[3], easing: t[5] }, frames: Array.from(at.values()), composite: 'replace', anim: null });
     var a = setup(o, r[0], e, DOC_TIMELINE);
     a.name = r[3];
     a.css = a.on = true;
@@ -655,14 +666,14 @@
     return stateOf(a) !== 'finished' || computedTiming(a.effect._e).progress !== null;
   }
   function animationsOf(test) {
-    var out = N.cssAnims().filter(function (r) { return test(r[1]); }).map(cssAnimation), rest = [];
-    ANIMS.forEach(function (o) { if (!o._a.css && o._a.effect && test(o._a.effect._e.target)) rest.push(o); });
+    var out = N.cssAnims().filter(function (r) { return test(r[1], r[4]); }).map(cssAnimation), rest = [];
+    ANIMS.forEach(function (o) { if (!o._a.css && o._a.effect && test(o._a.effect._e.target, o._a.effect._e.pseudo)) rest.push(o); });
     rest.sort(function (x, y) { return x._a.id - y._a.id; });
     return out.concat(rest).filter(relevant);
   }
   def(G.Element.prototype, 'getAnimations', function getAnimations(o) {
     var el = this, deep = !!(o && o.subtree);
-    return animationsOf(function (e) { return e === el || deep && el.contains(e); });
+    return animationsOf(function (e, pseudo) { return e === el && !pseudo || deep && el.contains(e); });
   });
   [SRP, G.Document.prototype].forEach(function (p) {
     def(p, 'getAnimations', function getAnimations() {
@@ -671,9 +682,9 @@
     });
   });
 
-  function animEvent(el, type, name, elapsed) {
+  function animEvent(el, type, name, elapsed, pseudo) {
     var tr = type.charCodeAt(0) === 116;
-    var init = { bubbles: true, cancelable: type === 'transitionend', elapsedTime: elapsed };
+    var init = { bubbles: true, cancelable: type === 'transitionend', elapsedTime: elapsed, pseudoElement: pseudo };
     init[tr ? 'propertyName' : 'animationName'] = name;
     dispatch(el, trusted(tr ? G.TransitionEvent : G.AnimationEvent, type, init));
   }

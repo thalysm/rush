@@ -13,6 +13,7 @@ use rush_dom::{NodeId, NodeMap};
 use rush_engine::live::{effects_of, AnimEvent, Effect, Interest, Live, Touched};
 use rush_js::{Runtime, Value};
 use rush_style::anim::{self, AnimationSpec, Direction, FillMode, Prop, Timing};
+use rush_style::part;
 use rush_style::tracks::{Clock, Composite, Frame, Scripted, Tracks};
 use rush_style::ComputedStyle;
 
@@ -235,7 +236,7 @@ pub(crate) fn sync(s: &mut State, live: &mut Live, now: f64) {
         s.anims.version = Some(live.tracks_version());
         s.anims.tracks = live.tracks();
         let doc = &s.doc;
-        let alive = |n: NodeId| n.index() < doc.len();
+        let alive = |n: NodeId| part::owner(n).index() < doc.len();
         s.anims.rendered.retain(|n, _| alive(*n));
     }
     s.anims.check(&mut s.tasks);
@@ -276,17 +277,21 @@ pub(crate) fn alone(s: &mut State) {
 
 /// Entrega um evento.
 pub(crate) fn fire(rt: &mut Runtime, e: &AnimEvent) {
-    if !with(|s| e.node.index() < s.doc.len() && s.doc.is_connected(e.node)) {
+    let node = part::owner(e.node);
+    if !with(|s| node.index() < s.doc.len() && s.doc.is_connected(node)) {
         return;
     }
-    let el = crate::wrap::wrap(rt, e.node);
+    let el = crate::wrap::wrap(rt, node);
     let kind = rt.new_string(e.type_name());
     let kind = rt.temp_root(kind);
     let name = rt.new_string(&e.name);
     let name = rt.temp_root(name);
     // Os tempos são `f32` no motor: sem o ruído da conversão.
     let elapsed = (e.elapsed * 1e6).round() / 1e6;
-    call_hook(rt, "animEvent", &[el, kind, name, Value::Number(elapsed)]);
+    let pseudo = rt.new_string(part::name(e.node));
+    let pseudo = rt.temp_root(pseudo);
+    let row = [el, kind, name, Value::Number(elapsed), pseudo];
+    call_hook(rt, "animEvent", &row);
 }
 
 /// O objeto da animação `id` tem o que rever.
@@ -304,11 +309,10 @@ pub(crate) fn restyled(
     changed: Vec<(NodeId, Arc<ComputedStyle>)>,
     checked: &[NodeId],
 ) {
-    let moves = |c: &ComputedStyle| c.transition.is_some() || c.animation.is_some();
     let Some(styles) = s.styles() else { return };
     let any = !s.anims.tracks.is_empty()
-        || changed.iter().any(|(_, old)| moves(old))
-        || checked.iter().any(|n| styles.get(*n).is_some_and(moves));
+        || changed.iter().any(|(_, old)| animates(old))
+        || checked.iter().any(|n| styles.get(*n).is_some_and(animates));
     if !any {
         return;
     }
@@ -323,35 +327,20 @@ pub(crate) fn restyled(
         let Some(new) = styles.shared(*n) else {
             continue;
         };
-        let tracked = s.anims.tracks.contains_key(n);
-        if !(tracked || moves(old) || moves(&new)) {
-            continue;
+        for w in part::ALL {
+            let part = part::of(*n, w);
+            let (a, b) = (part_of(old, w), part_of(&new, w));
+            match (a, b) {
+                (Some(a), Some(b)) if a != b => {
+                    change(s, part, &Arc::new(a.clone()), Arc::new(b.clone()), fresh);
+                }
+                (Some(_), None) => gone(s, part),
+                _ => {}
+            }
         }
-        // Quem está na tela pode ter mudado sem a página recalcular nada: das
-        // propriedades que mudaram agora, o valor de antes é o de lá.
-        let mut before = (*new).clone();
-        let shown = s.anims.rendered.get(n).unwrap_or(old);
-        rush_style::tracks::carry(&mut before, shown, old, &new);
-        before.display = shown.display;
-        let bx = crate::geom::raw_size(s, *n);
-        let t = s.anims.tracks.entry(*n).or_default();
-        let kept = t.clone();
-        t.restyled(&before, &new, now, fresh, bx);
-        let same = *t == kept;
-        if t.is_empty() {
-            s.anims.tracks.remove(n);
-        }
-        s.anims.rendered.insert(*n, new.clone());
-        let remade = resolve_again(s, *n);
-        if !same || remade {
-            touch(s, *n, &kept);
-        }
-        // A página já viu este estilo: a próxima mudança parte dele.
-        let seen = s.anims.touched.entry(*n).or_default();
-        let first = seen.take().map_or_else(|| old.clone(), |(first, _)| first);
-        *seen = Some((first, new));
+        change(s, *n, old, new, fresh);
     }
-    if s.anims.sources.is_empty() && !checked.iter().any(|n| styles.get(*n).is_some_and(moves)) {
+    if s.anims.sources.is_empty() && !checked.iter().any(|n| styles.get(*n).is_some_and(animates)) {
         return;
     }
     // Elementos novos já entram animando.
@@ -359,16 +348,91 @@ pub(crate) fn restyled(
         let Some(new) = styles.shared(n) else {
             continue;
         };
-        if new.animation.is_some() && !changed.iter().any(|(c, _)| *c == n) {
-            let mut t = s.anims.tracks.get(&n).cloned().unwrap_or_default();
-            if t.sync_css(&new, now, fresh) {
-                let kept = s.anims.tracks.insert(n, t).unwrap_or_default();
-                touch(s, n, &kept);
+        let old = changed.iter().find(|(c, _)| *c == n).map(|(_, old)| old);
+        for (part, new) in part::list(n, &new) {
+            let which = part::split(part).map_or(0, |p| p.1);
+            if old.and_then(|o| part_of(o, which)).is_none() {
+                enter(s, part, new, now, fresh);
             }
+        }
+        if old.is_none() {
+            enter(s, n, &new, now, fresh);
         }
         if resolve_again(s, n) {
             touch(s, n, &Tracks::default());
         }
+    }
+}
+
+fn part_of(s: &ComputedStyle, which: u32) -> Option<&ComputedStyle> {
+    s.pseudo.as_deref()?.part(which)
+}
+
+/// O elemento (ou um pseudo-elemento dele) tem transições ou animações?
+fn animates(s: &ComputedStyle) -> bool {
+    let own = |c: &ComputedStyle| c.transition.is_some() || c.animation.is_some();
+    own(s)
+        || s.pseudo
+            .as_deref()
+            .is_some_and(|p| part::ALL.iter().any(|w| p.part(*w).is_some_and(own)))
+}
+
+/// O estilo de `n` passou de `old` para `new`.
+fn change(
+    s: &mut State,
+    n: NodeId,
+    old: &Arc<ComputedStyle>,
+    new: Arc<ComputedStyle>,
+    fresh: Clock,
+) {
+    let moves = |c: &ComputedStyle| c.transition.is_some() || c.animation.is_some();
+    let tracked = s.anims.tracks.contains_key(&n);
+    if !(tracked || moves(old) || moves(&new)) {
+        return;
+    }
+    // Quem está na tela pode ter mudado sem a página recalcular nada: das
+    // propriedades que mudaram agora, o valor de antes é o de lá.
+    let mut before = (*new).clone();
+    let shown = s.anims.rendered.get(&n).unwrap_or(old);
+    rush_style::tracks::carry(&mut before, shown, old, &new);
+    before.display = shown.display;
+    let bx = crate::geom::raw_size(s, n);
+    let now = s.anims.now;
+    let t = s.anims.tracks.entry(n).or_default();
+    let kept = t.clone();
+    t.restyled(&before, &new, now, fresh, bx);
+    let same = *t == kept;
+    if t.is_empty() {
+        s.anims.tracks.remove(&n);
+    }
+    s.anims.rendered.insert(n, new.clone());
+    let remade = resolve_again(s, n);
+    if !same || remade {
+        touch(s, n, &kept);
+    }
+    // A página já viu este estilo: a próxima mudança parte dele.
+    let seen = s.anims.touched.entry(n).or_default();
+    let first = seen.take().map_or_else(|| old.clone(), |(first, _)| first);
+    *seen = Some((first, new));
+}
+
+/// `n` acaba de aparecer com o estilo `new`.
+fn enter(s: &mut State, n: NodeId, new: &ComputedStyle, now: f64, fresh: Clock) {
+    if new.animation.is_none() {
+        return;
+    }
+    let mut t = s.anims.tracks.get(&n).cloned().unwrap_or_default();
+    if t.sync_css(new, now, fresh) {
+        let kept = s.anims.tracks.insert(n, t).unwrap_or_default();
+        touch(s, n, &kept);
+    }
+}
+
+/// O pseudo-elemento `n` deixou de existir.
+fn gone(s: &mut State, n: NodeId) {
+    s.anims.rendered.remove(&n);
+    if let Some(kept) = s.anims.tracks.remove(&n) {
+        touch(s, n, &kept);
     }
 }
 
@@ -383,18 +447,43 @@ fn touch(s: &mut State, n: NodeId, before: &Tracks) {
 
 // ------------------------------------------------------- `element.animate()`
 
+/// O elemento ou pseudo-elemento de `n`.
+pub(crate) fn target(n: NodeId) -> crate::resolved::Target {
+    use rush_css::PseudoElement::{After, Backdrop, Before};
+    crate::resolved::Target {
+        id: part::owner(n),
+        pseudo: part::split(n).map(|(_, which)| match which {
+            part::BEFORE => Before,
+            part::AFTER => After,
+            _ => Backdrop,
+        }),
+    }
+}
+
+/// O caminho de volta: como as faixas conhecem `t`.
+pub(crate) fn key(t: crate::resolved::Target) -> Option<NodeId> {
+    use rush_css::PseudoElement::{After, Backdrop, Before};
+    Some(match t.pseudo {
+        None => t.id,
+        Some(Before) => part::of(t.id, part::BEFORE),
+        Some(After) => part::of(t.id, part::AFTER),
+        Some(Backdrop) => part::of(t.id, part::BACKDROP),
+        Some(_) => return None,
+    })
+}
+
 /// Resolve os quadros de `src` com o estilo de agora do elemento.
 fn resolve(s: &mut State, src: &Source) -> Vec<(Prop, Vec<Frame>)> {
     let ctx = crate::computed::context(s);
-    let target = crate::resolved::Target {
-        id: src.node,
-        pseudo: None,
-    };
+    let target = target(src.node);
     let vars = |v: &Css| matches!(v, Css::Func(..));
     let mut out: Vec<(Prop, Vec<Frame>)> = Vec::new();
     let base = s.styles().and_then(|x| x.shared(src.node));
     let base = base.unwrap_or_else(|| Arc::new(ComputedStyle::initial()));
-    let parent = s.doc.flat_parent(src.node);
+    let parent = match target.pseudo {
+        Some(_) => Some(target.id),
+        None => s.doc.flat_parent(target.id),
+    };
     let parent = parent.and_then(|p| s.styles()?.shared(p));
     let root = s.doc.document_element();
     let root_font = root
@@ -416,7 +505,7 @@ fn resolve(s: &mut State, src: &Source) -> Vec<(Prop, Vec<Frame>)> {
             };
             let got = anim::frame_values(
                 &s.doc,
-                src.node,
+                target.id,
                 (&base, parent.as_deref()),
                 root_font,
                 &ctx,
@@ -532,7 +621,7 @@ fn timing(text: &str) -> Option<Timing> {
     }
 }
 
-/// `N.cssAnims()`: `[id, elemento, é transição, nome]` de cada animação e
+/// `N.cssAnims()`: `[id, elemento, é transição, nome, pseudo-elemento]` de cada animação e
 /// transição do CSS, na ordem de `getAnimations()`.
 pub(crate) fn list(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     let all = with(|s| {
@@ -543,11 +632,13 @@ pub(crate) fn list(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     let rows: Vec<Value> = all
         .iter()
         .map(|e| {
-            let el = crate::wrap::wrap(rt, e.node);
+            let el = crate::wrap::wrap(rt, part::owner(e.node));
             let name = rt.new_string(e.names.first().map_or("", |n| n));
             let name = rt.temp_root(name);
             let id = Value::Number(e.id as f64);
-            let v = rt.new_array(&[id, el, Value::Bool(e.transition), name]);
+            let pseudo = rt.new_string(part::name(e.node));
+            let pseudo = rt.temp_root(pseudo);
+            let v = rt.new_array(&[id, el, Value::Bool(e.transition), name, pseudo]);
             rt.temp_root(v)
         })
         .collect();
@@ -747,7 +838,7 @@ pub(crate) fn watch_one(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-/// `N.animEffect(id, elemento, tempos, quadros)`: põe (ou troca) uma animação
+/// `N.animEffect(id, elemento, tempos, quadros, pseudo-elemento)`: põe (ou troca) uma animação
 /// do script no elemento. Tempos: atraso, espera no fim, duração,
 /// repetições, repetição inicial, direção, preenchimento, função de tempo e
 /// composição. Quadros: `[posição, função de tempo, composição, propriedade,
@@ -757,6 +848,10 @@ pub(crate) fn effect(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = id_arg(rt, args)?;
     let Some(node) = node_of(rt, arg(args, 1)) else {
         return Ok(Value::Undefined);
+    };
+    let node = match part::named(&str_arg(rt, args, 4)?) {
+        Some(which) => part::of(node, which),
+        None => node,
     };
     let t = array_values(rt, arg(args, 2));
     let num = |i: usize| match t.get(i) {

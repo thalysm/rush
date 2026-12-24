@@ -499,7 +499,14 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
         "order" => st.order.to_string(),
         "transform" => {
             let Some(list) = &st.transform else {
-                return Some("none".into());
+                // Declarada, mas neutra (`scaleX(1)`): o motor só a anota.
+                let neutral = st.ext().hints & 0b1000 != 0;
+                let v = if neutral {
+                    "matrix(1, 0, 0, 1, 0, 0)"
+                } else {
+                    "none"
+                };
+                return Some(v.into());
             };
             let [w, h] = size();
             let m = list.iter().fold(rush_gfx::Affine::IDENTITY, |m, f| {
@@ -663,8 +670,8 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
         crate::geom::rect_in_sync(s, t.id);
     }
     let mut st = style_of(s, t).cloned();
-    let shown = match (&mut st, t.pseudo) {
-        (Some(st), None) if !s.anims.tracks.is_empty() => animated(s, t.id, st),
+    let shown = match &mut st {
+        Some(st) if !s.anims.tracks.is_empty() => animated(s, t, st),
         _ => Vec::new(),
     };
     let u = units(s, t, name);
@@ -696,24 +703,29 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
         };
     }
     let id = t.id;
-    if t.pseudo.is_some() && needs_box(name) {
+    let own = shown.iter().find(|(p, _)| p.css_names().contains(&name));
+    let own = own.and_then(|(p, v)| crate::anim_text::text(*p, v));
+    if t.pseudo.is_some() && needs_box(name) && name != "transform" {
         // O layout não diz onde ficou a caixa de um pseudo-elemento.
-        return resolved::longhand(s, t, name, &u);
+        return own.unwrap_or_else(|| resolved::longhand(s, t, name, &u));
     }
     if let Some(v) = modeled(s, id, &st, name) {
         return v;
     }
-    let own = shown.iter().find(|(p, _)| p.css_names().contains(&name));
-    own.and_then(|(p, v)| crate::anim_text::text(*p, v))
-        .unwrap_or_else(|| resolved::longhand(s, t, name, &u))
+    own.unwrap_or_else(|| resolved::longhand(s, t, name, &u))
 }
 
-/// Põe em `st`, o estilo de `id`, o que as animações mostram agora: as dele
+/// Põe em `st`, o estilo de `t`, o que as animações mostram agora: as dele
 /// e as de quem está acima, no que ele herda.
-fn animated(s: &State, id: NodeId, st: &mut ComputedStyle) -> Vec<(Prop, AnimValue)> {
-    let size = crate::geom::raw_size(s, id);
-    let mut out = s.anims.shown(id, st, size);
-    let mut up = s.doc.flat_parent(id);
+fn animated(s: &State, t: Style, st: &mut ComputedStyle) -> Vec<(Prop, AnimValue)> {
+    let mut out = Vec::new();
+    if let Some(n) = crate::anims::key(t) {
+        out = s.anims.shown(n, st, crate::geom::raw_size(s, n));
+    }
+    let mut up = match t.pseudo {
+        Some(_) => Some(t.id),
+        None => s.doc.flat_parent(t.id),
+    };
     while let Some(n) = up {
         if s.anims.tracks.contains_key(&n) {
             if let Some(base) = s.styles().and_then(|x| x.get(n)) {
@@ -745,14 +757,14 @@ pub(crate) fn frame_text(
     if let Some(t) = crate::anim_text::text(p, v) {
         return t;
     }
-    let Some(mut st) = style_at(s, id).cloned() else {
+    let t = crate::anims::target(id);
+    let Some(mut st) = style_of(s, t).cloned() else {
         return String::new();
     };
     anim::write(p, &mut st, v);
-    if let Some(t) = modeled(s, id, &st, name) {
+    if let Some(t) = modeled(s, t.id, &st, name) {
         return t;
     }
-    let t = Style { id, pseudo: None };
     let u = units(s, t, name);
     resolved::longhand(s, t, name, &u)
 }

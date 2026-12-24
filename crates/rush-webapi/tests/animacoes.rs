@@ -377,3 +377,50 @@ fn outro_motor_segue_de_onde_o_anterior_parou() {
     a.volta(1011.0);
     assert_eq!(a.anotado(), "fim");
 }
+
+#[test]
+fn pseudo_elementos_animam_e_avisam() {
+    let mut a = Aba::new(
+        "<style>#b,#k{position:relative;width:200px;height:40px}
+         #b::after{content:'';position:absolute;left:0;top:0;width:100px;height:10px;
+           background:rgb(9,0,0);opacity:0;transform:scaleX(0);
+           transition:opacity .1s linear,transform .1s linear}
+         #b.on::after{opacity:1;transform:scaleX(1)}
+         @keyframes pisca{from{opacity:0}}
+         #k.on::before{content:'x';animation:pisca .1s linear}</style><div id=b></div><div id=k></div>",
+    );
+    a.js(
+        "['transitionend', 'animationstart', 'animationend'].forEach(t => document.addEventListener(t,
+        e => ordem.push(e.target.id + e.pseudoElement + ':' + (e.propertyName || e.animationName))))",
+    );
+    a.js("($('b').className = $('k').className = 'on')");
+    a.volta(10.0);
+    let antes = a.live.stats.layouts;
+    a.volta(60.0);
+    let vis = "[cs($('b'), '::after').opacity, cs($('b'), '::after').transform,
+        cs($('k'), '::before').opacity, cs($('b')).opacity].join('|')";
+    assert_eq!(a.js(vis), "0.5|matrix(0.5, 0, 0, 1, 0, 0)|0.5|1");
+    // O que está na tela é a mesma camada, remendada.
+    assert_eq!(a.live.stats.layouts, antes);
+    assert_eq!(a.js("$('b').getAnimations().length"), "0");
+    assert_eq!(
+        a.js("$('b').getAnimations({ subtree: true }).map(x => x.effect.pseudoElement + x.transitionProperty)"),
+        "::afteropacity,::aftertransform"
+    );
+    a.volta(120.0);
+    let mut fim: Vec<String> = a.anotado().split(' ').map(String::from).collect();
+    fim.sort();
+    assert_eq!(
+        fim.join(" "),
+        "b::after:opacity b::after:transform k::before:pisca k::before:pisca"
+    );
+    // Pelo script, e só enquanto o pseudo-elemento existe.
+    a.js("(window.an = $('b').animate({ opacity: [0, 1] }, { duration: 100, pseudoElement: '::after' }))");
+    a.volta(130.0);
+    a.volta(180.0);
+    assert_eq!(a.js(vis), "0.5|matrix(1, 0, 0, 1, 0, 0)|1|1");
+    assert_eq!(
+        a.js("['x', '::marker'].map(p => { try { $('b').animate([], { pseudoElement: p }) } catch (e) { return e.name } })"),
+        "SyntaxError,NotSupportedError"
+    );
+}

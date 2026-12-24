@@ -205,6 +205,11 @@ pub(crate) fn tracks_changed(s: &mut State, n: NodeId, props: &[Prop]) {
     if !props.iter().any(moves_box) {
         return;
     }
+    if rush_style::part::split(n).is_some() {
+        // A caixa de um pseudo-elemento não tem como ser medida.
+        s.anim_boxes |= props.iter().any(|p| moves_box(p) && !turns(p));
+        return;
+    }
     let baked = || {
         let st = s.styles().and_then(|x| x.get(n));
         !s.moves.contains_key(&n) && st.is_some_and(|st| st.has_transform())
@@ -827,7 +832,8 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     // As caixas saem com o que as animações mostram agora.
     let mut animated = Vec::new();
     for (&n, t) in &s.anims.tracks {
-        if n.index() >= s.doc.len() || !t.props().any(|p| moves_box(&p)) {
+        let owner = rush_style::part::owner(n);
+        if owner.index() >= s.doc.len() || !t.props().any(|p| moves_box(&p)) {
             continue;
         }
         let Some(base) = c.styles.get(n) else {
@@ -840,7 +846,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         for (p, v) in vals.iter().filter(|(p, _)| moves_box(p)) {
             anim::write(*p, st, v);
         }
-        animated.push(n);
+        animated.push(owner);
     }
     c.animated.extend(&animated);
     c.animated.retain(|n| n.index() < s.doc.len());
