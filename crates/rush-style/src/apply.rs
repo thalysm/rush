@@ -1913,28 +1913,31 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
         ),
         "overflow" | "overflow-x" | "overflow-y" => {
+            // (recorta, rola, é `clip`)
             let mode = |v: &Value| match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
-                Some("visible") => Some((false, false)),
-                Some("hidden" | "clip") => Some((true, false)),
-                Some("auto" | "scroll" | "overlay") => Some((true, true)),
+                Some("visible") => Some((false, false, false)),
+                Some("hidden") => Some((true, false, false)),
+                Some("clip") => Some((true, false, true)),
+                Some("auto" | "scroll" | "overlay") => Some((true, true, false)),
                 _ => None,
             };
-            let Some((c0, s0)) = mode(v0) else {
+            let Some(m0) = mode(v0) else {
                 return false;
             };
-            match name {
-                "overflow-x" => {
-                    s.overflow[0] = c0;
-                    s.overflow_scroll[0] = s0;
-                }
-                "overflow-y" => {
-                    s.overflow[1] = c0;
-                    s.overflow_scroll[1] = s0;
-                }
-                _ => {
-                    let (c1, s1) = vals.get(1).and_then(mode).unwrap_or((c0, s0));
-                    s.overflow = [c0, c1];
-                    s.overflow_scroll = [s0, s1];
+            let m1 = vals.get(1).and_then(mode).unwrap_or(m0);
+            for (i, m, on) in [
+                (0, m0, name != "overflow-y"),
+                (
+                    1,
+                    if name == "overflow" { m1 } else { m0 },
+                    name != "overflow-x",
+                ),
+            ] {
+                if on {
+                    s.overflow[i] = m.0;
+                    s.overflow_scroll[i] = m.1;
+                    let bit = crate::computed::HINT_CLIP[i];
+                    crate::ext::set_hints(s, bit, if m.2 { bit } else { 0 });
                 }
             }
             true

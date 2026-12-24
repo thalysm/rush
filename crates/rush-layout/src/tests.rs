@@ -3,6 +3,8 @@ use rush_css::parse_stylesheet;
 use rush_gfx::LineMetrics;
 use rush_style::{compute_styles, StyleContext};
 
+mod sticky;
+
 /// Fonte monoespaçada fictícia: cada caractere mede metade do tamanho.
 struct Fixed;
 
@@ -709,20 +711,14 @@ fn sticky_and_overflow_scroll_clamp_correctly() {
         &rush_dom::NodeMap::default(),
     );
     assert_eq!(tree.sticky.len(), 1);
-    let sb = &tree.sticky[0];
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 0.0, 200.0, 100.0), &[]),
-        (0.0, 10.0)
-    );
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 80.0, 200.0, 100.0), &[]),
-        (0.0, 90.0)
-    );
+    let off = |y: f32| {
+        let view = Rect::new(0.0, y, 200.0, 100.0);
+        crate::sticky::offsets(&tree.sticky, view, &|_| [0.0; 2])[0]
+    };
+    assert_eq!(off(0.0), (0.0, 10.0));
+    assert_eq!(off(80.0), (0.0, 90.0));
     // Clampado no limite inferior do contêiner (bounds.bottom() - rect.h = 300 - 40 = 260).
-    assert_eq!(
-        crate::sticky_offset(sb, Rect::new(0.0, 500.0, 200.0, 100.0), &[]),
-        (0.0, 260.0)
-    );
+    assert_eq!(off(500.0), (0.0, 260.0));
 
     // Caixa com overflow:auto desloca o conteúdo interno quando há box_scroll.
     let sdoc = rush_html::parse(

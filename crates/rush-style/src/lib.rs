@@ -3524,11 +3524,14 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "overflow" => {
             s.overflow = src.overflow;
             s.overflow_scroll = src.overflow_scroll;
+            let clip = HINT_CLIP[0] | HINT_CLIP[1];
+            ext::set_hints(s, clip, src.ext().hints & clip);
         }
         "overflow-x" | "overflow-y" => {
             let i = usize::from(name.ends_with('y'));
             s.overflow[i] = src.overflow[i];
             s.overflow_scroll[i] = src.overflow_scroll[i];
+            ext::set_hints(s, HINT_CLIP[i], src.ext().hints & HINT_CLIP[i]);
         }
         "object-fit" => s.object_fit = src.object_fit,
         "aspect-ratio" => s.aspect_ratio = src.aspect_ratio,

@@ -231,6 +231,7 @@ pub struct Live {
     /// Caixa rolada à espera de parar para encaixar (`scroll-snap-type`).
     snap: Option<SnapWait>,
     sticky_offsets: rush_dom::NodeMap<(f32, f32)>,
+    stuck: rush_layout::sticky::Stuck,
     last_view: Rect,
     stale: bool,
     /// Registra caixas de todos os elementos visíveis (para compartilhar com o JS).
@@ -558,6 +559,7 @@ impl Live {
             box_scrolls: rush_dom::NodeMap::default(),
             snap: None,
             sticky_offsets: rush_dom::NodeMap::default(),
+            stuck: Default::default(),
             last_view: Rect::new(0.0, 0.0, width, height),
             stale: true,
             track_boxes,
@@ -1043,9 +1045,15 @@ impl Live {
         &self.sensitive
     }
 
-    /// Caixa de um elemento marcado (hover, animação).
+    /// Caixa de um elemento marcado (hover, animação), onde ela aparece com a
+    /// página rolada: os `sticky` saem do lugar deles no fluxo.
     pub fn anchor(&self, n: NodeId) -> Option<Anchor> {
-        self.anchors.get(&n).copied()
+        let a = self.anchors.get(&n)?;
+        let [dx, dy] = self.stuck.shift(n, a.fixed);
+        Some(Anchor {
+            rect: a.rect.translate(dx, dy),
+            ..*a
+        })
     }
 
     /// O retângulo de `n` que tem o ponto `(x, y)` (na página ou, se a caixa
@@ -1055,8 +1063,12 @@ impl Live {
         let a = self.anchor(n)?;
         match self.parts.get(&n) {
             Some(ps) => {
-                let rect = *ps.iter().find(|r| r.contains(x, y))?;
-                Some(Anchor { rect, ..a })
+                let [dx, dy] = self.stuck.shift(n, a.fixed);
+                let rect = *ps.iter().find(|r| r.contains(x - dx, y - dy))?;
+                Some(Anchor {
+                    rect: rect.translate(dx, dy),
+                    ..a
+                })
             }
             None => Some(a),
         }
@@ -1084,7 +1096,7 @@ impl Live {
         }
     }
 
-    /// Todas as caixas registradas no último layout.
+    /// Todas as caixas registradas no último layout, no lugar delas no fluxo.
     pub fn anchors(&self) -> &rush_dom::NodeMap<Anchor> {
         &self.anchors
     }
@@ -1105,13 +1117,10 @@ impl Live {
                 .iter()
                 .copied()
                 .filter(|n| {
-                    self.anchors.get(n).is_some_and(|a| {
-                        let (x, y) = if a.fixed { view } else { doc };
-                        a.rect.contains(x, y)
-                            && self
-                                .parts
-                                .get(n)
-                                .map_or(true, |ps| ps.iter().any(|r| r.contains(x, y)))
+                    self.anchor(*n).is_some_and(|a| {
+                        let at = if a.fixed { view } else { doc };
+                        self.part_at(*n, at)
+                            .is_some_and(|a| a.rect.contains(at.0, at.1))
                     })
                 })
                 .collect(),
@@ -1607,7 +1616,7 @@ impl Live {
 
     /// Área do elemento na tela da última vez (para não animar fora dela).
     fn extent(&self, n: NodeId) -> Option<(Rect, bool)> {
-        let mut r: Option<(Rect, bool)> = self.anchors.get(&n).map(|a| (a.rect, a.fixed));
+        let mut r: Option<(Rect, bool)> = self.anchor(n).map(|a| (a.rect, a.fixed));
         for s in self.layers.iter().filter(|s| s.node == n) {
             r = Some(match r {
                 Some((x, f)) => (x.union(&s.last), f),
@@ -1893,6 +1902,11 @@ impl Live {
         moved.then_some(to)
     }
 
+    /// Os elementos presos na rolagem, para saber onde aparecem.
+    pub fn stuck(&self) -> &rush_layout::sticky::Stuck {
+        &self.stuck
+    }
+
     /// Atualiza os deslocamentos de elementos `position: sticky` conforme `view`.
     fn sync_sticky(&mut self, view: Rect, up: &mut Update) -> bool {
         if self.tree.sticky.is_empty() {
@@ -1900,18 +1914,16 @@ impl Live {
             return false;
         }
         let mut changed = false;
-        let sticky = self.tree.sticky.clone();
-        let scrolls = self.tree.scrolls.clone();
-        for sb in sticky {
-            let (sx, sy) = rush_layout::sticky_offset(&sb, view, &scrolls);
+        // A caixa rolada só muda de lugar com um layout novo.
+        let offsets = self.stuck.scrolled(view, &|_| [0.0; 2]);
+        let sticky = std::mem::take(&mut self.tree.sticky);
+        // De fora para dentro: a camada de dentro cresce a de fora.
+        for (sb, (sx, sy)) in sticky.iter().zip(offsets).rev() {
             let owner = sb.owner();
             // Um fixo pode ter também a camada das próprias animações.
             let key = NodeId(owner - 1);
             let old = self.sticky_offsets.get(&key).copied().unwrap_or((0.0, 0.0));
-            if (sx - old.0).abs() <= 0.25
-                && (sy - old.1).abs() <= 0.25
-                && !self.sticky_offsets.is_empty()
-            {
+            if (sx - old.0).abs() <= 0.25 && (sy - old.1).abs() <= 0.25 {
                 continue;
             }
             let base_tf = self
@@ -1929,43 +1941,44 @@ impl Live {
                         .then(&m)
                         .then(&Affine::translate(-a.x, -a.y))
                 });
-            let mut chain: Vec<usize> = Vec::new();
-            let mut found = None;
-            for (i, it) in self.tree.items.iter().enumerate() {
-                match it {
-                    DisplayItem::PushLayer(l) => {
-                        if l.owner == owner {
-                            found = Some((i, chain.clone()));
-                            break;
-                        }
-                        chain.push(i);
-                    }
-                    DisplayItem::PopLayer => {
-                        chain.pop();
-                    }
-                    _ => {}
-                }
+            let found = if sb.pin {
+                find_layer(&self.tree.items, owner)
+            } else {
+                let slots = self.slots_of.get(&sb.node).map(|s| &s[0]);
+                slots
+                    .into_iter()
+                    .flatten()
+                    .map(|&i| &self.layers[i])
+                    .find(|l| l.fixed == sb.fixed)
+                    .map(|l| (l.index, l.chain.clone()))
+            };
+            let Some((idx, chain)) = found else {
+                continue;
+            };
+            let (list, damage) = if sb.fixed {
+                (&mut self.tree.fixed, &mut up.fixed)
+            } else {
+                (&mut self.tree.items, &mut up.page)
+            };
+            let before = outer_in_list(list, idx, &chain);
+            if let Some(DisplayItem::PushLayer(l)) = list.get_mut(idx) {
+                l.transform = if sx == 0.0 && sy == 0.0 {
+                    base_tf
+                } else {
+                    let t = Affine::translate(sx, sy);
+                    Some(match base_tf {
+                        Some(m) => t.then(&m),
+                        None => t,
+                    })
+                };
             }
-            if let Some((idx, chain)) = found {
-                let before = outer_in_list(&self.tree.items, idx, &chain);
-                if let Some(DisplayItem::PushLayer(l)) = self.tree.items.get_mut(idx) {
-                    l.transform = if sx == 0.0 && sy == 0.0 {
-                        base_tf
-                    } else {
-                        let t = Affine::translate(sx, sy);
-                        Some(match base_tf {
-                            Some(m) => t.then(&m),
-                            None => t,
-                        })
-                    };
-                }
-                grow_chain(&mut self.tree.items, idx, &chain);
-                let after = outer_in_list(&self.tree.items, idx, &chain);
-                up.page.push(before.union(&after));
-                self.sticky_offsets.insert(key, (sx, sy));
-                changed = true;
-            }
+            grow_chain(list, idx, &chain);
+            let after = outer_in_list(list, idx, &chain);
+            damage.push(before.union(&after));
+            self.sticky_offsets.insert(key, (sx, sy));
+            changed = true;
         }
+        self.tree.sticky = sticky;
         changed
     }
 
@@ -2313,6 +2326,7 @@ impl Live {
             }
         }
         self.sticky_offsets.clear();
+        self.stuck = rush_layout::sticky::Stuck::new(doc, &tree.sticky);
         // Caixas pedidas (anchors) saem da lista de links.
         self.anchors.clear();
         self.parts.clear();
@@ -2532,7 +2546,9 @@ impl Live {
                 } else {
                     None
                 };
-                let transform = match self.sticky_offsets.get(&n).copied() {
+                let held = |b: &rush_layout::StickyBox| b.node == n && b.fixed == slot.fixed;
+                let offset = self.sticky_offsets.get(&n).copied();
+                let transform = match offset.filter(|_| self.tree.sticky.iter().any(held)) {
                     Some((sx, sy)) if sx != 0.0 || sy != 0.0 => {
                         let t = Affine::translate(sx, sy);
                         Some(match base_transform {
@@ -3099,6 +3115,22 @@ fn outer_in_list(list: &[DisplayItem], index: usize, chain: &[usize]) -> Rect {
     }
 }
 
+/// Onde está a camada de `owner` e as que a contêm.
+fn find_layer(list: &[DisplayItem], owner: u32) -> Option<(usize, Vec<usize>)> {
+    let mut chain = Vec::new();
+    for (i, it) in list.iter().enumerate() {
+        match it {
+            DisplayItem::PushLayer(l) if l.owner == owner => return Some((i, chain)),
+            DisplayItem::PushLayer(_) => chain.push(i),
+            DisplayItem::PopLayer => {
+                chain.pop();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Garante que as camadas ancestrais cubram a camada em `index` depois de
 /// ela mudar de transformação (o buffer delas é do tamanho dos limites).
 fn grow_chain(list: &mut [DisplayItem], index: usize, chain: &[usize]) {
@@ -3386,6 +3418,34 @@ mod tests {
         l.invalidate_children(&p, s);
         assert!(l.frame(&p, 20.0, view, &Mono).full);
         assert_eq!(y(&l, s), Some(150.0));
+    }
+
+    /// O ponteiro acha o elemento preso onde ele aparece, e o rodapé de uma
+    /// caixa presa à janela se desloca na lista das fixas.
+    #[test]
+    fn stuck_boxes_are_found_where_they_show() {
+        let p = page(
+            "<style>body{margin:0}#s:hover{color:red}</style><div style='height:50px'></div>\
+             <div id=s style='position:sticky;top:0;height:20px'>a</div>\
+             <div style='position:fixed;top:100px;left:0;height:60px;overflow:auto'>\
+             <div style='height:200px'></div><p id=f style='position:sticky;bottom:0;margin:0;height:20px'>b</p></div>\
+             <div style='height:3000px'></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let s = el(&p, "s");
+        l.frame(&p, 10.0, Rect::new(0.0, 200.0, 400.0, 300.0), &Mono);
+        assert_eq!(l.anchor(s).unwrap().rect.y, 200.0);
+        assert!(l
+            .hover_at(&p, Some(((5.0, 60.0), (5.0, 60.0))), &Mono, 20.0)
+            .is_none());
+        l.hover_at(&p, Some(((5.0, 210.0), (5.0, 10.0))), &Mono, 20.0)
+            .expect("hover do elemento preso");
+        let f = el(&p, "f").0 + 1;
+        let y = l.tree.fixed.iter().find_map(|it| match it {
+            DisplayItem::PushLayer(k) if k.owner == f => k.transform.map(|t| t.f),
+            _ => None,
+        });
+        assert_eq!(y, Some(-160.0));
     }
 
     /// Um fixo com conteúdo por cima entra na ordem da página e acompanha a

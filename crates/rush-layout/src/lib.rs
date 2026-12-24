@@ -29,6 +29,7 @@ mod multicol;
 pub mod pins;
 pub mod probe;
 pub mod selection;
+pub mod sticky;
 mod table;
 
 pub use control::{field_geom, FieldDate, FieldGeom, FieldRow, FieldText};
@@ -37,6 +38,7 @@ pub use selection::{
     select_all_range, selection_rects, word_range_at, Origin, TextPiece, TextPos, TextRun,
     TextSource,
 };
+pub use sticky::StickyBox;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -160,34 +162,6 @@ pub struct LinkArea {
     pub node: Option<NodeId>,
     pub href: Box<str>,
     pub new_tab: bool,
-}
-
-/// Elemento `position: sticky`: acompanha a rolagem dentro de `bounds`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StickyBox {
-    pub node: NodeId,
-    /// Border box natural (no fluxo, antes do deslocamento sticky).
-    pub rect: Rect,
-    /// Bloco contêiner que limita o movimento do elemento.
-    pub bounds: Rect,
-    /// `[top, right, bottom, left]` resolvidos em px.
-    pub inset: [Option<f32>; 4],
-    /// Contêiner com `overflow: auto/scroll` que o contém (`None` = janela).
-    pub scroll_parent: Option<NodeId>,
-    /// Um `position: fixed` com conteúdo da página por cima: fica na lista da
-    /// página e acompanha a rolagem inteira.
-    pub pin: bool,
-}
-
-impl StickyBox {
-    /// [`Layer::owner`] da camada que o deslocamento move.
-    pub fn owner(&self) -> u32 {
-        if self.pin {
-            pins::owner(self.node)
-        } else {
-            self.node.0 + 1
-        }
-    }
 }
 
 /// Caixa com `overflow: auto` ou `scroll` cujo conteúdo excede a caixa.
@@ -567,7 +541,6 @@ pub fn layout_with_cache(
         order: tree_order(doc),
         frames,
         box_scrolls,
-        sticky_pend: Vec::new(),
         scroll_stack: Vec::new(),
         sticky_out: Vec::new(),
         scrolls_out: Vec::new(),
@@ -635,16 +608,7 @@ pub fn layout_with_cache(
     }
     let page_h = height.max(viewport_h);
     let page_bounds = Rect::new(0.0, 0.0, viewport_w, page_h);
-    for p in l.sticky_pend.drain(..) {
-        l.sticky_out.push(StickyBox {
-            node: p.node,
-            rect: p.rect,
-            bounds: page_bounds,
-            inset: p.inset,
-            scroll_parent: p.scroll_parent,
-            pin: false,
-        });
-    }
+    l.close_sticky(0, page_bounds);
     if std::env::var_os("RUSH_LAYOUT_STATS").is_some_and(|v| v != "0") {
         let s = &l.stats;
         eprintln!(
@@ -670,7 +634,7 @@ pub fn layout_with_cache(
         c.blocks = blocks_c;
     }
     let links = std::mem::take(&mut l.links);
-    let mut sticky = std::mem::take(&mut l.sticky_out);
+    let mut sticky = l.take_sticky();
     let scrolls = std::mem::take(&mut l.scrolls_out);
     let (items, fixed, tags, texts) = l.finish(&mut sticky, page_h);
     let mut tree = LayoutTree {
@@ -687,7 +651,7 @@ pub fn layout_with_cache(
         texts,
     };
     if view_scroll[0] != 0.0 || view_scroll[1] != 0.0 {
-        apply_sticky(
+        sticky::apply(
             &mut tree,
             Rect::new(view_scroll[0], view_scroll[1], viewport_w, viewport_h),
         );
@@ -718,73 +682,6 @@ fn with_counters(doc: &Document, styles: &Styles, first: usize) -> rush_dom::Nod
         }
     }
     out
-}
-
-/// Deslocamento `(dx, dy)` de um elemento `sticky` dada a área visível `view`
-/// e as caixas roláveis `scrolls`.
-pub fn sticky_offset(sb: &StickyBox, view: Rect, scrolls: &[ScrollBox]) -> (f32, f32) {
-    if sb.pin {
-        return (view.x, view.y);
-    }
-    let port = sb
-        .scroll_parent
-        .and_then(|id| scrolls.iter().find(|s| s.node == id))
-        .map_or(view, |sc| {
-            Rect::new(
-                sc.rect.x + sc.scroll[0],
-                sc.rect.y + sc.scroll[1],
-                sc.rect.w,
-                sc.rect.h,
-            )
-        });
-    let dx = match (sb.inset[LEFT], sb.inset[RIGHT]) {
-        (Some(l), _) if sb.rect.x < port.x + l => {
-            let max_move = (sb.bounds.right() - sb.rect.w - sb.rect.x).max(0.0);
-            (port.x + l - sb.rect.x).min(max_move)
-        }
-        (_, Some(r)) if sb.rect.right() > port.right() - r => {
-            let min_move = (sb.bounds.x - sb.rect.x).min(0.0);
-            (port.right() - r - sb.rect.w - sb.rect.x).max(min_move)
-        }
-        _ => 0.0,
-    };
-    let dy = match (sb.inset[TOP], sb.inset[BOTTOM]) {
-        (Some(t), _) if sb.rect.y < port.y + t => {
-            let max_move = (sb.bounds.bottom() - sb.rect.h - sb.rect.y).max(0.0);
-            (port.y + t - sb.rect.y).min(max_move)
-        }
-        (_, Some(b)) if sb.rect.bottom() > port.bottom() - b => {
-            let min_move = (sb.bounds.y - sb.rect.y).min(0.0);
-            (port.bottom() - b - sb.rect.h - sb.rect.y).max(min_move)
-        }
-        _ => 0.0,
-    };
-    (dx, dy)
-}
-
-fn apply_sticky(tree: &mut LayoutTree, view: Rect) {
-    if tree.sticky.is_empty() {
-        return;
-    }
-    let scrolls = tree.scrolls.clone();
-    for sb in &tree.sticky {
-        let (dx, dy) = sticky_offset(sb, view, &scrolls);
-        if dx == 0.0 && dy == 0.0 {
-            continue;
-        }
-        let owner = sb.owner();
-        for it in &mut tree.items {
-            if let DisplayItem::PushLayer(l) = it {
-                if l.owner == owner {
-                    let t = Affine::translate(dx, dy);
-                    l.transform = Some(match l.transform {
-                        Some(m) => t.then(&m),
-                        None => t,
-                    });
-                }
-            }
-        }
-    }
 }
 
 // ------------------------------------------------------------------ tipos
@@ -1270,9 +1167,9 @@ struct Lay<'a> {
     numbers: RefCell<rush_dom::NodeMap<i64>>,
     frames: Option<&'a Frames>,
     box_scrolls: &'a rush_dom::NodeMap<[f32; 2]>,
-    sticky_pend: Vec<PendingSticky>,
-    scroll_stack: Vec<NodeId>,
-    sticky_out: Vec<StickyBox>,
+    /// Contêineres de rolagem abertos em volta do que se diagrama.
+    scroll_stack: Vec<sticky::Scroller>,
+    sticky_out: Vec<sticky::Draft>,
     scrolls_out: Vec<ScrollBox>,
     /// Primeira e última linhas de base do bloco em construção (na página).
     base_acc: Option<(f32, f32)>,
@@ -1292,13 +1189,6 @@ struct Lay<'a> {
     subgrids: rush_dom::NodeMap<(Vec<f32>, f32)>,
     /// Trechos indivisíveis do fluxo em colunas em construção.
     break_log: Option<Vec<(f32, f32)>>,
-}
-
-struct PendingSticky {
-    node: NodeId,
-    rect: Rect,
-    inset: [Option<f32>; 4],
-    scroll_parent: Option<NodeId>,
 }
 
 /// Caixa de margem de um `float` já posicionado.
@@ -1955,8 +1845,10 @@ impl<'a> Lay<'a> {
         }
         let s_end = to.sticky.min(self.sticky_out.len());
         for s in &mut self.sticky_out[from.sticky.min(s_end)..s_end] {
-            s.rect = s.rect.translate(dx, dy);
-            s.bounds = s.bounds.translate(dx, dy);
+            let b = &mut s.b;
+            b.rect = b.rect.translate(dx, dy);
+            b.bounds = b.bounds.translate(dx, dy);
+            b.port = b.port.map(|p| p.translate(dx, dy));
         }
         let sc_end = to.scrolls.min(self.scrolls_out.len());
         for sc in &mut self.scrolls_out[from.scrolls.min(sc_end)..sc_end] {
@@ -2740,7 +2632,6 @@ impl<'a> Lay<'a> {
             self.marker(node, s, cx, cy, hz.w);
         }
         let content_mark = self.mark();
-        let sticky_pend_mark = self.sticky_pend.len();
         let is_canvas = matches!(self.doc.tag(node), Some("html") | Some("body"));
         let is_scroller = !is_canvas
             && !replaced
@@ -2748,8 +2639,14 @@ impl<'a> Lay<'a> {
             // `overflow` não rola tabelas.
             && !table
             && (s.overflow_scroll[0] || s.overflow_scroll[1]);
-        if is_scroller {
-            self.scroll_stack.push(node);
+        // `hidden` também é contêiner de rolagem (`clip` não): o sticky de
+        // dentro se prende a ele, não à janela.
+        let is_port = is_scroller
+            || (!is_canvas && !replaced && control.is_none() && !table && s.scroll_container());
+        if is_port {
+            let h = hd.def.or(Some(hd.max).filter(|h| h.is_finite()));
+            let size = [Some(hz.w + hz.pl + hz.pr), h.map(|h| h + pt + pb)];
+            self.scroll_stack.push((node, size));
         }
         // `overflow` com cantos arredondados: o conteúdo vai numa camada com
         // recorte arredondado (desfeita em `finish` se nada chegar aos cantos).
@@ -2820,9 +2717,6 @@ impl<'a> Lay<'a> {
             }
             h
         };
-        if is_scroller {
-            self.scroll_stack.pop();
-        }
         let raw_ch = ch;
         let content_w = if is_scroller && s.overflow_scroll[0] {
             let mut max_r = cx + hz.w + hz.pr;
@@ -2903,28 +2797,23 @@ impl<'a> Lay<'a> {
         let rect = Rect::new(bx, y, bw, bh);
         let pad = Rect::new(bx + hz.bl, y + bt, hz.w + hz.pl + hz.pr, ch + pt + pb);
 
-        if sticky_pend_mark < self.sticky_pend.len() {
-            let bounds = if is_scroller {
-                Rect::new(pad.x, pad.y, content_w.max(pad.w), content_h.max(pad.h))
+        if self.sticky_out.len() > content_mark.sticky {
+            let (w, h) = if is_scroller {
+                (content_w.max(pad.w), content_h.max(pad.h))
             } else {
-                pad
+                (pad.w, pad.h)
             };
-            for p in self.sticky_pend.drain(sticky_pend_mark..) {
-                self.sticky_out.push(StickyBox {
-                    node: p.node,
-                    rect: p.rect,
-                    bounds,
-                    inset: p.inset,
-                    scroll_parent: p.scroll_parent,
-                    pin: false,
-                });
-            }
+            let content = Rect::new(pad.x + hz.pl, pad.y + pt, w - hz.pl - hz.pr, h - pt - pb);
+            self.close_sticky(content_mark.sticky, content);
         }
 
         // Absolutos que têm este elemento como bloco contêiner.
         // Transformações e filtros também contêm os `fixed` descendentes.
         if s.is_positioned() || s.contains_fixed() {
             self.place_pending_ex(start.pend, pad, false, s.contains_fixed());
+        }
+        if is_port {
+            self.scroll_stack.pop();
         }
         if is_scroller {
             let max_x = if s.overflow_scroll[0] {
@@ -2962,6 +2851,9 @@ impl<'a> Lay<'a> {
                 });
                 self.paint_scrollbar(s, pad, content_w, content_h, sx, sy, max_x, max_y);
             }
+        }
+        if is_port {
+            self.port_sticky(content_mark.sticky, node, pad);
         }
         if s.clips() && !is_canvas {
             let clip = Rect::new(
@@ -3105,18 +2997,7 @@ impl<'a> Lay<'a> {
         // O deslocamento é só visual: não muda onde as colunas são cortadas.
         self.shift_breaks(start, self.mark(), -dy);
         if s.position == Position::Sticky {
-            let inset = [
-                resolve_h(s.inset[TOP], parent_cb_h),
-                s.inset[RIGHT].resolve(cb_w),
-                resolve_h(s.inset[BOTTOM], parent_cb_h),
-                s.inset[LEFT].resolve(cb_w),
-            ];
-            self.sticky_pend.push(PendingSticky {
-                node,
-                rect: rect.translate(dx, dy),
-                inset,
-                scroll_parent: self.scroll_stack.last().copied(),
-            });
+            self.note_sticky(node, s, rect.translate(dx, dy));
         }
         self.leave(saved);
         self.out = BoxOut {
@@ -3156,7 +3037,6 @@ impl<'a> Lay<'a> {
             && self.pend.len() == start.pend
             && self.layers.len() == start.layers
             && self.sticky_out.len() == start.sticky
-            && self.sticky_pend.len() == sticky_pend_mark
             && self.scrolls_out.len() == start.scrolls
             && self.items[start.items..]
                 .iter()

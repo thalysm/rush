@@ -37,6 +37,8 @@ impl WebRuntime {
         let f = s.focused?;
         if let Some((c, fixed)) = s.edit.caret.filter(|_| s.edit.sel.is_some()) {
             let (x, y) = if fixed { (0.0, 0.0) } else { s.scroll };
+            let [dx, dy] = crate::geom::stuck_now(s).shift(f, fixed);
+            let (x, y) = (x - dx, y - dy);
             return Some((c.x - x, c.y - y, c.w, c.h));
         }
         let mut b = crate::geom::rect_in(s, f)?;

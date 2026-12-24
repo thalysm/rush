@@ -602,6 +602,9 @@ impl TransformFn {
 pub const HINT_STACK: u8 = 1;
 /// Contexto de empilhamento e bloco contêiner até de `fixed`.
 pub const HINT_CONTAIN: u8 = 0b1110;
+/// `overflow-x: clip` e `overflow-y: clip`: recortam sem criar um contêiner
+/// de rolagem.
+pub const HINT_CLIP: [u8; 2] = [1 << 4, 1 << 5];
 
 pub const UNDERLINE: u8 = 1;
 pub const LINE_THROUGH: u8 = 2;
@@ -1089,6 +1092,12 @@ impl ComputedStyle {
 
     pub fn clips(&self) -> bool {
         self.overflow[0] || self.overflow[1]
+    }
+
+    /// Contêiner de rolagem (`overflow` que não é `visible` nem `clip`).
+    pub fn scroll_container(&self) -> bool {
+        let clip = self.ext.as_deref().map_or(0, |e| e.hints);
+        (0..2).any(|i| self.overflow[i] && clip & HINT_CLIP[i] == 0)
     }
 
     /// O que `clip: rect(...)` deixa ver da border box `b`.

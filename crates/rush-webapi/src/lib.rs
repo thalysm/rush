@@ -735,6 +735,11 @@ impl WebRuntime {
         s.rendered_sheets_gen = s.sheets_gen;
     }
 
+    /// Os elementos presos na rolagem do layout dado a [`WebRuntime::set_boxes`].
+    pub fn set_stuck(&mut self, stuck: rush_layout::sticky::Stuck) {
+        self.st_mut().stuck = std::cell::RefCell::new(stuck.into());
+    }
+
     /// A árvore que está na tela, para saber onde cai o cursor de quem edita.
     pub fn set_texts(&mut self, page: &Page, tree: &LayoutTree) {
         edit::note_tree(self.st_mut(), page.doc.epoch(), tree);
@@ -863,6 +868,8 @@ impl WebRuntime {
         {
             let s = self.st_mut();
             s.boxes = Some((epoch, boxes));
+            let stuck = rush_layout::sticky::Stuck::new(&page.doc, &tree.sticky);
+            s.stuck = std::cell::RefCell::new(stuck.into());
             geom::set_box_scrolls(s, &tree.scrolls);
             s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;
@@ -2484,15 +2491,24 @@ pub(crate) fn hit_tests_in(
     let Some((_, boxes)) = s.boxes.as_ref() else {
         return Vec::new();
     };
-    let to_hit = |b: &BoxRect| rush_style::hit::HitBox {
-        rect: rush_gfx::Rect::new(b.x, b.y, b.w, b.h),
-        fixed: b.fixed,
+    let stuck = geom::stuck_now(s);
+    let rolled = geom::rolled_unlaid(s);
+    let to_hit = |n: NodeId, b: &BoxRect| {
+        let [mut dx, mut dy] = stuck.shift(n, b.fixed);
+        if rolled {
+            let [x, y] = geom::unlaid_scroll(s, n);
+            (dx, dy) = (dx - x, dy - y);
+        }
+        rush_style::hit::HitBox {
+            rect: rush_gfx::Rect::new(b.x + dx, b.y + dy, b.w, b.h),
+            fixed: b.fixed,
+        }
     };
     rush_style::hit::hits_at(
         doc,
         styles,
-        &mut boxes.iter().map(|(&n, b)| (n, to_hit(b))),
-        &|n| boxes.get(&n).map(to_hit),
+        &mut boxes.iter().map(|(&n, b)| (n, to_hit(n, b))),
+        &|n| boxes.get(&n).map(|b| to_hit(n, b)),
         (x, y),
         s.scroll,
     )
@@ -2753,8 +2769,7 @@ fn media_controls_for_node(
         _ => return None,
     };
     e.attr("controls")?;
-    let (_, boxes) = s.boxes.as_ref()?;
-    let b = boxes.get(&id)?;
+    let b = geom::rect_in(s, id)?;
     let px = if b.fixed { x } else { x + s.scroll.0 };
     let py = if b.fixed { y } else { y + s.scroll.1 };
     let rect = rush_gfx::Rect::new(b.x, b.y, b.w, b.h);
@@ -2836,10 +2851,7 @@ fn handle_media_control_click(id: NodeId, x: f32, y: f32) -> bool {
 
 fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) {
     let changed = with(|s| {
-        let Some((_, boxes)) = &s.boxes else {
-            return None;
-        };
-        let b = boxes.get(&id)?;
+        let b = geom::rect_in(s, id)?;
         let e = s.doc.element(id)?;
         let num = |n: &str, d: f32| {
             e.attr(n)

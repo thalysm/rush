@@ -438,14 +438,22 @@ impl<'a> Lay<'a> {
         let cb_h = self.cb_h.take();
         let mut row_info = Vec::with_capacity(n);
         let mut k = 0;
+        // O mesmo para o grupo de linhas aberto (`thead` preso no topo).
+        let mut group_info = (self.key, self.layer);
+        let mut in_group: Option<Saved> = None;
         for (i, r) in g.rows.iter().enumerate() {
-            let saved = r
-                .node
-                .and_then(|n| self.style(n).map(|s| (n, s)))
-                .filter(|(_, s)| s.is_positioned() || s.opacity < 1.0 || s.has_filter())
-                .map(|(n, s)| self.enter(n, s));
+            if i == 0 || g.rows[i - 1].group != r.group {
+                if let Some(saved) = in_group.take() {
+                    self.leave(saved);
+                }
+                let entered = r.group.and_then(|n| self.enter_part(n));
+                let key = entered.as_ref().map_or(self.key, |s| s.1);
+                group_info = (key, self.layer);
+                in_group = entered.map(|s| s.0);
+            }
+            let saved = r.node.and_then(|n| self.enter_part(n));
             let key = saved.as_ref().map_or(self.key, |s| s.1);
-            row_info.push((key, self.layer));
+            row_info.push((key, self.layer, group_info));
             while k < g.cells.len() && g.cells[k].row == i {
                 let c = &g.cells[k];
                 k += 1;
@@ -477,6 +485,9 @@ impl<'a> Lay<'a> {
             if let Some((saved, _)) = saved {
                 self.leave(saved);
             }
+        }
+        if let Some(saved) = in_group {
+            self.leave(saved);
         }
         self.cb_h = cb_h;
 
@@ -580,13 +591,19 @@ impl<'a> Lay<'a> {
             if let Some(gn) = group {
                 let h = row_y[end - 1] + row_h[end - 1] - row_y[i];
                 let r = Rect::new(left, row_y[i], width, h);
-                self.table_part(gn, r, outer, (self.key, self.layer), &mut under);
+                self.table_part(gn, r, outer, row_info[i].2, &mut under);
             }
             for k in i..end {
                 if let Some(rn) = g.rows[k].node {
                     let r = Rect::new(left, row_y[k], width, row_h[k]);
-                    self.table_part(rn, r, outer, row_info[k], &mut under);
+                    let (key, layer, _) = row_info[k];
+                    self.table_part(rn, r, outer, (key, layer), &mut under);
+                    self.stick_part(rn, r);
                 }
+            }
+            if let Some(gn) = group {
+                let h = row_y[end - 1] + row_h[end - 1] - row_y[i];
+                self.stick_part(gn, Rect::new(left, row_y[i], width, h));
             }
             i = end;
         }
@@ -598,6 +615,21 @@ impl<'a> Lay<'a> {
             cy += self.block_with_margins(c, x, cy, w);
         }
         cy - y
+    }
+
+    /// Entra no contexto de pintura de uma linha ou grupo, se tem um.
+    fn enter_part(&mut self, node: NodeId) -> Option<(Saved, Key)> {
+        let s = self.style(node)?;
+        (s.is_positioned() || s.opacity < 1.0 || s.has_filter()).then(|| self.enter(node, s))
+    }
+
+    /// Linha ou grupo preso na rolagem: as células dele já foram anotadas.
+    fn stick_part(&mut self, node: NodeId, rect: Rect) {
+        if let Some(s) = self.style(node) {
+            if s.position == Position::Sticky {
+                self.note_sticky(node, s, rect);
+            }
+        }
     }
 
     /// Caixa de uma linha ou grupo de linhas.

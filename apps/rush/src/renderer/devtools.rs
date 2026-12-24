@@ -747,7 +747,8 @@ pub(super) fn stale_at(p: &PageState, x: f32, y: f32) -> bool {
     let doc = &p.page.doc;
     live.anchors().iter().any(|(&n, a)| {
         let at = if a.fixed { (x, y) } else { (x, y + p.scroll_y) };
-        a.rect.contains(at.0, at.1) && (n.index() >= doc.len() || !doc.is_connected(n))
+        live.anchor(n).is_some_and(|a| a.rect.contains(at.0, at.1))
+            && (n.index() >= doc.len() || !doc.is_connected(n))
     })
 }
 

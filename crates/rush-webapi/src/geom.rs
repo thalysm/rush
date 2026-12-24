@@ -34,9 +34,54 @@ fn client_rect(s: &mut State, id: NodeId) -> Option<BoxRect> {
     Some(b)
 }
 
+/// Os `sticky` do último layout, com os deslocamentos da rolagem em `at`.
+#[derive(Default)]
+pub struct StuckAt {
+    stuck: rush_layout::sticky::Stuck,
+    /// Janela para a qual valem os deslocamentos (`None`: a calcular).
+    at: Option<[f32; 4]>,
+}
+
+impl From<rush_layout::sticky::Stuck> for StuckAt {
+    fn from(stuck: rush_layout::sticky::Stuck) -> Self {
+        StuckAt { stuck, at: None }
+    }
+}
+
+/// Os `sticky` com a página e as caixas roladas como estão agora.
+pub(crate) fn stuck_now(s: &State) -> std::cell::Ref<'_, rush_layout::sticky::Stuck> {
+    let view = [s.scroll.0, s.scroll.1, s.viewport.0, s.viewport.1];
+    let stale = {
+        let c = s.stuck.borrow();
+        !c.stuck.is_empty() && c.at != Some(view)
+    };
+    if stale {
+        let c = &mut *s.stuck.borrow_mut();
+        let [x, y, w, h] = view;
+        c.stuck.scrolled(rush_gfx::Rect::new(x, y, w, h), &|n| {
+            let to = scroll_pos(s, n);
+            let laid = s.box_scrolls.get(&n).map_or([0.0; 2], |b| b.boxed);
+            [to[0] - laid[0], to[1] - laid[1]]
+        });
+        c.at = Some(view);
+    }
+    std::cell::Ref::map(s.stuck.borrow(), |c| &c.stuck)
+}
+
+/// Uma caixa rolou: os `sticky` dela mudam de lugar.
+pub(crate) fn unstick(s: &mut State) {
+    s.stuck.get_mut().at = None;
+}
+
+/// Alguma caixa rolou pelo JS desde que as caixas foram medidas?
+pub(crate) fn rolled_unlaid(s: &State) -> bool {
+    let mut boxes = s.box_scrolls.iter();
+    boxes.any(|(&n, b)| scroll_pos(s, n) != b.boxed)
+}
+
 /// Quanto as caixas em volta de `id` já rolaram (pelo JS) desde que as
 /// caixas foram medidas.
-fn unlaid_scroll(s: &State, id: NodeId) -> [f32; 2] {
+pub(crate) fn unlaid_scroll(s: &State, id: NodeId) -> [f32; 2] {
     let mut d = [0.0; 2];
     if s.box_scrolls.is_empty() {
         return d;
@@ -53,7 +98,18 @@ fn unlaid_scroll(s: &State, id: NodeId) -> [f32; 2] {
     d
 }
 
+/// Caixa em coordenadas do documento, onde ela aparece: a de um `sticky`
+/// acompanha a rolagem.
 pub(crate) fn rect_in(s: &State, id: NodeId) -> Option<BoxRect> {
+    let mut b = flow_rect(s, id)?;
+    let [dx, dy] = stuck_now(s).shift(id, b.fixed);
+    b.x += dx;
+    b.y += dy;
+    Some(b)
+}
+
+/// Caixa no lugar dela no fluxo.
+pub(crate) fn flow_rect(s: &State, id: NodeId) -> Option<BoxRect> {
     if Some(id) == s.doc.document_element() {
         return Some(BoxRect {
             x: 0.0,
@@ -660,6 +716,8 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     s.sync_styles = Some(c);
     let epoch = s.doc.epoch();
     s.boxes = Some((epoch, boxes));
+    let stuck = rush_layout::sticky::Stuck::new(&s.doc, &tree.sticky);
+    s.stuck = std::cell::RefCell::new(stuck.into());
     // As medidas de texto daqui podem ser aproximadas: valem os limites, mas quem
     // diz a posição (e se houve rolagem) é o layout do motor.
     for sc in &tree.scrolls {
@@ -747,7 +805,7 @@ pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
             );
         }
     }
-    s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied())
+    rect_in(s, id)
 }
 
 /// `RUSH_DEBUG_GEOMETRY=1`: cada layout síncrono pedido pelo JS no stderr.
@@ -833,6 +891,7 @@ pub(crate) fn set_box_scrolls(s: &mut State, scrolls: &[rush_layout::ScrollBox])
     }
     old.retain(|n, _| s.box_scroll_requests.contains_key(n));
     s.box_scrolls.extend(old);
+    unstick(s);
 }
 
 /// Posição da rolagem de `id` (`scrollLeft`, `scrollTop`).
@@ -899,6 +958,7 @@ fn scroll_node(s: &mut State, id: NodeId, to: [f32; 2]) {
         b.pos = to;
         s.box_scrolls.insert(id, b);
         s.box_scroll_requests.insert(id, to);
+        unstick(s);
     }
 }
 
@@ -967,6 +1027,8 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
     if inner == [0.0; 2] {
         return inner;
     }
+    // As caixas de dentro também estão no lugar do fluxo.
+    let b = flow_rect(s, id).unwrap_or(b);
     let (left, top) = s
         .styles()
         .and_then(|x| x.get(id))

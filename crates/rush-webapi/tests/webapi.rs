@@ -476,6 +476,26 @@ fn history_push_state() {
     assert!(web.scroll_manual());
 }
 
+/// O que gruda na rolagem é medido (e achado pelo ponto) onde aparece.
+#[test]
+fn stuck_elements_are_measured_where_they_show() {
+    let html = "<style>body{margin:0} div{height:40px} .k{position:sticky;top:0}</style>
+        <div style='height:200px'></div><div class=k id=n><b id=b>x</b></div>
+        <div id=sc style='height:100px;overflow:auto'><div class=k id=t>t</div><div style='height:900px'></div></div>
+        <div style='height:3000px'></div>";
+    let (mut page, mut web) = page_with(html, &[]);
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    let r = eval(
+        &mut page,
+        &mut web,
+        "const y = e => e.getBoundingClientRect().top, dt = y(t) - y(sc);
+         scrollTo(0, 500); sc.scrollTop = 70;
+         [y(n), y(b) - y(n), n.offsetTop, document.elementFromPoint(5, 5) === b,
+          y(t) - y(sc) - dt, t.offsetTop - sc.offsetTop].join()",
+    );
+    assert_eq!(r, "0,0,500,true,0,70");
+}
+
 #[test]
 fn fragments_scroll_and_become_the_target() {
     let css = "html { scroll-padding-top: 50px } h2 { scroll-margin-top: 10px; height: 20px;
@@ -1759,6 +1779,9 @@ fn inner_boxes_scroll_from_js_and_fire_scroll() {
     // Rola, limita ao conteúdo e avisa uma vez só, sem subir na árvore.
     eval(&mut page, &mut web, "c.scrollTop = 250; c.scrollBy(0, 50)");
     assert_eq!(eval(&mut page, &mut web, "c.scrollTop"), "300");
+    // Antes do próximo quadro, o ponto já acha quem rolou até ali.
+    let hit = "document.elementFromPoint(5, 5).id";
+    assert_eq!(eval(&mut page, &mut web, hit), "l6");
     let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
     assert_eq!(
         eval(&mut page, &mut web, "log + ' ' + bubbled"),
