@@ -402,6 +402,8 @@ pub(crate) enum ScriptMode {
     Defer,
     /// `async` (ou inserido por JS): quando chegar.
     Async,
+    /// Inserido por JS com `async = false`: na ordem em que entrou.
+    Ordered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,6 +597,11 @@ pub(crate) struct State {
     /// Próximo script do parser a rodar (índices em `scripts`).
     pub parser_queue: VecDeque<usize>,
     pub defer_queue: VecDeque<usize>,
+    /// Os inseridos por JS com `async = false`, na ordem.
+    pub ordered_queue: VecDeque<usize>,
+    /// `<script>` em que a página já mexeu no `async` (deixam de ser `async`
+    /// por padrão).
+    pub async_unforced: rush_dom::NodeSet,
     pub current_script: Option<NodeId>,
     pub(crate) writes: crate::write::Writes,
     pub ready_state: ReadyState,
@@ -880,6 +887,8 @@ impl State {
             scripts: Vec::new(),
             parser_queue: VecDeque::new(),
             defer_queue: VecDeque::new(),
+            ordered_queue: VecDeque::new(),
+            async_unforced: rush_dom::NodeSet::default(),
             current_script: None,
             writes: Default::default(),
             ready_state: ReadyState::Loading,

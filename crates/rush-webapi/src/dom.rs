@@ -636,6 +636,9 @@ fn attr_changed(s: &mut State, id: NodeId, name: &str, old: Option<&str>, new: O
                 nodes::note_slots(s, p, None);
             }
         }
+        "async" if new.is_some() && s.doc.is_tag(id, "script") => {
+            s.async_unforced.insert(id);
+        }
         "name" if s.doc.is_tag(id, "slot") => nodes::note_slots(s, id, None),
         "name" => nodes::index_name_change(s, id, old, new),
         _ => {}
@@ -4037,14 +4040,12 @@ fn get_script_text(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn get_script_async(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Bool(with(|s| {
-        s.doc.element(id).is_some_and(|e| e.attr("async").is_some())
-            || !s.started_scripts.contains(&id) && !s.doc.is_connected(id)
-    })))
+    Ok(Value::Bool(with(|s| crate::scripts::is_async(s, id))))
 }
 
 fn set_script_async(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
+    with(|s| s.async_unforced.insert(id));
     if rt_bool(rt, arg(args, 0)) {
         set_attr(rt, id, "async", "");
     } else {

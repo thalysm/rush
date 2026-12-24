@@ -2659,6 +2659,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.cssom.forget(*id);
                 s.base_nodes.remove(id);
                 s.started_scripts.remove(id);
+                s.async_unforced.remove(id);
                 s.canvases.remove(id);
                 s.img_blobs.remove(id);
                 s.carets.remove(id);
