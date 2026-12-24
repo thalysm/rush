@@ -91,7 +91,7 @@ pub(crate) fn tree_left(s: &mut State, node: NodeId) {
     }
 }
 
-fn is_media(s: &State, id: NodeId) -> bool {
+pub(crate) fn is_media(s: &State, id: NodeId) -> bool {
     matches!(s.doc.tag(id), Some("video" | "audio"))
 }
 

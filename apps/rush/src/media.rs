@@ -417,7 +417,8 @@ pub(crate) fn progressive_mp4(
     let duration = tracks
         .iter()
         .filter_map(|t| t.duration)
-        .fold(f64::NAN, f64::max);
+        .reduce(f64::max)
+        .unwrap_or(f64::INFINITY);
     let msgs = tracks
         .iter()
         .filter(|t| usable(t))
@@ -436,6 +437,8 @@ pub(crate) fn progressive_mp4(
         })
         .collect();
     let mut m = crate::mse_player::MsePlayer::new(id, send);
+    // Antes das amostras: o primeiro aviso à página já leva a duração.
+    m.handle(MediaCommandKind::MseDuration(duration));
     m.handle(MediaCommandKind::MseTracks(msgs));
     m.handle(MediaCommandKind::MseSamples(
         samples
@@ -451,7 +454,6 @@ pub(crate) fn progressive_mp4(
             })
             .collect(),
     ));
-    m.handle(MediaCommandKind::MseDuration(duration));
     m.handle(MediaCommandKind::MseEnd(true));
     Some(m)
 }
@@ -749,6 +751,10 @@ fn run_player_thread(
                         }
                     } else {
                         error = true;
+                    }
+                    if ready_state > 0 && duration.is_nan() {
+                        // O arquivo não diz quanto dura.
+                        duration = f64::INFINITY;
                     }
                     emit(ready_state, duration, current_time, playing, ended, error);
                     last_emit = Instant::now();

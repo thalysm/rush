@@ -2948,7 +2948,6 @@
   });
   getter(MP, 'played', function () { return new TimeRanges(this.currentTime > 0 ? [0, this.currentTime] : []); });
   getter(MP, 'networkState', function () { return this.currentSrc ? (this.readyState >= 4 ? 1 : 2) : 0; });
-  getter(MP, 'currentSrc', function () { var s = this.getAttribute('src'); return s ? this.src : ''; });
   getter(MP, 'error', function () { return this.__err || null; });
   getter(MP, 'playbackRate', function () { return this.__rate === undefined ? 1 : this.__rate; }, function (v) {
     v = Number(v);

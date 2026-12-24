@@ -155,7 +155,9 @@ pub(crate) fn refresh(s: &mut State, id: NodeId) {
     }
     let now = s.now();
     let alpha = alpha(s, id, now);
-    let shown = if alpha <= 0.0 {
+    // Voltando a aparecer, os botões já valem: o clique pode vir antes do
+    // primeiro quadro da transição.
+    let shown = if alpha <= 0.0 && !wanted(s, id, now) {
         MediaUi {
             alpha,
             ..MediaUi::default()

@@ -364,14 +364,10 @@ impl WarmRuntime {
             }
             let media: Vec<_> = nodes
                 .into_iter()
-                .filter(|&n| {
-                    s.doc.element(n).is_some_and(|e| {
-                        matches!(&*e.tag, "audio" | "video") && e.attr("src").is_some()
-                    })
-                })
+                .filter(|&n| tracks::is_media(s, n) && !dom::resolve_media_src(s, n).is_empty())
                 .collect();
             for n in media {
-                dom::media_load(s, n);
+                dom::media_source_changed(s, n);
             }
             frames::discover(s);
             autofocus::discover(s);
@@ -612,20 +608,14 @@ impl WebRuntime {
     /// Roda os timers vencidos (cada um como tarefa). Devolve quantos. Com
     /// tarefas na fila, só os que venceram antes de elas chegarem.
     pub fn run_timers(&mut self, page: &mut Page) -> usize {
-        let has_playing_media = self
-            .st()
-            .media
-            .values()
-            .any(|m| !m.paused && !m.has_external_engine);
         let now = self.st().now();
         let fades = self.st().media_ui.wake(now).is_some_and(|t| t <= now);
         let cues = tracks::wake(self.st(), now).is_some_and(|t| t <= now);
-        if self.st().timers.heap.is_empty() && !has_playing_media && !fades && !cues {
+        if self.st().timers.heap.is_empty() && !fades && !cues {
             return 0;
         }
         self.poll_network();
         self.inside(page, |rt| {
-            with(dom::media_tick);
             with(media_ui::tick);
             with(tracks::tick);
             let now_us = with(|s| {
@@ -787,12 +777,6 @@ impl WebRuntime {
         }
         if let Some(m) = tracks::wake(s, frame) {
             t = Some(t.map_or(m, |x| x.min(m)));
-        }
-        for m in s.media.values() {
-            if !m.paused && !m.has_external_engine {
-                let tick = dom::media_wake(m, now);
-                t = Some(t.map_or(tick, |x| x.min(tick)));
-            }
         }
         t
     }
@@ -1981,7 +1965,6 @@ impl WebRuntime {
         let mse = s.media.get(&node).is_some_and(|st| st.mse.is_some());
         {
             let st = s.media.entry(node).or_default();
-            st.has_external_engine = true;
             let was_ready = st.ready_state;
             let was_paused = st.paused;
             let was_ended = st.ended;
@@ -1999,10 +1982,12 @@ impl WebRuntime {
                     st.paused = true;
                 }
             } else {
-                st.ready_state = ready_state;
+                // Sem a duração não há metadados: `loadedmetadata` espera.
+                st.ready_state = if duration.is_nan() { 0 } else { ready_state };
                 st.duration = duration;
                 st.current_time = current_time;
-                st.paused = paused;
+                // Um `play()` feito durante a carga ainda não chegou lá.
+                st.paused = paused && (was_ready > 0 || st.paused || error);
                 st.ended = ended;
             }
             st.reported_at = Some(now);
@@ -2027,11 +2012,19 @@ impl WebRuntime {
                 st.ended = false;
             }
             if was_ready == 0 && ready_state >= 1 {
-                events.push("loadedmetadata");
+                events.extend(["durationchange", "loadedmetadata"]);
+            }
+            if was_ready < 2 && ready_state >= 2 {
+                events.push("loadeddata");
             }
             if was_ready < 4 && ready_state >= 4 {
-                events.push("canplay");
+                events.extend(["canplay", "canplaythrough"]);
             }
+            let running = !mse && !paused && !ended && ready_state >= 3;
+            if running && !st.running {
+                events.push("playing");
+            }
+            st.running = running;
             if (current_time - prev_time).abs() > 0.01 {
                 events.push("timeupdate");
             }

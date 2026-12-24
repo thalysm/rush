@@ -529,7 +529,7 @@ fn menu_button_and_key_choose_the_caption() {
     t.click(Part::Captions);
     let ask = t.web.take_picker().expect("menu");
     let labels: Vec<&str> = ask.options.iter().map(|o| &*o.label).collect();
-    assert_eq!(labels, ["Desativada", "Português", "inglês"]);
+    assert_eq!(labels, ["Desativada", "Português", "Inglês"]);
     let id = ask.options[2].id.to_string();
     t.web.picker_value(&mut t.page, ask.node, &id, true);
     t.net_idle();
@@ -544,6 +544,15 @@ fn menu_button_and_key_choose_the_caption() {
     assert!(t.cues().is_empty());
     t.key("c");
     assert_eq!(t.cues(), ["Hello"]);
+    // Com os controles escondidos, o clique que chega junto com o ponteiro
+    // também vale.
+    let at = t.at(Part::Captions);
+    t.move_to(300.0, 100.0);
+    t.wait(3500.0);
+    assert_eq!(t.ui().alpha, 0.0);
+    t.click_at(at);
+    let ask = t.web.take_picker().expect("menu");
+    t.web.picker_value(&mut t.page, ask.node, &id, true);
     // Com uma só, o botão liga e desliga.
     t.js("document.querySelector('track').remove()");
     t.net_idle();
@@ -606,5 +615,81 @@ fn script_made_cues_show_change_and_go() {
     assert_eq!(
         t.js("try { k.addCue(new VTTCue(NaN, 1, '')) } catch (e) { e.name }"),
         "TypeError"
+    );
+}
+
+// ------------------------------------------------------------------- carga
+
+const LOG: &str = "window.log = []; ['loadstart', 'durationchange', 'loadedmetadata', \
+    'loadeddata', 'canplay', 'play', 'playing', 'pause', 'ended'].forEach(k => \
+    document.querySelectorAll('video,audio').forEach(m => \
+    m.addEventListener(k, () => log.push(k + ':' + m.duration)))); 0";
+
+#[test]
+fn metadata_waits_for_the_real_duration() {
+    let mut page = Page::from_html(
+        "https://exemplo.test/",
+        "<video src=/a.mp4></video>",
+        &Fake::default(),
+    );
+    let mut web = WebRuntime::new(&mut page, Arc::new(Fake::default()), Options::default());
+    let step = |page: &mut Page, web: &mut WebRuntime, js: &str| {
+        web.run_tasks(page, Duration::from_secs(1));
+        let r = web.eval(page, js).unwrap();
+        web.run_tasks(page, Duration::from_secs(1));
+        r
+    };
+    web.eval(&mut page, LOG).unwrap();
+    let id = web.take_media_commands()[0].0;
+    let now = "log.splice(0).join(' ') + '|' + document.querySelector('video').duration";
+    assert_eq!(step(&mut page, &mut web, now), "loadstart:NaN|NaN");
+    // `play()` durante a carga: o motor ainda não sabe dele.
+    step(
+        &mut page,
+        &mut web,
+        "document.querySelector('video').play(); 0",
+    );
+    web.apply_media_state(&mut page, id, 4, f64::NAN, 0.0, true, false, false);
+    assert_eq!(step(&mut page, &mut web, now), "play:NaN|NaN");
+    web.apply_media_state(&mut page, id, 4, 7.5, 0.0, true, false, false);
+    assert_eq!(
+        step(&mut page, &mut web, now),
+        "durationchange:7.5 loadedmetadata:7.5 loadeddata:7.5 canplay:7.5 playing:7.5|7.5"
+    );
+    web.apply_media_state(&mut page, id, 4, 7.5, 0.1, false, false, false);
+    web.apply_media_state(&mut page, id, 4, 7.5, 7.5, true, true, false);
+    assert_eq!(step(&mut page, &mut web, now), "pause:7.5 ended:7.5|7.5");
+}
+
+#[test]
+fn media_loads_from_source_children_and_out_of_the_page() {
+    let loads = |html: &str, js: &str| -> Vec<String> {
+        let mut page = Page::from_html("https://exemplo.test/", html, &Fake::default());
+        let mut web = WebRuntime::new(&mut page, Arc::new(Fake::default()), Options::default());
+        web.eval(&mut page, js).unwrap();
+        web.run_tasks(&mut page, Duration::from_secs(1));
+        let cmds = web.take_media_commands().into_iter();
+        cmds.filter_map(|c| match c.1 {
+            MediaCmd::Load(u) => Some(u.replace("https://exemplo.test/", "")),
+            _ => None,
+        })
+        .collect()
+    };
+    let pick = "<source src=a.flv type=video/x-flv><source src=b.mp4 type=video/mp4>";
+    assert_eq!(loads(&format!("<video>{pick}</video>"), "0"), ["b.mp4"]);
+    assert_eq!(loads("", "new Audio('c.mp3'); 0"), ["c.mp3"]);
+    // Fora da página e depois dentro: uma carga só.
+    let put =
+        "var v = document.createElement('video'); v.src = 'd.mp4'; document.body.append(v); 0";
+    assert_eq!(loads("", put), ["d.mp4"]);
+    let late = "document.querySelector('video').append(Object.assign(
+        document.createElement('source'), {src: 'e.mp4'})); 0";
+    assert_eq!(loads("<video></video>", late), ["e.mp4"]);
+    // `preload=none` espera o `play()`.
+    let html = "<video preload=none src=f.mp4></video>";
+    assert!(loads(html, "0").is_empty());
+    assert_eq!(
+        loads(html, "document.querySelector('video').play(); 0"),
+        ["f.mp4"]
     );
 }

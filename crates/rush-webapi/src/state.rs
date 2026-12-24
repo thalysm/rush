@@ -195,10 +195,8 @@ pub struct MediaElementState {
     /// `playbackRate`.
     pub rate: f64,
     pub src: String,
-    pub has_external_engine: bool,
-    pub last_tick_ms: Option<f64>,
-    /// Relógio da página (ms) do último `timeupdate`.
-    pub last_timeupdate_ms: f64,
+    /// O motor está tocando (`playing` já disparou).
+    pub running: bool,
     /// O motor externo já avisou que não consegue decodificar esta fonte.
     pub error: bool,
     /// `autoplay` só dispara uma vez por fonte carregada.
@@ -244,9 +242,7 @@ impl Default for MediaElementState {
             muted: false,
             rate: 1.0,
             src: String::new(),
-            has_external_engine: false,
-            last_tick_ms: None,
-            last_timeupdate_ms: 0.0,
+            running: false,
             error: false,
             autoplay_started: false,
             mse: None,

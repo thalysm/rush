@@ -429,7 +429,8 @@ mod tests {
     fn cue_text_becomes_styled_runs() {
         let l =
             runs("<v Ana>Oi, <b>você</b> &amp; <i.yellow>eu\nali</i></b>&#33; <00:01.000>fim<x>");
-        let flat: Vec<Vec<(&str, bool, bool, Option<u32>)>> = l
+        type Plain<'a> = (&'a str, bool, bool, Option<u32>);
+        let flat: Vec<Vec<Plain>> = l
             .iter()
             .map(|l| {
                 l.iter()

@@ -287,7 +287,8 @@
   }
   function langName(code) {
     if (!code) return '';
-    try { return new Intl.DisplayNames(['pt-BR'], { type: 'language' }).of(code) || code; } catch (e) { return code; }
+    try { code = new Intl.DisplayNames(['pt-BR'], { type: 'language' }).of(code) || code; } catch (e) { /* código estranho: vai como está */ }
+    return code.charAt(0).toUpperCase() + code.slice(1);
   }
   // Escolha no menu de legendas dos controles; -1 desliga.
   function mediaCaption(m, i) {
