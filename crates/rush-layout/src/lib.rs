@@ -983,8 +983,9 @@ fn dissolve_plain(items: &mut [It], nodes: &mut [LNode], dead: &mut [bool]) {
     let mut gone = vec![false; n + 1];
     for id in 1..=n {
         let l = &mut nodes[id - 1].l;
-        if l.round_clip.is_some() && !touched[id] {
-            // Nada chega aos cantos: o recorte retangular basta.
+        if l.round_clip.is_some() && !touched[id] && !pins::holds(l.owner) {
+            // Nada chega aos cantos: o recorte retangular basta. (O que
+            // acompanha a janela chega a eles quando a página rola.)
             l.round_clip = None;
         }
         gone[id] = !dead[id] && l.is_plain() && !blend_kid[id];

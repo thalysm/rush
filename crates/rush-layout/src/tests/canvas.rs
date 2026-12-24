@@ -69,3 +69,15 @@ fn fixed_attachment_follows_the_window() {
         .expect("acompanha a rolagem");
     assert_eq!(pin.owner(), layer.owner);
 }
+
+#[test]
+fn fixed_attachment_keeps_the_rounded_corners() {
+    // Fora da janela no começo: a imagem só chega aos cantos ao rolar.
+    let css = format!(
+        "body{{margin:0;height:3000px}} \
+         div{{margin-top:700px;height:100px;border-radius:20px;background:{GRAD} fixed}}"
+    );
+    let t = lay("<div></div>", &css, 400.0);
+    let round = |i: &DisplayItem| matches!(i, DisplayItem::PushLayer(l) if l.round_clip.is_some());
+    assert!(t.items.iter().any(round));
+}
