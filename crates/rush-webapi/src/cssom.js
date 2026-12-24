@@ -109,18 +109,24 @@
       if (s.body === '' && s.text.indexOf('{') < 0) return s.head + ';';
       s.self = r;
       split(s);
-      var d = s.el ? s.el.style.cssText : declText(s.decl);
+      var d = s.el ? s.el.style.cssText : declText(s.decl, s.kind);
       var kids = Array.prototype.map.call(s.kids, text);
       if (GROUPS[s.kind]) return s.head + ' {' + (kids.length ? '\n  ' + kids.join('\n  ') : '') + '\n}';
       if (kids.length) return s.head + ' {\n  ' + (d ? d + '\n  ' : '') + kids.join('\n  ') + '\n}';
       return s.head + ' { ' + (d ? d + ' ' : '') + '}';
     }
-    var scratch = null;
-    function declText(t) {
+    // O elemento solto que guarda declarações de uma regra `kind`. Os
+    // descritores de `@font-face`, `@page`... não são propriedades.
+    function holder(kind) {
+      var el = D.createElement('span');
+      if (kind !== 'style' && kind !== 'keyframe') N.rawStyle(el);
+      return el;
+    }
+    function declText(t, kind) {
       if (!t.trim()) return '';
-      if (!scratch) scratch = D.createElement('span');
-      scratch.style.cssText = t;
-      return scratch.style.cssText;
+      var el = holder(kind);
+      el.style.cssText = t;
+      return el.style.cssText;
     }
     // Uma regra mudou: refaz o texto dela e o das que a contêm.
     function touch(r) {
@@ -135,9 +141,10 @@
     getter(CSSRule.prototype, 'parentStyleSheet', function () { return rs(this).sheet; });
     function kidsOf(r) { var s = rs(r); s.self = r; split(s); return s.kids; }
     [Grouping.prototype, C.keyframes.prototype].forEach(function (p) { getter(p, 'cssRules', function () { return kidsOf(this); }); });
-    function oneRule(t, where) {
+    // `nested`: dentro de uma regra o seletor pode começar por `>`.
+    function oneRule(t, where, nested) {
       var l = N.cssSplit(t);
-      if (l.length !== 1 || (l[0][0] !== '@' && l[0].indexOf('{') <= 0)) throw new DOMException(where + "Failed to parse the rule '" + t + "'.", 'SyntaxError');
+      if (l.length !== 1 || (l[0][0] !== '@' && !(l[0].indexOf('{') > 0 && (nested || N.cssSelectors(l[0].slice(0, l[0].indexOf('{'))))))) throw new DOMException(where + "Failed to parse the rule '" + t + "'.", 'SyntaxError');
       return l[0];
     }
     methods(Grouping.prototype, {
@@ -145,7 +152,7 @@
         i = i === undefined ? 0 : i >>> 0;
         var l = kidsOf(this), where = "Failed to execute 'insertRule' on 'CSSGroupingRule': ";
         if (i > l.length) throw new DOMException(where + 'the index ' + i + ' must be less than or equal to the length of the rule list.', 'IndexSizeError');
-        var r = makeRule(oneRule(String(t), where), rs(this).sheet, this);
+        var r = makeRule(oneRule(String(t), where, rs(this).kind === 'style'), rs(this).sheet, this);
         if (!r) throw new DOMException(where + "Failed to parse the rule '" + t + "'.", 'SyntaxError');
         Array.prototype.splice.call(l, i, 0, r);
         touch(this);
@@ -163,7 +170,7 @@
       var s = rs(this), r = this;
       if (!s.el) {
         s.self = r; split(s);
-        var el = D.createElement('span');
+        var el = holder(s.kind);
         el.style.cssText = s.decl;
         def(el, '__rule', { __styled: function () { touch(r); } });
         N.watchStyle(el);
@@ -174,7 +181,7 @@
     ['style', 'font-face', 'keyframe', 'page'].forEach(function (k) {
       getter(C[k].prototype, 'style', styleOf, function (v) { styleOf.call(this).cssText = v; });
     });
-    getter(C.style.prototype, 'selectorText', function () { return open(rs(this)).head; }, function (v) { open(rs(this)).head = String(v).trim(); touchHead(this); });
+    getter(C.style.prototype, 'selectorText', function () { return open(rs(this)).head; }, function (v) { if (!N.cssSelectors(String(v))) return; open(rs(this)).head = String(v).trim(); touchHead(this); });
     function touchHead(r) { var s = rs(r); s.self = r; split(s); touch(r); }
     getter(C.keyframe.prototype, 'keyText', function () { return open(rs(this)).head; }, function (v) { open(rs(this)).head = String(v).trim(); touchHead(this); });
     getter(C.page.prototype, 'selectorText', function () { return after(rs(this)); });

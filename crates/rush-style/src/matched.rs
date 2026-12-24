@@ -68,11 +68,10 @@ impl Matched {
             HOST.with(|h| h.set(None));
             index.each(el, parent.is_none(), &above, &mut |r| {
                 let Some(x) = index.resolve(r) else { return };
-                let fits = x
-                    .rule
-                    .container
-                    .as_ref()
-                    .map_or(true, |cq| container_matches(doc, id, cq));
+                let fits = x.rule.container.as_ref().map_or(true, |cq| {
+                    let up = doc.flat_parent(id).and_then(|p| memo.vars.get(&p));
+                    container_matches(doc, id, cq, up)
+                });
                 if r.sheet != QUIRKS_SHEET && fits && rule_matches(doc, x.rule, x.sel, id) {
                     out.push(Rule {
                         sheet: r.sheet,

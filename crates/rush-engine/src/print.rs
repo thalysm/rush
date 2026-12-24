@@ -394,6 +394,22 @@ fn role_of(doc: &Document, n: NodeId) -> Role {
     }
 }
 
+/// Mede os contêineres de consulta em `tree`. `true`: mudaram, e a cascata
+/// tem de ser refeita com as medidas novas.
+fn containers_moved(doc: &Document, styles: &Styles, tree: &rush_layout::LayoutTree) -> bool {
+    if !rush_style::uses_containers() {
+        return false;
+    }
+    let old = rush_style::containers();
+    let found = rush_style::measure_containers(doc, styles, |n| {
+        let r = tree.links.iter().find(|l| l.node == Some(n))?.rect;
+        Some(crate::live::content_size(styles.get(n)?, r.w, r.h))
+    });
+    let moved = !found.is_empty() && old != found;
+    rush_style::set_containers(found);
+    moved
+}
+
 /// Estilos da impressão: `@media print`, fundos e caixas que a paginação
 /// precisa conhecer (marcadas como `anchor`).
 fn print_styles(
@@ -796,18 +812,34 @@ pub fn paginate(
         viewport_h: ch,
         dark: false,
     };
-    let (styles, roles) = print_styles(doc, sheets, &ctx, o.backgrounds);
-    let tree = rush_layout::layout_with_frames(
-        doc,
-        &styles,
-        cw,
-        ch,
-        m,
-        images,
-        frames,
-        [0.0, 0.0],
-        &rush_dom::NodeMap::default(),
-    );
+    // Os contêineres da tela têm outro tamanho no papel.
+    let screen = rush_style::containers();
+    rush_style::set_containers(Vec::new());
+    let mut passes = 0;
+    let (styles, roles, tree) = loop {
+        let (mut styles, roles) = print_styles(doc, sheets, &ctx, o.backgrounds);
+        for c in rush_style::containers() {
+            if let Some(s) = styles.get_mut(c.node) {
+                s.anchor = true;
+            }
+        }
+        let tree = rush_layout::layout_with_frames(
+            doc,
+            &styles,
+            cw,
+            ch,
+            m,
+            images,
+            frames,
+            [0.0, 0.0],
+            &rush_dom::NodeMap::default(),
+        );
+        passes += 1;
+        if passes > crate::live::CONTAINER_PASSES || !containers_moved(doc, &styles, &tree) {
+            break (styles, roles, tree);
+        }
+    };
+    rush_style::set_containers(screen);
     let h = hints(doc, &styles, &roles, &tree, m);
     let lines = merge_spans(h.lines.clone());
     let doc_h = tree.height.max(1.0);

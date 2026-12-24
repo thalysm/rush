@@ -100,7 +100,7 @@ pub use rush_js::set_stack_budget;
 
 /// Nomes das propriedades CSS conhecidas (autocompletar das ferramentas).
 pub fn css_properties() -> &'static [&'static str] {
-    style_decl::PROPERTIES
+    rush_css::property_names()
 }
 pub use sheets::SheetTexts;
 pub use state::{
@@ -335,6 +335,7 @@ impl WarmRuntime {
     pub fn adopt(self, page: &mut Page) -> WebRuntime {
         let mut w = self.0;
         page.doc.scripted = true;
+        rush_css::set_scripting(true);
         let base = page.sheets.len();
         let page_encoding = page.encoding;
         let s = w.st_mut();
@@ -389,6 +390,7 @@ impl WebRuntime {
     }
 
     fn enter(&mut self, page: &mut Page) {
+        rush_style::validity::set_checks(fields::CHECKS);
         let mut s = self
             .state
             .take()
@@ -913,7 +915,15 @@ impl WebRuntime {
 
     /// Valores animados neste quadro, para o `getComputedStyle`.
     pub fn set_animated(&mut self, animated: rush_dom::NodeMap<rush_style::anim::Shown>) {
-        self.st_mut().animated = animated;
+        let vars: rush_style::registered::Animated = animated
+            .iter()
+            .filter_map(|(n, shown)| Some((*n, shown.vars()?)))
+            .collect();
+        let s = self.st_mut();
+        if *s.animated_vars != vars {
+            s.animated_vars = vars.into();
+        }
+        s.animated = animated;
     }
 
     /// Que eventos de animação a página ouve (`now`: a linha do tempo do
