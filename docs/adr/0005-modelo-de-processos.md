@@ -104,7 +104,7 @@ própria mensagem.
 **Entrada.** O navegador manda a entrada já em px CSS do cartão. A roda vai
 como deslocamento (animado para "dentes", direto para trackpad); a rolagem
 roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
-(`input`), e a janela mede entrada → quadro na tela (rodapé).
+(`input`), e a janela mede entrada → quadro na tela (medições do rodapé, em Desempenho).
 
 ### Protocolo (`rush-ipc`)
 

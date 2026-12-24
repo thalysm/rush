@@ -295,6 +295,8 @@ pub struct Performance {
     pub max_bg_tabs: u32,
     /// Memória total (MiB) acima da qual abas em segundo plano são descartadas.
     pub max_memory_mb: u32,
+    /// Medições da página no rodapé da barra (nós, layout, quadro, memória).
+    pub show_stats: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -391,6 +393,7 @@ impl Default for Settings {
                 frame_rate: 120,
                 max_bg_tabs: 3,
                 max_memory_mb: 512,
+                show_stats: false,
             },
             devtools: Devtools {
                 dock: "right".into(),
@@ -736,6 +739,7 @@ impl Settings {
                     .unwrap_or(d.performance.frame_rate),
                 max_bg_tabs: rd_u32(j, "performance", "max_bg_tabs", 3, 1, 50),
                 max_memory_mb: rd_u32(j, "performance", "max_memory_mb", 512, 128, 16384),
+                show_stats: rd_bool(j, "performance", "show_stats", false),
             },
             devtools: Devtools {
                 dock: rd_str(j, "devtools", "dock", "right", |s| {
@@ -858,6 +862,7 @@ impl Settings {
         pe.set("frame_rate", Json::Num(pf.frame_rate as f64));
         pe.set("max_bg_tabs", Json::Num(pf.max_bg_tabs as f64));
         pe.set("max_memory_mb", Json::Num(pf.max_memory_mb as f64));
+        pe.set("show_stats", Json::Bool(pf.show_stats));
         root.set("performance", pe);
 
         let mut dt = Json::obj();

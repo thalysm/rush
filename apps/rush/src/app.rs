@@ -1177,6 +1177,7 @@ impl App {
         self.close_shot();
         self.close_fill_menu();
         self.close_picker();
+        self.x.reveal = true;
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -3152,8 +3153,9 @@ impl App {
         self.paint_tab_drag(p, g);
         self.paint_side(p, g, now);
 
-        // Rodapé com diagnóstico (medir é parte do projeto).
-        if let Some(c) = tab.and_then(|t| t.content.as_ref()) {
+        // Medições da página (Configurações > Desempenho).
+        let stats = tab.filter(|_| g.m.show_stats);
+        if let Some(c) = stats.and_then(|t| t.content.as_ref()) {
             let st = &c.stats;
             let mem = c
                 .host
@@ -3371,6 +3373,7 @@ impl App {
                 self.note_bounds();
                 self.close_fill_menu();
                 self.close_picker();
+                self.x.reveal = true;
                 self.redraw();
             }
             WindowEvent::Moved(_) => self.note_bounds(),
@@ -3459,6 +3462,9 @@ impl App {
             return;
         }
         if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
+            return;
+        }
+        if self.sidebar_wheel(dy, smooth) {
             return;
         }
         if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {

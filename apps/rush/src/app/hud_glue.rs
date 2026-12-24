@@ -84,6 +84,9 @@ impl App {
 
     /// Lê o estado do navegador para a HUD e avança as animações.
     pub(super) fn sync_hud(&mut self, now: Instant) {
+        if !self.tabs.is_empty() {
+            self.settle_lists();
+        }
         let g = self.geom();
         let infos: Vec<TabInfo> = self
             .tabs

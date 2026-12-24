@@ -554,7 +554,8 @@
        { key: 'performance.max_bg_tabs', type: 'slider', min: 1, max: 20, step: 1, label: 'Abas vivas em segundo plano',
          desc: 'Acima disso, as abas usadas há mais tempo dormem e recarregam ao voltar.' },
        { key: 'performance.max_memory_mb', type: 'slider', min: 256, max: 8192, step: 128, unit: ' MB', label: 'Teto de memória',
-         desc: 'Somando todas as abas; acima dele as abas em segundo plano dormem.' }]
+         desc: 'Somando todas as abas; acima dele as abas em segundo plano dormem.' }],
+      [{ key: 'performance.show_stats', type: 'switch', label: 'Medições no rodapé da barra', desc: 'Elementos, tempo de layout e de quadro, e memória da página aberta.' }]
     ] },
     { id: 'atalhos', key: 'shortcuts', ico: 'K', title: 'Atalhos de teclado', lead: 'Clique em “+ Atalho” e pressione a combinação. Conflitos são avisados.', groups: [
       [{ type: 'shortcuts' }]

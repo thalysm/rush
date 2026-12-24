@@ -30,6 +30,8 @@ pub struct Metrics {
     pub show_home: bool,
     pub show_bookmark: bool,
     pub show_downloads: bool,
+    /// Linha de medições embaixo dos botões do rodapé.
+    pub show_stats: bool,
 }
 
 impl Default for Metrics {
@@ -46,6 +48,7 @@ impl Default for Metrics {
             show_home: false,
             show_bookmark: true,
             show_downloads: true,
+            show_stats: false,
         }
     }
 }
@@ -71,6 +74,7 @@ impl Metrics {
             show_home: a.show_home_button,
             show_bookmark: a.show_bookmark_button,
             show_downloads: a.show_downloads_button,
+            show_stats: s.performance.show_stats,
         }
     }
 
@@ -114,6 +118,14 @@ pub struct Geom {
     pub bookmark: Rect,
     pub tabs: Vec<Rect>,
     pub new_tab: Rect,
+    /// Onde as abas comuns começam (a divisa com as fixadas).
+    pub split: f32,
+    /// Onde a lista de abas acaba, com a rolagem (pode sair da faixa).
+    pub list_end: f32,
+    /// O ponto mais baixo em que "Nova aba" pode ficar.
+    pub dock: f32,
+    /// Faixa rolável das abas (`None`: tudo cabe; ver `crate::strip`).
+    pub strip: Option<crate::strip::Strip>,
     /// Botões do rodapé da barra: configurações e downloads.
     pub settings: Rect,
     pub downloads: Option<Rect>,
@@ -174,7 +186,7 @@ impl Geom {
             (false, _) | (true, true) => Some(bar),
             (true, false) => None,
         };
-        let foot = h - if compact { 66.0 } else { 58.0 };
+        let foot = h - if compact { 46.0 } else { 38.0 } - if m.show_stats { 20.0 } else { 0.0 };
         Geom {
             panel,
             logo: Rect::new(left + 2.0, 13.0, 22.0, 22.0),
@@ -187,6 +199,10 @@ impl Geom {
             bookmark,
             tabs,
             new_tab: Rect::new(left, new_tab_y, iw, m.tab_h),
+            split: tabs_top,
+            list_end: new_tab_y,
+            dock: f32::INFINITY,
+            strip: None,
             settings: Rect::new(left, foot, 28.0, 28.0),
             downloads: m
                 .show_downloads
@@ -201,6 +217,16 @@ impl Geom {
 }
 
 impl Geom {
+    /// Quanto a lista de abas está rolada.
+    pub fn list_scroll(&self) -> f32 {
+        self.strip.map_or(0.0, |s| s.scroll)
+    }
+
+    /// Faixa em que uma aba aparece (`None`: não é recortada).
+    pub fn tab_view(&self, pinned: bool) -> Option<Rect> {
+        self.strip.filter(|s| s.pins || !pinned).map(|s| s.view)
+    }
+
     /// Desloca a barra lateral (painel, botões, campo e abas) em `dx` px
     /// lógicos, sem mexer no cartão: a barra entrando e saindo no modo
     /// compacto.
@@ -234,6 +260,24 @@ impl Geom {
         for r in &mut self.tabs {
             m(r);
         }
+        if let Some(s) = self.strip.as_mut() {
+            m(&mut s.view);
+        }
+    }
+}
+
+/// Barra fina de uma lista que rola na barra lateral.
+pub fn paint_thumb(p: &mut Painter, s: &crate::strip::Strip, moving: bool) {
+    let Some(r) = s.thumb() else { return };
+    let th = crate::theme::current();
+    p.rrect(r, 1.5, th.dim.with_alpha(if moving { 170 } else { 90 }));
+    // Há mais abaixo: um fio separa a lista do que está preso.
+    if s.scroll < s.max() - 1.0 {
+        let y = s.view.bottom();
+        p.rect(
+            Rect::new(s.view.x + 8.0, y, s.view.w - 16.0, 1.0),
+            th.outline,
+        );
     }
 }
 
@@ -245,6 +289,25 @@ pub struct Painter<'c, 'b> {
 }
 
 impl Painter<'_, '_> {
+    /// Recorta em `r` (lógico) dentro do recorte atual; devolve o anterior,
+    /// para [`Painter::unclip`].
+    pub fn clip_to(&mut self, r: Rect) -> Rect {
+        let c = self.c.clip();
+        let old = Rect::new(
+            c.x0 as f32,
+            c.y0 as f32,
+            (c.x1 - c.x0) as f32,
+            (c.y1 - c.y0) as f32,
+        );
+        let r = self.r(r);
+        self.c.set_clip(r.intersect(&old));
+        old
+    }
+
+    pub fn unclip(&mut self, old: Rect) {
+        self.c.set_clip(old);
+    }
+
     fn r(&self, r: Rect) -> Rect {
         Rect::new(r.x * self.s, r.y * self.s, r.w * self.s, r.h * self.s)
     }
