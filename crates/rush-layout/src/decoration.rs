@@ -76,7 +76,7 @@ impl<'a> Lay<'a> {
                 _ => baseline - size * 0.3 - (thick - (size / 14.0).max(1.0)) / 2.0,
             };
             if wavy {
-                self.wave(x, y, w, thick, color);
+                self.push(wave(x, y, w, thick, color));
                 continue;
             }
             let rect = Rect::new(x, y, w, thick);
@@ -103,51 +103,48 @@ impl<'a> Lay<'a> {
             self.push_tagged(item, tag);
         }
     }
+}
 
-    /// `wavy`: a onda desenhada numa imagem do tamanho do trecho.
-    fn wave(&mut self, x: f32, y: f32, w: f32, thick: f32, color: Color) {
-        // Comprimento e altura da onda como no Chrome.
-        let period = 1.0 + 4.0 * (2.0 * thick + 0.5).round() / 2.0;
-        let high = 0.29 * (0.5 + (3.0 * thick + 0.5).round());
-        let w = w.min(4096.0);
-        let h = 2.0 * high + thick + 1.0;
-        let size = [w, h].map(|v| (v * WAVE_SCALE).ceil().max(1.0) as u32);
-        let mut px = Vec::with_capacity((size[0] * size[1]) as usize);
-        let k = std::f32::consts::TAU / period;
-        for j in 0..size[1] {
-            let v = (j as f32 + 0.5) / WAVE_SCALE - h / 2.0;
-            for i in 0..size[0] {
-                // A fase vem da página: pedaços vizinhos se emendam.
-                let a = (x + (i as f32 + 0.5) / WAVE_SCALE) * k;
-                let slope = high * k * a.cos();
-                let far = (v - high * a.sin()).abs() / (1.0 + slope * slope).sqrt();
-                let cover = ((thick / 2.0 - far) * WAVE_SCALE + 0.5).clamp(0.0, 1.0);
-                let alpha = color.a as f32 * cover;
-                let ch = |c: u8| (c as f32 * alpha / 255.0).round() as u32;
-                px.push(
-                    (alpha.round() as u32) << 24
-                        | ch(color.r) << 16
-                        | ch(color.g) << 8
-                        | ch(color.b),
-                );
-            }
+/// `wavy`: a onda desenhada numa imagem do tamanho do trecho.
+pub(crate) fn wave(x: f32, y: f32, w: f32, thick: f32, color: Color) -> DisplayItem {
+    // Comprimento e altura da onda como no Chrome.
+    let period = 1.0 + 4.0 * (2.0 * thick + 0.5).round() / 2.0;
+    let high = 0.29 * (0.5 + (3.0 * thick + 0.5).round());
+    let w = w.min(4096.0);
+    let h = 2.0 * high + thick + 1.0;
+    let size = [w, h].map(|v| (v * WAVE_SCALE).ceil().max(1.0) as u32);
+    let mut px = Vec::with_capacity((size[0] * size[1]) as usize);
+    let k = std::f32::consts::TAU / period;
+    for j in 0..size[1] {
+        let v = (j as f32 + 0.5) / WAVE_SCALE - h / 2.0;
+        for i in 0..size[0] {
+            // A fase vem da página: pedaços vizinhos se emendam.
+            let a = (x + (i as f32 + 0.5) / WAVE_SCALE) * k;
+            let slope = high * k * a.cos();
+            let far = (v - high * a.sin()).abs() / (1.0 + slope * slope).sqrt();
+            let cover = ((thick / 2.0 - far) * WAVE_SCALE + 0.5).clamp(0.0, 1.0);
+            let alpha = color.a as f32 * cover;
+            let ch = |c: u8| (c as f32 * alpha / 255.0).round() as u32;
+            px.push(
+                (alpha.round() as u32) << 24 | ch(color.r) << 16 | ch(color.g) << 8 | ch(color.b),
+            );
         }
-        let rect = Rect::new(
-            x,
-            y,
-            size[0] as f32 / WAVE_SCALE,
-            size[1] as f32 / WAVE_SCALE,
-        );
-        self.push(DisplayItem::Image {
-            rect,
-            clip: Rect::new(x, y, w, h),
-            radii: Radii::ZERO,
-            image: Arc::new(rush_gfx::Image {
-                width: size[0],
-                height: size[1],
-                px,
-            }),
-            alpha: 1.0,
-        });
+    }
+    let rect = Rect::new(
+        x,
+        y,
+        size[0] as f32 / WAVE_SCALE,
+        size[1] as f32 / WAVE_SCALE,
+    );
+    DisplayItem::Image {
+        rect,
+        clip: Rect::new(x, y, w, h),
+        radii: Radii::ZERO,
+        image: Arc::new(rush_gfx::Image {
+            width: size[0],
+            height: size[1],
+            px,
+        }),
+        alpha: 1.0,
     }
 }

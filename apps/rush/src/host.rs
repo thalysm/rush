@@ -416,6 +416,12 @@ fn zone_arg() -> Option<String> {
         .clone()
 }
 
+/// Manda ao processo de `shared` de outra thread, enquanto ele existir.
+fn sender_of(shared: &Arc<Shared>) -> platform::Sender {
+    let w = Arc::downgrade(shared);
+    Arc::new(move |m: &ToRenderer| w.upgrade().is_some_and(|s| s.send(m)))
+}
+
 impl Host {
     /// Cria o renderer e manda o `Init`.
     pub fn spawn(iso: Isolation, loader: Arc<AppLoader>, sink: Sink, js: bool) -> io::Result<Host> {
@@ -711,8 +717,7 @@ impl Host {
     /// Como mandar mensagens a este renderer de outra thread (eventos de
     /// plataforma, respostas atrasadas).
     pub fn sender(&self) -> platform::Sender {
-        let w = Arc::downgrade(&self.shared);
-        Arc::new(move |m: &ToRenderer| w.upgrade().is_some_and(|s| s.send(m)))
+        sender_of(&self.shared)
     }
 
     /// Este renderer passa a rodar o Service Worker de `url` (a origem fica
@@ -1080,6 +1085,7 @@ fn spawn_reader(
                             shared.send(&ToRenderer::Cdm(r));
                         }
                     }
+                    ToBrowser::Spell(a) => crate::spell::check(a, sender_of(&shared)),
                     ToBrowser::Platform { id, method, args } => {
                         if platform::route_of(&method) == Route::Window {
                             (shared.sink)(

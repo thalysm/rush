@@ -129,6 +129,8 @@ pub enum UserEvent {
     Shot(winit::window::WindowId, shot::ShotDone),
     /// O buscador respondeu com sugestões.
     Suggest(winit::window::WindowId, suggest::Answer),
+    /// Sugestões do corretor para o menu número tal.
+    Spelling(winit::window::WindowId, u32, Vec<String>),
     /// Outro processo do Rush (ou a barra de tarefas) pediu algo a este.
     Remote(crate::launch::Launch, crate::launch::Ack),
     /// Arrastaram algo de outro programa sobre a janela.
@@ -1687,7 +1689,7 @@ impl App {
             }),
             ToBrowser::Reload => self.reload_tab(id),
             // Conferidos no `Host`, que os entrega com a origem da trava.
-            ToBrowser::Fill(_) | ToBrowser::NavigatePost { .. } => {}
+            ToBrowser::Fill(_) | ToBrowser::NavigatePost { .. } | ToBrowser::Spell(_) => {}
             ToBrowser::Stats(s) => {
                 if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
                     c.stats = s;
@@ -3188,6 +3190,7 @@ impl App {
             self.tip_deadline(),
             self.shot_deadline(),
             self.suggest_deadline(),
+            self.spelling_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
             self.side_deadline(),
@@ -3255,6 +3258,7 @@ impl App {
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
             UserEvent::Shot(_, d) => self.on_shot_done(d),
             UserEvent::Suggest(_, a) => self.on_suggest(a),
+            UserEvent::Spelling(_, n, list) => self.on_spelling(n, list),
             // Do conjunto das janelas, não de uma.
             UserEvent::Remote(..) | UserEvent::Script(_) => {}
         }

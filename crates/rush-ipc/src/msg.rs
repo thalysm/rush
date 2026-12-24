@@ -16,10 +16,11 @@ use crate::picker::{PickerAnswer, PickerAsk};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::savepage::{SavePage, SavedPage};
 use crate::shot::{ShotCmd, ShotEvent};
+use crate::spell::{SpellAsk, SpellReply};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -335,6 +336,8 @@ pub struct RendererPrefs {
     pub font_mono: String,
     /// Tamanho mínimo de fonte (px; 0 = sem mínimo).
     pub min_font_size: f32,
+    /// Conferir a ortografia dos campos de texto.
+    pub spellcheck: bool,
 }
 
 /// Teto de uma mensagem do canal privilegiado (páginas `about:`).
@@ -519,6 +522,8 @@ pub enum ToRenderer {
     BeforeUnload(u64),
     /// O que a pessoa escolheu no menu de contexto.
     Menu(MenuOrder),
+    /// Os trechos errados dos textos de [`ToBrowser::Spell`].
+    Spelled(SpellReply),
     /// Montar uma cópia do documento para gravar (ver [`crate::savepage`]).
     SavePage(SavePage),
     /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
@@ -931,6 +936,9 @@ pub enum ToBrowser {
     /// Botão direito (ou tecla Menu) na página: o que há ali (ver
     /// [`crate::ctxmenu`]).
     Menu(Box<MenuAsk>),
+    /// Textos do campo em foco, para o corretor ortográfico (ver
+    /// [`crate::spell`]).
+    Spell(SpellAsk),
     /// A imagem pedida com `MenuCmd::Image`.
     MenuFile(MenuFile),
     /// Um arquivo da cópia pedida com `ToRenderer::SavePage`.
@@ -1471,6 +1479,11 @@ impl ToRenderer {
                 crate::savepage::put_order(&mut e, o);
                 e.finish()
             }
+            ToRenderer::Spelled(r) => {
+                let mut e = Enc::new(201);
+                crate::spell::put_reply(&mut e, r);
+                e.finish()
+            }
             ToRenderer::Fill(c) => {
                 let mut e = Enc::new(120);
                 crate::fill::put_cmd(&mut e, c);
@@ -1498,6 +1511,7 @@ impl ToRenderer {
                 e.str(&p.font_sans);
                 e.str(&p.font_mono);
                 e.f32(p.min_font_size);
+                e.bool(p.spellcheck);
                 e.finish()
             }
             ToRenderer::PlatformReply { id, result } => {
@@ -1815,6 +1829,7 @@ impl ToRenderer {
             122 => ToRenderer::Picked(crate::picker::get_answer(&mut d)?),
             130 => ToRenderer::DialogDone(crate::dialog::get_answer(&mut d)?),
             131 => ToRenderer::BeforeUnload(d.u64()?),
+            201 => ToRenderer::Spelled(crate::spell::get_reply(&mut d)?),
             140 => ToRenderer::Menu(crate::ctxmenu::get_order(&mut d)?),
             141 => ToRenderer::SavePage(crate::savepage::get_order(&mut d)?),
             120 => ToRenderer::Fill(crate::fill::get_cmd(&mut d)?),
@@ -1839,6 +1854,7 @@ impl ToRenderer {
                     font_sans: d.str(MAX_FONT_NAME)?,
                     font_mono: d.str(MAX_FONT_NAME)?,
                     min_font_size: d.f32_in(0.0, 72.0)?,
+                    spellcheck: d.bool()?,
                 })
             }
             27 => {
@@ -2396,6 +2412,11 @@ impl ToBrowser {
                 crate::ctxmenu::put_ask(&mut e, a);
                 e.finish()
             }
+            ToBrowser::Spell(a) => {
+                let mut e = Enc::new(200);
+                crate::spell::put_ask(&mut e, a);
+                e.finish()
+            }
             ToBrowser::MenuFile(f) => {
                 let mut e = Enc::new(141);
                 crate::ctxmenu::put_file(&mut e, f);
@@ -2912,6 +2933,7 @@ impl ToBrowser {
             110 => ToBrowser::Frames(crate::frames::FrameOut::get(&mut d)?),
             122 => ToBrowser::Picker(crate::picker::get_ask(&mut d)?),
             130 => ToBrowser::Dialog(crate::dialog::get_ask(&mut d)?),
+            200 => ToBrowser::Spell(crate::spell::get_ask(&mut d)?),
             140 => ToBrowser::Menu(Box::new(crate::ctxmenu::get_ask(&mut d)?)),
             141 => ToBrowser::MenuFile(crate::ctxmenu::get_file(&mut d)?),
             142 => ToBrowser::SavedPage(crate::savepage::get_file(&mut d)?),

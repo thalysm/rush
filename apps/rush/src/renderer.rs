@@ -583,6 +583,7 @@ mod reading;
 mod savepage;
 pub(crate) mod share;
 mod shot;
+mod spell;
 mod sprites;
 mod wheel;
 
@@ -677,6 +678,7 @@ struct Warm {
 #[derive(Clone, Copy)]
 struct Config {
     js: bool,
+    spell: bool,
 }
 
 /// Contadores de `RUSH_VIDEO_STATS` (ver `vstats`).
@@ -723,6 +725,8 @@ struct Renderer {
     frames: frames::Side,
     fill: autofill::Autofill,
     forms: forms::Forms,
+    /// Quando olhar de novo a ortografia (`renderer/spell.rs`).
+    spell_due: Option<Instant>,
     /// Imagens animadas (`renderer/anim.rs`).
     anims: anim::Anims,
     out: Arc<Out>,
@@ -936,7 +940,10 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         tx,
         loader,
         fonts,
-        cfg: Config { js: false },
+        cfg: Config {
+            js: false,
+            spell: false,
+        },
         thread_mode,
         nav: 0,
         page: None,
@@ -977,6 +984,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         frames: frames::Side::default(),
         fill: autofill::Autofill::default(),
         forms: forms::Forms::default(),
+        spell_due: None,
         anims: anim::Anims::default(),
         epoch: Instant::now(),
         clock: FrameClock::new(120.0),
@@ -1310,6 +1318,7 @@ impl Renderer {
             self.fill_tick();
             self.queue_fonts();
             self.forms_tick();
+            self.spell_tick();
             self.find_refresh();
             self.queue_dynamic_images();
             if let Some(pr) = self.profile.as_mut() {
@@ -1415,6 +1424,9 @@ impl Renderer {
             sooner(t);
         }
         if let Some(t) = self.forms.wake() {
+            sooner(t);
+        }
+        if let Some(t) = self.spell_due {
             sooner(t);
         }
         let running = self
@@ -1757,6 +1769,7 @@ impl Renderer {
             }
             ToRenderer::Find(c) => self.find_command(c),
             ToRenderer::Menu(o) => self.menu_order(o),
+            ToRenderer::Spelled(r) => self.spelled(r),
             ToRenderer::SavePage(o) => self.save_page(o.id, &o.dir),
             ToRenderer::WindowClosed(id) => {
                 if let Some(p) = self.page.as_mut() {
@@ -2089,6 +2102,7 @@ impl Renderer {
     /// esquema de cores, já; as fontes e o tamanho mínimo, nos próximos estilos; os quadros, já.
     fn apply_prefs(&mut self, p: &rush_ipc::RendererPrefs) {
         self.cfg.js = p.js;
+        self.cfg.spell = p.spellcheck;
         rush_engine::set_prefers_reduced_motion(p.reduced_motion);
         if rush_engine::prefers_dark() != p.dark {
             rush_engine::set_prefers_dark(p.dark);
@@ -4987,7 +5001,10 @@ mod tests {
             tx,
             loader: loader.clone(),
             fonts,
-            cfg: Config { js: with_js },
+            cfg: Config {
+                js: with_js,
+                spell: false,
+            },
             thread_mode: true,
             nav: 1,
             page: None,
@@ -5033,6 +5050,7 @@ mod tests {
             frames: frames::Side::default(),
             fill: autofill::Autofill::default(),
             forms: forms::Forms::default(),
+            spell_due: None,
             anims: anim::Anims::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),

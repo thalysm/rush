@@ -152,6 +152,9 @@ impl App {
                 }
             }
         }
+        if old.spell.words != s.spell.words || old.privacy.languages != s.privacy.languages {
+            self.spell_again();
+        }
         self.push_state();
         self.page_valid = false;
         self.sync_visibility();
@@ -175,6 +178,7 @@ impl App {
             doh: s.privacy.doh(),
         });
         crate::adblock::apply(s, &self.loader);
+        crate::spell::configure(&s.privacy.languages, &s.spell.words);
         crate::policy::set_images(s.content.images);
         crate::policy::set_autoplay_blocked(s.content.autoplay == Autoplay::Block);
         let reduced = s.appearance.reduced_motion || env_reduced_motion();
@@ -349,6 +353,14 @@ impl App {
                             text: privileged::reply(id, Ok(value)),
                         });
                     });
+            }
+            "dictionaries" => {
+                let (id, proxy) = (req.id, self.proxy.clone());
+                crate::spell::languages(move |l| {
+                    let list = l.into_iter().map(Json::Str).collect();
+                    let text = privileged::reply(id, Ok(Json::Arr(list)));
+                    let _ = proxy.send_event(UserEvent::PrivilegedReply { tab, text });
+                });
             }
             "browserStatus" => {
                 self.send_privileged(tab, reply(Ok(crate::default_browser::status_json())));
@@ -837,5 +849,6 @@ fn renderer_prefs_of(s: &Settings) -> RendererPrefs {
         font_sans: c.font_sans.clone(),
         font_mono: c.font_mono.clone(),
         min_font_size: c.min_font_size as f32,
+        spellcheck: s.spell.on,
     }
 }

@@ -22,7 +22,11 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_Xps",
 ] }
 # `Security_Credentials_UI`: o pedido do Windows Hello.
-windows = { workspace = true, features = ["Security_Credentials_UI"] }
+# `Win32_Globalization`: o corretor ortográfico (`win/spell.rs`).
+windows = { workspace = true, features = [
+    "Security_Credentials_UI",
+    "Win32_Globalization",
+] }
 # Exigido pelo `#[implement]` (alvo de arrastar e soltar, `win/drop.rs`).
 windows-core.workspace = true
 

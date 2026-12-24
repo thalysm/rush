@@ -24,6 +24,7 @@ pub mod picker;
 pub mod platform;
 pub mod savepage;
 pub mod shot;
+pub mod spell;
 pub mod wheel;
 pub mod wire;
 
@@ -41,6 +42,7 @@ pub use picker::*;
 pub use platform::{PVal, PermissionKind, PermissionState};
 pub use savepage::*;
 pub use shot::*;
+pub use spell::*;
 pub use wheel::{Unhandled, Wheel};
 pub use wire::DecodeError;
 

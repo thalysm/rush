@@ -98,7 +98,7 @@ pub(crate) fn focused_host(s: &State) -> Option<NodeId> {
     host_of(&s.doc, f)
 }
 
-fn text(doc: &Document, n: NodeId) -> Option<&str> {
+pub(crate) fn text(doc: &Document, n: NodeId) -> Option<&str> {
     match doc.data(n) {
         NodeData::Text(t) => Some(t),
         _ => None,
@@ -131,7 +131,7 @@ fn child_index(doc: &Document, n: NodeId) -> u32 {
 }
 
 /// Elemento que ocupa um lugar no texto como se fosse uma letra.
-fn is_atom(doc: &Document, n: NodeId) -> bool {
+pub(crate) fn is_atom(doc: &Document, n: NodeId) -> bool {
     matches!(
         doc.tag(n),
         Some(
@@ -331,7 +331,7 @@ fn in_order(s: &State, a: Point, b: Point) -> (Point, Point) {
 }
 
 /// Pede uma pintura sem invalidar as posições já medidas.
-fn repaint(s: &mut State, n: NodeId) {
+pub(crate) fn repaint(s: &mut State, n: NodeId) {
     let before = s.doc.epoch();
     let el = if s.doc.element(n).is_some() {
         n

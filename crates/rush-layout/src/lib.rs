@@ -32,6 +32,7 @@ mod multicol;
 pub mod pins;
 pub mod selection;
 pub mod snap;
+mod spell;
 pub mod sticky;
 mod table;
 
@@ -2304,6 +2305,7 @@ impl<'a> Lay<'a> {
         let mut tags = Vec::new();
         let mut texts = Vec::new();
         let shown = selection::shown();
+        let bad = rush_style::fields::misspelled();
         let caret_at = shown.as_ref().and_then(|v| {
             let found = items
                 .iter()
@@ -2336,7 +2338,14 @@ impl<'a> Lay<'a> {
                     .filter(|c| c.0 == i)
                     .and_then(|c| v.caret(&it.d, src, c.1, s, m));
             }
+            let waves = match (&bad, &it.src) {
+                (Some(b), Some(o)) => spell::waves(&it.d, &o.pieces, b, m),
+                _ => Vec::new(),
+            };
             let index = out.item(it.clip, it.d);
+            for d in waves {
+                out.item(it.clip, d);
+            }
             if let Some(d) = caret {
                 out.item(it.clip, d);
             }

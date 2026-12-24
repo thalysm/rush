@@ -103,6 +103,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             font_sans: "Segoe UI".into(),
             font_mono: "Consolas".into(),
             min_font_size: 12.0,
+            spellcheck: true,
         }),
         ToRenderer::Commit(Commit {
             nav: 3,

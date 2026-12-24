@@ -18,6 +18,8 @@ use crate::shortcuts::Action;
 /// Depois do gesto, o pedido de menu vale por este tempo (a página pode
 /// estar ocupada).
 const WAIT: Duration = Duration::from_secs(10);
+/// O menu de uma palavra errada espera as sugestões até aqui.
+const SPELL_WAIT: Duration = Duration::from_millis(400);
 /// Trecho da seleção no rótulo "Buscar", em caracteres.
 const LABEL: usize = 28;
 /// Texto que vai para o buscador, em caracteres.
@@ -48,6 +50,17 @@ pub(super) struct Ctx {
     from: Option<From>,
     wanted: Option<Wanted>,
     seq: u32,
+    held: Option<Held>,
+}
+
+/// Menu à espera das sugestões do corretor.
+struct Held {
+    id: u32,
+    tab: TabId,
+    host: u64,
+    ask: MenuAsk,
+    keyboard: bool,
+    until: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +79,10 @@ pub(super) enum CtxAction {
     Search(String),
     /// Comando para o campo em foco, ou para a seleção da página.
     Edit(MenuCmd),
+    /// Põe a palavra no dicionário da pessoa.
+    Learn(String),
+    /// Aceita a palavra até o Rush fechar.
+    Ignore(String),
     Paste,
     /// Num texto com formatação, só as letras.
     PastePlain,
@@ -125,6 +142,8 @@ struct Around<'a> {
     search: &'a str,
     /// Há texto para colar.
     clip: bool,
+    /// Sugestões para a palavra errada.
+    fixes: &'a [String],
 }
 
 /// Junta os itens em grupos com uma linha entre eles.
@@ -192,11 +211,28 @@ fn link_text(link: &str) -> (&'static str, String) {
 }
 
 /// Os itens para o que a página contou.
-fn page_items(a: &MenuAsk, w: &Around) -> Vec<MenuItem> {
+fn page_items(a: &MenuAsk, around: &Around) -> Vec<MenuItem> {
     let mut g = Groups::default();
-    let opens =
-        |u: &str| navigable(u) && !web_to_disk(w.url, u) && !(w.frame && u.starts_with("file:"));
+    let opens = |u: &str| {
+        navigable(u) && !web_to_disk(around.url, u) && !(around.frame && u.starts_with("file:"))
+    };
     let mut page = true;
+    if let Some(w) = a.wrong.as_ref().filter(|_| a.edit.is_some()) {
+        for f in around.fixes {
+            let put = CtxAction::Edit(MenuCmd::Replace(f.clone()));
+            g.add(one_line(f, QUERY), true, put);
+        }
+        if around.fixes.is_empty() {
+            g.put("Sem sugestões", None);
+        }
+        g.next();
+        if crate::spell::word_ok(&w.word) {
+            let learn = CtxAction::Learn(w.word.clone());
+            g.add("Adicionar ao dicionário", true, learn);
+        }
+        g.add("Ignorar", true, CtxAction::Ignore(w.word.clone()));
+        g.next();
+    }
     if let Some(link) = &a.link {
         page = false;
         if opens(link) {
@@ -289,10 +325,10 @@ fn page_items(a: &MenuAsk, w: &Around) -> Vec<MenuItem> {
         g.next();
         g.add("Recortar", e.copy && e.write, edit(MenuCmd::Cut));
         g.add("Copiar", e.copy, edit(MenuCmd::Copy));
-        g.add("Colar", e.write && w.clip, CtxAction::Paste);
+        g.add("Colar", e.write && around.clip, CtxAction::Paste);
         if e.rich {
             let label = "Colar sem formatação";
-            g.add(label, e.write && w.clip, CtxAction::PastePlain);
+            g.add(label, e.write && around.clip, CtxAction::PastePlain);
         }
         g.add("Apagar", e.copy && e.write, edit(MenuCmd::Delete));
         g.add("Selecionar tudo", e.select_all, edit(MenuCmd::SelectAll));
@@ -306,19 +342,19 @@ fn page_items(a: &MenuAsk, w: &Around) -> Vec<MenuItem> {
         if short.len() < text.len() {
             short = format!("{}…", short.trim_end());
         }
-        let label = format!("Buscar “{short}” no {}", w.search);
+        let label = format!("Buscar “{short}” no {}", around.search);
         g.add(label, true, CtxAction::Search(text));
         g.next();
     }
     if page {
-        g.act("Voltar", w.can_back, Action::Back);
-        g.act("Avançar", w.can_forward, Action::Forward);
+        g.act("Voltar", around.can_back, Action::Back);
+        g.act("Avançar", around.can_forward, Action::Forward);
         g.act("Recarregar", true, Action::Reload);
         g.next();
-        let source = crate::view_source::available(w.url);
+        let source = crate::view_source::available(around.url);
         g.act("Salvar página…", source, Action::SavePage);
         g.act("Imprimir…", true, Action::Print);
-        g.act("Capturar tela", w.can_shot, Action::Screenshot);
+        g.act("Capturar tela", around.can_shot, Action::Screenshot);
         let all = CtxAction::Edit(MenuCmd::SelectAll);
         g.add("Selecionar tudo", true, all);
         g.next();
@@ -379,7 +415,67 @@ impl App {
         let Some((for_tab, at, keyboard)) = self.ctx.due.take() else {
             return;
         };
-        if for_tab != tab || at.elapsed() > WAIT || !self.is_active(tab) || self.sheet_shown() {
+        if for_tab != tab || at.elapsed() > WAIT {
+            return;
+        }
+        self.ctx.held = None;
+        let Some(w) = a.wrong.clone().filter(|_| a.edit.is_some()) else {
+            return self.show_page_menu(tab, host, a, keyboard, &[]);
+        };
+        self.ctx.seq = self.ctx.seq.wrapping_add(1);
+        let id = self.ctx.seq;
+        self.ctx.held = Some(Held {
+            id,
+            tab,
+            host,
+            ask: a.clone(),
+            keyboard,
+            until: Instant::now() + SPELL_WAIT,
+        });
+        let Some(win) = self.win.as_ref().map(|w| w.window.id()) else {
+            return;
+        };
+        let proxy = self.proxy.clone();
+        crate::spell::suggest(w, move |list| {
+            let _ = proxy.send_event(UserEvent::Spelling(win, id, list));
+        });
+    }
+
+    /// As sugestões do corretor chegaram: o menu já pode abrir.
+    pub(super) fn on_spelling(&mut self, id: u32, list: Vec<String>) {
+        if let Some(h) = self.ctx.held.take_if(|h| h.id == id) {
+            self.show_page_menu(h.tab, h.host, &h.ask, h.keyboard, &list);
+        }
+    }
+
+    /// Sem resposta a tempo, o menu abre assim mesmo.
+    pub(super) fn spelling_deadline(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        if let Some(h) = self.ctx.held.take_if(|h| h.until <= now) {
+            self.show_page_menu(h.tab, h.host, &h.ask, h.keyboard, &[]);
+        }
+        self.ctx.held.as_ref().map(|h| h.until)
+    }
+
+    /// As páginas desta janela conferem de novo o que está escrito.
+    pub(super) fn spell_again(&self) {
+        let all = ToRenderer::Spelled(Default::default());
+        for c in self.tabs.iter().filter_map(|t| t.content.as_ref()) {
+            for h in c.host.iter().chain(c.frames.hosts()) {
+                h.send(&all);
+            }
+        }
+    }
+
+    fn show_page_menu(
+        &mut self,
+        tab: TabId,
+        host: u64,
+        a: &MenuAsk,
+        keyboard: bool,
+        fixes: &[String],
+    ) {
+        if !self.is_active(tab) || self.sheet_shown() {
             return;
         }
         let t = self.tabs.active();
@@ -393,6 +489,7 @@ impl App {
             can_shot: self.page_valid && self.crashed().is_none(),
             search: &search,
             clip: a.edit.is_some_and(|e| e.write) && rush_sys::clipboard_get().is_some(),
+            fixes,
         };
         let items = page_items(a, &around);
         let card = self.geom().card;
@@ -469,6 +566,19 @@ impl App {
                 self.new_tab(&url, false);
             }
             CtxAction::Edit(cmd) => self.menu_send(cmd),
+            CtxAction::Learn(w) => {
+                // As outras janelas ficam sabendo pelas configurações.
+                crate::settings::store().update(|s| {
+                    let words = &mut s.spell.words;
+                    if words.len() < crate::settings::MAX_WORDS && !words.contains(&w) {
+                        words.push(w);
+                    }
+                });
+            }
+            CtxAction::Ignore(w) => {
+                crate::spell::ignore(&w);
+                self.spell_again();
+            }
             CtxAction::Paste | CtxAction::PastePlain => {
                 if let Some(clip) = rush_sys::clipboard_get() {
                     self.menu_send(MenuCmd::Paste(clip));
@@ -616,6 +726,7 @@ mod tests {
             can_shot: true,
             search: "DuckDuckGo",
             clip: true,
+            fixes: &[],
         }
     }
 

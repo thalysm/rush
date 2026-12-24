@@ -64,6 +64,7 @@ mod settings;
 mod shortcuts;
 mod site_zoom;
 mod sleep;
+mod spell;
 mod storage;
 mod strip;
 mod sw;

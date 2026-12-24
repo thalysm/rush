@@ -208,6 +208,14 @@ pub struct Content {
     pub block_popups: bool,
 }
 
+/// Corretor ortográfico.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spell {
+    pub on: bool,
+    /// Palavras que a pessoa mandou aceitar.
+    pub words: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Privacy {
     pub block_third_party_cookies: bool,
@@ -326,6 +334,7 @@ pub struct Settings {
     pub startup: Startup,
     pub search: Search,
     pub content: Content,
+    pub spell: Spell,
     pub privacy: Privacy,
     pub autofill: Autofill,
     pub downloads: Downloads,
@@ -387,6 +396,10 @@ impl Default for Settings {
                 images: true,
                 autoplay: Autoplay::Allow,
                 block_popups: true,
+            },
+            spell: Spell {
+                on: true,
+                words: Vec::new(),
             },
             privacy: Privacy {
                 block_third_party_cookies: false,
@@ -486,6 +499,9 @@ pub fn search_template_ok(s: &str) -> bool {
 fn template_or_empty(s: &str) -> bool {
     s.is_empty() || search_template_ok(s)
 }
+
+/// Palavras no dicionário da pessoa.
+pub const MAX_WORDS: usize = 2000;
 
 /// Endereço de uma lista de filtros: só HTTPS (quem trocar a lista no
 /// caminho decide o que as páginas mostram).
@@ -730,6 +746,10 @@ impl Settings {
                 ),
                 block_popups: rd_bool(j, "content", "block_popups", d.content.block_popups),
             },
+            spell: Spell {
+                on: rd_bool(j, "spell", "on", d.spell.on),
+                words: rd_list_max(j, "spell", "words", &[], crate::spell::word_ok, MAX_WORDS),
+            },
             privacy: Privacy {
                 block_third_party_cookies: rd_bool(
                     j,
@@ -888,6 +908,11 @@ impl Settings {
         co.set("autoplay", Json::str(c.autoplay.as_str()));
         co.set("block_popups", Json::Bool(c.block_popups));
         root.set("content", co);
+
+        let mut sp = Json::obj();
+        sp.set("on", Json::Bool(self.spell.on));
+        sp.set("words", strs(&self.spell.words));
+        root.set("spell", sp);
 
         let p = &self.privacy;
         let mut pr = Json::obj();

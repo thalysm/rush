@@ -84,6 +84,7 @@ mod links;
 mod registry;
 mod session_end;
 pub(crate) mod shell;
+mod spell;
 pub mod verify;
 pub use drop::DropTarget;
 pub use frame::{clear_frame, set_frame};
@@ -94,6 +95,7 @@ pub use shell::{
     keep_display_on, message_box, post_key, process_alive, register_app_identity,
     set_process_app_id, toast_close, toast_show, window_from_point, MediaControls,
 };
+pub use spell::Speller;
 
 /// EXCEPTION_NONCONTINUABLE.
 const EXCEPTION_NONCONTINUABLE: u32 = 1;

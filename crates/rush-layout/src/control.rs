@@ -1269,6 +1269,14 @@ impl Lay<'_> {
                 x += self.m.advance(piece, &f.font);
             }
         }
+        let bad = fields::misspelled().filter(|_| !c.placeholder);
+        for &(lo, hi) in bad.iter().filter_map(|b| b.get(&c.node)).flatten() {
+            for r in f.selection(self.m, lo as usize, hi as usize) {
+                if r.y <= f.view.bottom() && r.bottom() >= f.view.y {
+                    self.push(crate::spell::under(r.x, r.y + f.base, r.w, r.bottom()));
+                }
+            }
+        }
         if let Some(k) = caret {
             let pos = if c.placeholder { 0 } else { k.pos };
             let (x, y) = if c.placeholder {

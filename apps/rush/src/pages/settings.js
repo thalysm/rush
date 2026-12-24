@@ -540,6 +540,11 @@
       [{ key: 'search.keywords', type: 'keywords', col: true, label: 'Atalhos de busca',
          desc: 'Digite o atalho e um espaço para buscar direto no site. @favoritos, @historico e @abas procuram só no que é seu, sem sair do computador.' }]
     ] },
+    { id: 'ortografia', key: 'spell', title: 'Ortografia', lead: 'O corretor é o do Windows e trabalha neste computador: o que você escreve não é enviado a ninguém.', groups: [
+      [{ key: 'spell.on', type: 'switch', label: 'Sublinhar palavras erradas', desc: 'Nos campos de texto das páginas, com sugestões no botão direito. Senhas, e-mails, endereços e dados de cartão nunca são conferidos.' },
+       { type: 'dictionaries', label: 'Idiomas conferidos', desc: 'dicionário corretor windows instalar' }],
+      [{ key: 'spell.words', type: 'list', col: true, label: 'Seu dicionário', desc: 'Palavras aceitas em todos os sites. O botão direito sobre uma palavra sublinhada também as põe aqui.', placeholder: 'Uma palavra' }]
+    ] },
     { id: 'conteudo', key: 'content', title: 'Conteúdo', lead: 'Como as páginas são mostradas e o que elas podem fazer.', groups: [
       [{ key: 'content.default_zoom', type: 'slider', min: 50, max: 250, step: 10, unit: '%', label: 'Zoom padrão', desc: 'Para os sites sem zoom próprio. Ctrl + e Ctrl −, ou Ctrl e a roda do mouse, mudam o do site aberto.' },
        { type: 'zooms', label: 'Zoom por site', desc: 'tamanho ampliar reduzir restaurar lista' },
@@ -811,6 +816,23 @@
     return { el: el, update: function () {} };
   }
 
+  // Corretor: em que idiomas confere neste computador.
+  function dictionaries() {
+    var note = h('span', { text: 'Procurando…' });
+    var el = h('div', { class: 'row' }, [h('div', { class: 'label' }, [h('b', { text: 'Idiomas conferidos' }), note])]);
+    var seen = null;
+    return { el: el, update: function () {
+      var langs = S.privacy.languages.join();
+      if (langs === seen) return;
+      seen = langs;
+      R.dictionaries().then(function (r) {
+        var list = r.ok ? r.value : [];
+        note.textContent = list.length ? list.join(', ') + '. São os seus idiomas preferidos que têm dicionário neste Windows.'
+          : 'Nenhum: este Windows não tem dicionário dos seus idiomas preferidos. Instale o idioma em Configurações do Windows, Hora e idioma.';
+      });
+    } };
+  }
+
   // Listas do bloqueador: o que cada uma tem, quando foi baixada e o total
   // de regras. Enquanto baixa (ou monta), pergunta de novo a cada segundo.
   function filterLists() {
@@ -865,6 +887,7 @@
     aparencia: '<path d="M12 3a9 9 0 0 0 0 18c1.7 0 2.2-1.2 1.6-2.4-.8-1.6.3-3.1 2-3.1h2.2A3.2 3.2 0 0 0 21 12.200C21 7 17 3 12 3z"/><path d="M7.500 11.500v.1M10 7.500v.1M15 7.800v.1"/>',
     inicio: '<path d="M4 11.500 12 4l8 7.500V20h-5.500v-5.500h-5V20H4z"/>',
     busca: '<circle cx="10.500" cy="10.500" r="6.500"/><path d="M15.500 15.500 21 21"/>',
+    ortografia: '<path d="M3 15 7 4l4 11M4.500 11.500h5M12 17l3 3 6-7"/>',
     conteudo: '<path d="M6 3h8l4 4v14H6z"/><path d="M9 12h6M9 16h6"/>',
     bloqueador: '<circle cx="12" cy="12" r="9"/><path d="M5.600 5.600l12.800 12.800"/>',
     privacidade: '<path d="M12 3l8 3v6c0 4.500-3.200 7.800-8 9-4.800-1.200-8-4.500-8-9V6z"/>',
@@ -930,6 +953,9 @@
             row = ctl.el;
           } else if (item.type === 'zooms') {
             ctl = siteZooms();
+            row = ctl.el;
+          } else if (item.type === 'dictionaries') {
+            ctl = dictionaries();
             row = ctl.el;
           } else if (item.type === 'filters') {
             ctl = filterLists();

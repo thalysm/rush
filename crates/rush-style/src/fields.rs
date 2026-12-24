@@ -17,6 +17,10 @@ pub struct Caret {
     pub pos: usize,
 }
 
+/// Trechos sublinhados pelo corretor: em caracteres num campo, em bytes num
+/// nó de texto.
+pub type Misspelled = rush_dom::NodeMap<Vec<(u32, u32)>>;
+
 /// Datas em edição, por campo.
 pub type Drafts = rush_dom::NodeMap<Draft>;
 
@@ -25,6 +29,7 @@ thread_local! {
     static PART: Cell<Option<(NodeId, usize)>> = const { Cell::new(None) };
     static SPIN: Cell<Option<NodeId>> = const { Cell::new(None) };
     static DRAFTS: RefCell<Rc<Drafts>> = RefCell::default();
+    static MISSPELLED: RefCell<Rc<Misspelled>> = RefCell::default();
     static FILES: RefCell<rush_dom::NodeMap<usize>> = RefCell::default();
 }
 
@@ -34,6 +39,22 @@ pub fn set_caret(caret: Option<Caret>) {
 
 pub fn caret() -> Option<Caret> {
     CARET.with(Cell::get)
+}
+
+/// Troca o que os próximos layouts sublinham. `true` se mudou.
+pub fn set_misspelled(m: Misspelled) -> bool {
+    MISSPELLED.with_borrow_mut(|x| {
+        let new = **x != m;
+        if new {
+            *x = Rc::new(m);
+        }
+        new
+    })
+}
+
+/// `None` sem nada a sublinhar.
+pub fn misspelled() -> Option<Rc<Misspelled>> {
+    MISSPELLED.with_borrow(|m| (!m.is_empty()).then(|| m.clone()))
 }
 
 /// A parte em foco de um campo de data (índice em `Draft::parts`).
@@ -134,6 +155,7 @@ pub fn option_label(doc: &Document, o: NodeId) -> String {
 /// Documento novo na mesma thread: os nós de antes não valem nele.
 pub fn reset() {
     FILES.with_borrow_mut(HashMap::clear);
+    set_misspelled(Misspelled::default());
     set_caret(None);
     set_part(None);
     set_spin_hover(None);

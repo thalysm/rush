@@ -5,6 +5,7 @@
 //! depois de um gesto da pessoa naquela aba.
 
 use crate::msg::{MAX_BODY, MAX_URL};
+use crate::spell::{lang_ok, MAX_SPELL_WORD};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Teto do trecho selecionado que vai com o pedido (só para "Buscar"): o
@@ -26,6 +27,16 @@ pub struct MenuAsk {
     pub selection: Option<String>,
     /// O foco está num lugar em que se digita.
     pub edit: Option<MenuEdit>,
+    /// A palavra sublinhada pelo corretor em que o cursor está.
+    pub wrong: Option<Wrong>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wrong {
+    pub word: String,
+    /// Idioma do texto, como em [`crate::SpellText`].
+    pub lang: String,
+    pub own: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +89,8 @@ pub enum MenuCmd {
     Paste(String),
     Delete,
     SelectAll,
+    /// Põe isto no lugar da palavra errada do menu.
+    Replace(String),
     /// Pede os pixels (copiar) ou o arquivo (salvar) de uma imagem; a
     /// resposta é [`MenuFile`] com o mesmo `id`.
     Image {
@@ -146,6 +159,12 @@ pub(crate) fn put_ask(e: &mut Enc, a: &MenuAsk) {
             e.bool(b);
         }
     }
+    e.bool(a.wrong.is_some());
+    if let Some(w) = &a.wrong {
+        e.str(&w.word);
+        e.str(&w.lang);
+        e.bool(w.own);
+    }
 }
 
 pub(crate) fn get_ask(d: &mut Dec) -> Result<MenuAsk> {
@@ -188,6 +207,19 @@ pub(crate) fn get_ask(d: &mut Dec) -> Result<MenuAsk> {
         } else {
             None
         },
+        wrong: if d.bool()? {
+            let w = Wrong {
+                word: d.str(MAX_SPELL_WORD)?,
+                lang: d.str(35)?,
+                own: d.bool()?,
+            };
+            if !lang_ok(&w.lang) {
+                return Err(DecodeError("idioma da palavra"));
+            }
+            Some(w)
+        } else {
+            None
+        },
     })
 }
 
@@ -214,6 +246,10 @@ pub(crate) fn put_order(e: &mut Enc, o: &MenuOrder) {
             e.u8(8);
             e.u32(*node);
             e.u8(*op as u8);
+        }
+        MenuCmd::Replace(t) => {
+            e.u8(9);
+            e.str(t);
         }
     }
 }
@@ -243,6 +279,7 @@ pub(crate) fn get_order(d: &mut Dec) -> Result<MenuOrder> {
                 _ => return Err(DecodeError("comando de mídia desconhecido")),
             },
         },
+        9 => MenuCmd::Replace(d.str(MAX_SPELL_WORD)?),
         _ => return Err(DecodeError("comando do menu desconhecido")),
     };
     Ok(MenuOrder { nav, cmd })
@@ -326,6 +363,11 @@ mod tests {
                 rich: true,
                 ..MenuEdit::default()
             }),
+            wrong: Some(Wrong {
+                word: "coraçao".into(),
+                lang: "pt-BR".into(),
+                own: true,
+            }),
         }
     }
 
@@ -343,6 +385,7 @@ mod tests {
             MenuCmd::Paste("a\nb".into()),
             MenuCmd::Delete,
             MenuCmd::SelectAll,
+            MenuCmd::Replace("coração".into()),
             MenuCmd::Image {
                 id: 3,
                 node: 4,

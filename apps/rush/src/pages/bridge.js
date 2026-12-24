@@ -117,6 +117,8 @@
     cancelRecording: function () { return post('cancelRecording'); },
     pickFolder: function () { return post('pickFolder'); },
     pickWallpaper: function () { return post('pickWallpaper'); },
+    // Idiomas da pessoa que têm dicionário neste Windows (lista).
+    dictionaries: function () { return post('dictionaries'); },
     // Navegador padrão: `value` é `{ supported, registered, here, exe,
     // default, installed }`.
     browserStatus: function () { return post('browserStatus'); },
