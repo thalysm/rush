@@ -10,9 +10,10 @@ use std::collections::HashMap;
 use rush_css::math::{
     finite, is_math, known, op_kind, op_value, unit_kind, walk, Algebra, Kind, Op,
 };
-use rush_css::{Declaration, PseudoElement, StyleRule, Stylesheet, Value as Css};
+use rush_css::{Declaration, PropertyRule, PseudoElement, StyleRule, Stylesheet, Value as Css};
 use rush_dom::{NodeData, NodeId};
 use rush_gfx::Color;
+use rush_style::anim::{AnimValue, Prop};
 
 use crate::computed::{color, num, px, value_of};
 use crate::state::State;
@@ -253,24 +254,52 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
     best.map(|(rank, n, v)| (n, v, rank.1 > 0))
 }
 
+/// O registro (`@property`) da propriedade personalizada `name`.
+fn registered(s: &State, name: &str) -> Option<PropertyRule> {
+    let mut all = s.sheets.iter().flat_map(|x| &x.properties);
+    all.rfind(|p| &*p.name == name).cloned()
+}
+
+/// O valor que uma animação dá agora a `name`.
+fn shown(s: &State, t: Target, name: &str) -> Option<Vec<Css>> {
+    let now = s.animated.get(&t.id).filter(|_| t.pseudo.is_none())?;
+    now.values.iter().find_map(|(p, _, v)| match (p, v) {
+        (Prop::Var(id), AnimValue::Tokens(Some(v))) if *id.name() == *name => Some(v.to_vec()),
+        _ => None,
+    })
+}
+
 /// Valor (ainda em componentes) da propriedade personalizada `name`.
 fn custom(s: &mut State, t: Target, name: &str, depth: u8) -> Option<Vec<Css>> {
+    let rule = registered(s, name);
     let mut cur = Some(t);
     while let Some(c) = cur {
+        if let Some(v) = shown(s, c, name) {
+            return Some(v);
+        }
+        let mut up = rule.as_ref().map_or(true, |r| r.inherits);
         if let Some((_, v, _)) = winner(s, c, &[name]) {
             match v.as_slice() {
                 [k] if k.is_ident("initial") => break,
-                [k] if k.is_ident("inherit") || k.is_ident("unset") => {}
-                _ => return substitute(s, c, &v, depth + 1),
+                [k] if k.is_ident("inherit") => up = true,
+                [k] if k.is_ident("unset") => {}
+                _ => {
+                    let v = substitute(s, c, &v, depth + 1);
+                    let Some(syntax) = rule.as_ref().and_then(|r| r.syntax.as_ref()) else {
+                        return v;
+                    };
+                    let u = crate::computed::units(s, c, "font-size");
+                    let v = v.and_then(|v| syntax.compute(v, &mut |n, k| u.px(n, k)));
+                    // O que não segue a sintaxe vale `unset`.
+                    if v.is_some() {
+                        return v;
+                    }
+                }
             }
         }
-        cur = c.parent(s);
+        cur = c.parent(s).filter(|_| up);
     }
-    s.sheets
-        .iter()
-        .flat_map(|x| &x.properties)
-        .rfind(|p| &*p.name == name)
-        .and_then(|p| p.initial.clone())
+    rule.and_then(|r| r.initial)
 }
 
 /// Troca os `var()`; `None` se um deles não tem valor (a declaração é
@@ -299,11 +328,19 @@ fn substitute(s: &mut State, t: Target, v: &[Css], depth: u8) -> Option<Vec<Css>
     Some(out)
 }
 
-/// Texto de uma propriedade personalizada.
+/// Texto de uma propriedade personalizada: o da página, ou, na registrada,
+/// o do tipo dela.
 pub(crate) fn custom_text(s: &mut State, t: Target, name: &str) -> String {
-    custom(s, t, name, 0).map_or(String::new(), |v| {
-        rush_css::values_to_css(&v).replace(',', ", ")
-    })
+    let Some(v) = custom(s, t, name, 0) else {
+        return String::new();
+    };
+    match registered(s, name).and_then(|r| r.syntax) {
+        Some(syntax) => {
+            let u = crate::computed::units(s, t, "font-size");
+            text(s, &u, &v, syntax.is_color(&v))
+        }
+        None => rush_css::values_to_css(&v).replace(',', ", "),
+    }
 }
 
 /// A página (não a folha do navegador) declara a propriedade?

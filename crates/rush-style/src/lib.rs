@@ -20,6 +20,7 @@ mod invalidation;
 pub mod matched;
 mod par;
 mod pseudo;
+pub mod registered;
 mod sheets;
 pub mod state;
 mod units;
@@ -1893,6 +1894,7 @@ struct Cascade<'a> {
     /// Propriedades registradas com `inherits: false` e o valor inicial
     /// delas (`initial` quando não há `initial-value`).
     non_inherited: Vec<(Box<str>, Vec<Value>)>,
+    registry: registered::Registry<'a>,
     /// Altura de linha da raiz (`rlh`), em px.
     root_lh: AtomicU32,
     /// As folhas são do shadow root deste host.
@@ -1993,8 +1995,18 @@ impl<'a> Cascade<'a> {
             ctx: *ctx,
             empty_vars,
             non_inherited,
+            registry: registered::Registry::new(author.iter().flat_map(|s| &s.properties)),
             root_lh: AtomicU32::new((16.0f32 * 1.2).to_bits()),
             host: None,
+        }
+    }
+
+    /// Algum valor não herdado difere do inicial: os filhos voltam a ele.
+    fn mark_sticky(&self, scope: &mut Vars) {
+        let mut all = self.non_inherited.iter();
+        let sticky = all.any(|(n, init)| scope.get(n).is_some_and(|v| v != init));
+        if let Some(s) = Arc::get_mut(scope) {
+            s.sticky = sticky;
         }
     }
 
@@ -2106,8 +2118,10 @@ impl<'a> Cascade<'a> {
             .iter()
             .chain(&inline)
             .any(|d| d.name.starts_with("--"));
-        let same =
-            !local_vars && !parent_vars.sticky && from.raw.is_some_and(|pr| **pr == raw_vars);
+        let same = !local_vars
+            && !parent_vars.sticky
+            && from.raw.is_some_and(|pr| **pr == raw_vars)
+            && !matched.iter().any(|m| self.registry.varies(m.4));
         // Registradas sem herança que o pai mudou: voltam ao inicial aqui.
         let resets: Vec<Declaration> = if parent_vars.sticky && !same {
             self.non_inherited
@@ -2123,7 +2137,7 @@ impl<'a> Cascade<'a> {
         } else {
             Vec::new()
         };
-        let vars = if same {
+        let mut vars = if same {
             parent_vars.clone()
         } else {
             // Só as que mudam entram no escopo do elemento; sem nenhuma, o
@@ -2145,19 +2159,27 @@ impl<'a> Cascade<'a> {
                 parent_vars.clone()
             } else {
                 let mut scope = VarScope::child(parent_vars, &own);
-                if !self.non_inherited.is_empty() {
-                    let sticky = self
-                        .non_inherited
-                        .iter()
-                        .any(|(n, init)| scope.get(n).is_some_and(|v| v != init));
-                    if let Some(sc) = Arc::get_mut(&mut scope) {
-                        sc.sticky = sticky;
-                    }
-                }
+                self.registry.compute(&mut scope, parent_vars, &|scope| {
+                    let mut s = match from.style {
+                        Some(p) => ComputedStyle::inherit_from(p),
+                        None => ComputedStyle::initial(),
+                    };
+                    self.cascade_decls(&mut s, id, &matched, scope, from.root_font, from.style)
+                });
+                self.mark_sticky(&mut scope);
                 scope
             }
         };
-        let raw = if local_vars {
+        // As animações põem os valores delas por cima dos declarados.
+        let declared = vars.clone();
+        let shown = registered::overlay(id, &vars);
+        let animated = shown.is_some();
+        if let Some(mut scope) = shown {
+            self.registry.settle(&mut scope);
+            self.mark_sticky(&mut scope);
+            vars = scope;
+        }
+        let raw = if local_vars || animated {
             None
         } else if same {
             from.raw.cloned()
@@ -2208,17 +2230,30 @@ impl<'a> Cascade<'a> {
             };
         }
         s.finalize();
+        if let Some(t) = &s.transition {
+            s.transition = Some(t.bind(&|n| {
+                self.registry
+                    .is_typed(n)
+                    .then(|| declared.get(n).cloned())?
+            }));
+        }
         if s.animation.is_some() {
+            let vars = &declared;
             let resolve = |v: &[Value]| {
                 if has_var(v) {
-                    let mut v = substitute(v, &vars, 0)?;
+                    let mut v = substitute(v, vars, 0)?;
                     rush_css::math::fold(&mut v);
                     Some(v)
                 } else {
                     Some(v.to_vec())
                 }
             };
-            self.keyframes.bind(&mut s, &resolve, &c, parent_style);
+            let custom = |n: &str, v: Option<&[Value]>| match v {
+                Some(v) => self.registry.keyframe(n, v, vars, &c),
+                None => vars.get(n).cloned(),
+            };
+            self.keyframes
+                .bind(&mut s, &resolve, &custom, &c, parent_style);
         }
         One {
             style: s,
@@ -2290,6 +2325,8 @@ impl<'a> Cascade<'a> {
                 .collect::<Vec<Decl>>();
             matched = &kept;
         }
+        // Até a cor ser lida, `currentcolor` é a que veio do pai.
+        rush_css::set_current(s.color);
         for pass in 0..3 {
             for (at, (origin, layer, _, _, d)) in matched.iter().enumerate() {
                 // `font` define o tamanho na primeira volta e o peso, a
@@ -2356,6 +2393,7 @@ impl<'a> Cascade<'a> {
                     s.font_size = min;
                 }
                 rush_css::set_dark(s.inh().dark);
+                rush_css::set_current(s.color);
                 c.font_size = s.font_size;
                 c.font = Some(s.font());
                 c.lh = s.line_height_px();

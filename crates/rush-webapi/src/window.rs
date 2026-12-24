@@ -1385,6 +1385,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("matchMedia", match_media, 1),
         ("mediaText", media_text, 1),
         ("cssSelectors", css_selectors, 1),
+        ("registerProperty", crate::sheets::js_register_property, 4),
         ("cssSupports", css_supports, 2),
         ("device", device, 0),
         ("fetch", fetch, 6),

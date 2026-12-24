@@ -6,6 +6,7 @@ mod grammar;
 pub mod math;
 mod media;
 mod props;
+mod registered;
 mod selector;
 mod text;
 mod tokenizer;
@@ -14,11 +15,12 @@ use std::sync::Arc;
 
 pub use text::{absolute_urls, imports, with_media, Import};
 
-pub use color::{named_color, parse_color, parse_hex, set_dark};
-pub use grammar::{canonical_name, known_property, property_names, validity, Validity};
+pub use color::{named_color, parse_color, parse_hex, set_current, set_dark};
+pub use grammar::{canonical_name, is_wide, known_property, property_names, validity, Validity};
 pub use media::{
     media_text, ContainerEnv, ContainerNeeds, ContainerQuery, Media, MediaEnv, MediaQuery,
 };
+pub use registered::Syntax;
 pub use selector::{
     parse_selector, parse_selector_list, AttrOp, AttrSelector, Combinator, Compound, Nth, Pseudo,
     PseudoElement, Selector,
@@ -155,6 +157,8 @@ pub struct ScopeRule {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropertyRule {
     pub name: Box<str>,
+    /// `None`: `*`, vale qualquer coisa.
+    pub syntax: Option<Syntax>,
     pub inherits: bool,
     /// `initial-value` (sem ele, o valor inicial é "garantidamente inválido").
     pub initial: Option<Vec<Value>>,
@@ -1305,27 +1309,25 @@ pub fn parse_unicode_range(s: &str) -> Option<(u32, u32)> {
     (a <= b && b <= 0x10ffff).then_some((a, b))
 }
 
-/// `@property`: nome, `inherits` e `initial-value`.
+/// `@property`: sem `syntax`, `inherits` ou um valor inicial que siga a
+/// sintaxe, a regra não vale.
 fn property_rule(prelude: &[Token], body: &[Token]) -> Option<PropertyRule> {
-    let name = trim_ws(prelude).iter().find_map(|t| match t {
-        Token::Ident(n) if n.starts_with("--") => Some(n.clone()),
-        _ => None,
-    })?;
-    let mut p = PropertyRule {
-        name,
-        inherits: true,
-        initial: None,
+    let [Token::Ident(name)] = trim_ws(prelude) else {
+        return None;
     };
+    let (mut syntax, mut inherits, mut initial) = (None, None, None);
     for it in items(body) {
         let Item::Decl(d) = it else { continue };
         let Some(d) = declaration(d) else { continue };
-        match &*d.name {
-            "inherits" => p.inherits = !d.value.first().is_some_and(|v| v.is_ident("false")),
-            "initial-value" => p.initial = Some(d.value),
+        match (&*d.name, &d.value[..]) {
+            ("syntax", [Value::Str(s)]) => syntax = Some(s.clone()),
+            ("inherits", [v]) if v.is_ident("true") => inherits = Some(true),
+            ("inherits", [v]) if v.is_ident("false") => inherits = Some(false),
+            ("initial-value", _) => initial = Some(d.value),
             _ => {}
         }
     }
-    Some(p)
+    PropertyRule::new(name, &syntax?, inherits?, initial)
 }
 
 /// Avaliação de `@supports` e de `CSS.supports(condição)`: `not`, `and`,

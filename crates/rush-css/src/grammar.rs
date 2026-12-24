@@ -44,7 +44,7 @@ impl Entry {
 
 /// Faixa aceita por um tipo numérico.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Range {
+pub(crate) enum Range {
     Any,
     NonNegative,
     /// A partir de 1.
@@ -52,7 +52,7 @@ enum Range {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Type {
+pub(crate) enum Type {
     Number,
     Integer,
     Percent,
@@ -75,7 +75,7 @@ enum Type {
     Any,
 }
 
-enum Node {
+pub(crate) enum Node {
     Word(&'static str),
     Type(Type, Range),
     Ref(&'static Entry),
@@ -191,7 +191,7 @@ pub fn validity(name: &str, vals: &[Value]) -> Validity {
 }
 
 /// Palavras que toda propriedade aceita sozinhas.
-fn is_wide(k: &str) -> bool {
+pub fn is_wide(k: &str) -> bool {
     let wide = ["inherit", "initial", "unset", "revert", "revert-layer"];
     wide.iter().any(|w| k.eq_ignore_ascii_case(w))
 }
@@ -222,7 +222,7 @@ struct Run {
 const MAX_DEPTH: u32 = 900;
 
 impl Node {
-    fn accepts(&self, vals: &[Value], quirks: bool) -> bool {
+    pub(crate) fn accepts(&self, vals: &[Value], quirks: bool) -> bool {
         let run = Run {
             quirks,
             fuel: Cell::new(20_000),
@@ -528,7 +528,7 @@ impl Reader {
 }
 
 /// `<tipo>`, `<tipo 0+>` (não negativo), `<tipo 1+>`, ou um termo da tabela.
-fn term(t: &'static str) -> Node {
+pub(crate) fn term(t: &'static str) -> Node {
     let (name, range) = match t.split_once(' ') {
         Some((n, "0+")) => (n, Range::NonNegative),
         Some((n, "1+")) => (n, Range::Positive),

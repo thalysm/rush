@@ -2093,7 +2093,18 @@
       }
       return out;
     },
-    registerProperty: function () {}
+    registerProperty: function (def) {
+      var fail = "Failed to execute 'registerProperty' on 'CSS': ";
+      if (Object(def) !== def) throw new TypeError(fail + "The provided value is not of type 'PropertyDefinition'.");
+      ['inherits', 'name'].forEach(function (k) {
+        if (def[k] === undefined) throw new TypeError(fail + "Failed to read the '" + k + "' property from 'PropertyDefinition': Required member is undefined.");
+      });
+      var name = String(def.name);
+      var bad = N.registerProperty(name, def.syntax === undefined ? '*' : String(def.syntax), !!def.inherits,
+        def.initialValue === undefined ? undefined : String(def.initialValue));
+      if (bad === 1) throw new DOMException(fail + 'The definition of ' + name + ' is not valid.', 'SyntaxError');
+      if (bad === 2) throw new DOMException(fail + 'The name provided has already been registered.', 'InvalidModificationError');
+    }
   };
   // @dom:cssom@ (cssom.js: folhas e regras; ver lib.rs)
 

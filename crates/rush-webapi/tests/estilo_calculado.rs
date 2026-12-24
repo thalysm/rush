@@ -405,3 +405,34 @@ fn contas_em_qualquer_propriedade() {
     let pairs: Vec<(&str, &str)> = exprs.iter().zip(&cases).map(|(e, c)| (&**e, c.2)).collect();
     check("<!DOCTYPE html><body>", "", &pairs);
 }
+
+#[test]
+fn propriedades_registradas() {
+    check(
+        "<!DOCTYPE html><style>@property --l { syntax: '<length>'; inherits: true; initial-value: 7px }
+         @property --c { syntax: '<color>'; inherits: false; initial-value: red }
+         @property --i { syntax: '<integer>'; inherits: true; initial-value: 1 }
+         @property --livre { syntax: '*'; inherits: false }
+         #a { font-size: 20px; --l: 2em; --c: blue; --i: calc(5 / 2); --livre: x }
+         #b { font-size: 10px; width: var(--l); --i: azul }
+         #d { --l: azul; width: var(--l) }</style>
+         <div id=a><div id=b></div></div><div id=d></div>",
+        "const v = (e, k) => getComputedStyle(e).getPropertyValue(k);
+         const erro = d => { try { CSS.registerProperty(d); return 'ok' } catch (e) { return e.name } }",
+        &[
+            ("v(a, '--l')", "40px"),
+            ("v(b, '--l')", "40px"),
+            ("v(b, 'width')", "40px"),
+            ("v(d, 'width')", "7px"),
+            ("v(a, '--c')", "rgb(0, 0, 255)"),
+            ("v(b, '--c')", "rgb(255, 0, 0)"),
+            ("v(a, '--i') + v(b, '--i')", "33"),
+            ("v(a, '--livre') + '|' + v(b, '--livre')", "x|"),
+            ("erro({ name: '--n', syntax: '<length>', inherits: true })", "SyntaxError"),
+            ("erro({ name: '--n' })", "TypeError"),
+            ("d.style.setProperty('--n', '1em'); erro({ name: '--n', syntax: '<length>', inherits: true, initialValue: '1px' })", "ok"),
+            ("v(d, '--n') + v(a, '--n')", "16px1px"),
+            ("erro({ name: '--n', inherits: true })", "InvalidModificationError"),
+        ],
+    );
+}

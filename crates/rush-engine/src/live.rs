@@ -27,6 +27,7 @@ use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
 use rush_layout::TagProp;
 use rush_style::anim::{self, AnimValue, KeyframeSet, Prop, Transition};
+use rush_style::registered::{with_animated, Animated};
 use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles, Touch};
 
 use crate::{LayoutTree, Page};
@@ -179,6 +180,8 @@ pub struct Live {
     shadow_sensitive: Vec<NodeId>,
     hover: Vec<NodeId>,
     state: rush_dom::NodeMap<NodeState>,
+    /// Propriedades personalizadas com valor de animação na última cascata.
+    vars: Arc<Animated>,
     anchors: rush_dom::NodeMap<Anchor>,
     /// Elementos inline com mais de um fragmento: os retângulos de cada um
     /// (o `Anchor` tem a união).
@@ -552,6 +555,7 @@ impl Live {
             shadow_sensitive: Vec::new(),
             hover: Vec::new(),
             state: rush_dom::NodeMap::default(),
+            vars: Arc::default(),
             anchors: rush_dom::NodeMap::default(),
             parts: rush_dom::NodeMap::default(),
             boxless: rush_dom::NodeSet::default(),
@@ -1177,7 +1181,9 @@ impl Live {
         // Elementos que mudaram, com o estilo antigo (em ordem de documento).
         let changed: Vec<(NodeId, Arc<ComputedStyle>)> = match what {
             Restyle::Full => {
-                let (new, memo) = anim::compute_styles_hover_memo(doc, sheets, &c, &self.hover);
+                let (new, memo) = with_animated(&self.vars, || {
+                    anim::compute_styles_hover_memo(doc, sheets, &c, &self.hover)
+                });
                 let changed = doc
                     .deep_nodes()
                     .into_iter()
@@ -1198,15 +1204,17 @@ impl Live {
                 self.state.retain(|n, _| self.base.get(*n).is_some());
                 changed
             }
-            Restyle::Only(forced) => anim::restyle_hover(
-                doc,
-                sheets,
-                &c,
-                &mut self.base,
-                &mut self.memo,
-                &self.hover,
-                &forced,
-            ),
+            Restyle::Only(forced) => with_animated(&self.vars, || {
+                anim::restyle_hover(
+                    doc,
+                    sheets,
+                    &c,
+                    &mut self.base,
+                    &mut self.memo,
+                    &self.hover,
+                    &forced,
+                )
+            }),
         };
         self.sync_shadow_hover(page);
         self.stats.style_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1430,7 +1438,10 @@ impl Live {
             }
         }
         props.iter().all(|&p| {
-            if p.is_layer() {
+            if matches!(p, Prop::Var(_)) {
+                // Entra pela cascata (`tick_vars`).
+                true
+            } else if p.is_layer() {
                 self.layer_nodes.contains(&n) || self.blank_layers.contains(&n)
             } else if p.is_patchable() {
                 self.color_nodes.contains(&(n, p))
@@ -1665,6 +1676,19 @@ impl Live {
         } else {
             Update::default()
         };
+        let dom = match self.tick_vars(page, now, view, m) {
+            Some(mut up) if up.full => {
+                self.last_view = view;
+                let _ = self.sync_sticky(view, &mut up);
+                return up;
+            }
+            Some(up) => {
+                let mut all = dom;
+                all.merge(up);
+                all
+            }
+            None => dom,
+        };
         let t0 = std::time::Instant::now();
         self.settle_snap(&page.doc, now);
         if self.stale {
@@ -1750,6 +1774,46 @@ impl Live {
         let _ = t0;
         self.drop_finished(now);
         up
+    }
+
+    /// Propriedades personalizadas animadas: só a cascata sabe quem usa cada
+    /// uma, então o elemento e quem herda dele são recalculados quando o
+    /// valor muda.
+    fn tick_vars(
+        &mut self,
+        page: &Page,
+        now: f64,
+        view: Rect,
+        m: &dyn TextMeasurer,
+    ) -> Option<Update> {
+        let mut next = Animated::default();
+        for &n in self.state.keys() {
+            let old = self.vars.get(&n);
+            // Fora da tela, fica no valor em que parou.
+            if let Some(old) = old.filter(|_| !self.visible(n, view)) {
+                next.insert(n, old.clone());
+                continue;
+            }
+            let vals: Vec<_> = self
+                .sampled(n, now)
+                .into_iter()
+                .filter_map(|(p, v)| match (p, v) {
+                    (Prop::Var(id), AnimValue::Tokens(Some(v))) => Some((id, v)),
+                    _ => None,
+                })
+                .collect();
+            if !vals.is_empty() {
+                next.insert(n, vals);
+            }
+        }
+        let forced: Vec<NodeId> = next
+            .keys()
+            .chain(self.vars.keys().filter(|n| !next.contains_key(n)))
+            .copied()
+            .filter(|n| next.get(n) != self.vars.get(n) && page.doc.is_connected(*n))
+            .collect();
+        self.vars = Arc::new(next);
+        (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
     }
 
     /// Rola a caixa interna com `overflow: auto/scroll` sob `(x, y)` (px da
@@ -2035,8 +2099,9 @@ impl Live {
             let t0 = std::time::Instant::now();
             self.layout_cache.clear();
             let c = ctx(self.width, self.height);
-            let (base, memo) =
-                anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
+            let (base, memo) = with_animated(&self.vars, || {
+                anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover)
+            });
             self.base = base;
             self.memo = memo;
             self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -2067,15 +2132,18 @@ impl Live {
         });
         let forced = rush_style::container_changes(&page.doc, &rush_style::containers(), &found);
         rush_style::set_containers(found);
-        let changed = anim::restyle_hover(
-            &page.doc,
-            &page.sheets,
-            &ctx(self.width, self.height),
-            &mut self.base,
-            &mut self.memo,
-            &self.hover,
-            &forced,
-        );
+        let c = ctx(self.width, self.height);
+        let changed = with_animated(&self.vars, || {
+            anim::restyle_hover(
+                &page.doc,
+                &page.sheets,
+                &c,
+                &mut self.base,
+                &mut self.memo,
+                &self.hover,
+                &forced,
+            )
+        });
         let nodes: Vec<NodeId> = changed.into_iter().map(|c| c.0).collect();
         self.layout_cache.invalidate_nodes(&page.doc, &nodes);
         self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -4116,6 +4184,41 @@ mod tests {
                 assert_eq!(l.styles().get(x), want.get(x), "passo {step}: {e:?}");
             }
         }
+    }
+
+    /// Uma `@property` animada muda quem a usa, em qualquer propriedade.
+    #[test]
+    fn registered_properties_animate() {
+        let mut p = page(
+            "<style>@property --a { syntax: '<angle>'; inherits: true; initial-value: 0deg }\
+             @property --n { syntax: '<integer>'; inherits: false; initial-value: 0 }\
+             @property --c { syntax: '<color>'; inherits: true; initial-value: black }\
+             @keyframes k { to { --a: 90deg; --n: 5 } } body { margin: 0 }\
+             #a { animation: k 1s linear; z-index: var(--n); --c: red; transition: --c 1s linear }\
+             #a.x { --c: blue } #b { height: 10px; rotate: var(--a); background: var(--c);\
+             z-index: var(--n) }</style><div id=a><div id=b></div></div>",
+        );
+        let (a, b) = (el(&p, "a"), el(&p, "b"));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        l.frame(&p, 500.0, view, &Mono);
+        let now = |l: &Live| {
+            let (a, b) = (l.styles().get(a).unwrap(), l.styles().get(b).unwrap());
+            (a.z_index, b.z_index, b.rotate.round(), b.background)
+        };
+        let red = rush_gfx::Color::rgb(255, 0, 0);
+        assert_eq!(now(&l), (Some(3), Some(0), 45.0, red));
+        assert!(l.next_frame(500.0, view).is_some());
+        p.doc.set_attr(a, "class", "x");
+        l.invalidate_attr(&p, a, "class");
+        l.frame(&p, 600.0, view, &Mono);
+        l.frame(&p, 1100.0, view, &Mono);
+        let half = rush_gfx::Color::rgb(128, 0, 128);
+        assert_eq!(now(&l), (Some(0), Some(0), 0.0, half), "acabou a animação");
+        l.frame(&p, 1700.0, view, &Mono);
+        l.frame(&p, 1701.0, view, &Mono);
+        assert_eq!(now(&l).3, rush_gfx::Color::rgb(0, 0, 255));
+        assert!(l.next_frame(1701.0, view).is_none());
     }
 
     #[test]

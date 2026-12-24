@@ -17,6 +17,7 @@ pub(crate) struct Ambient {
     units: Vec<(FontSpec, FontUnits)>,
     checks: Option<crate::validity::Checks>,
     drafts: crate::fields::DraftList,
+    animated: std::sync::Arc<crate::registered::Animated>,
 }
 
 impl Ambient {
@@ -33,6 +34,7 @@ impl Ambient {
             units: crate::units::export_units(),
             checks: crate::validity::checks(),
             drafts: crate::fields::export_drafts(),
+            animated: crate::registered::animated(),
         }
     }
 
@@ -51,5 +53,6 @@ impl Ambient {
         crate::units::import_units(&self.units);
         crate::validity::restore_checks(self.checks);
         crate::fields::import_drafts(&self.drafts);
+        crate::registered::set_animated(self.animated.clone());
     }
 }

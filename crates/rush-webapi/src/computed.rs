@@ -128,7 +128,14 @@ pub(crate) fn color(c: Color) -> String {
     if c.a == 255 {
         format!("rgb({}, {}, {})", c.r, c.g, c.b)
     } else {
-        let a = (c.a as f32 / 255.0 * 100.0).round() / 100.0;
+        // Duas casas, ou três quando duas dariam outra cor (CSSOM § 6.7.2).
+        let round = |k: f32| (c.a as f32 / 255.0 * k).round() / k;
+        let two = round(100.0);
+        let a = if (two * 255.0).round() == c.a as f32 {
+            two
+        } else {
+            round(1000.0)
+        };
         format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(a))
     }
 }
@@ -576,7 +583,7 @@ fn needs_box(name: &str) -> bool {
 }
 
 /// Medidas e cor de que os comprimentos relativos dependem.
-fn units(s: &mut State, t: Style, name: &str) -> Units {
+pub(crate) fn units(s: &mut State, t: Style, name: &str) -> Units {
     let root = s.doc.document_element();
     let rem = root
         .and_then(|r| Some(s.styles()?.get(r)?.font_size))

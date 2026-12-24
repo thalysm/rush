@@ -64,7 +64,7 @@ impl LenCtx {
     }
 }
 
-fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
+pub(crate) fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
     Some(match unit {
         "px" => n,
         "em" => n * c.font_size,
