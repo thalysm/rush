@@ -1343,8 +1343,11 @@ impl Live {
     fn can_patch(&self, page: &Page, n: NodeId, old: &ComputedStyle, cur: &ComputedStyle) -> bool {
         let (mut a, mut b) = (old.clone(), cur.clone());
         for s in [&mut a, &mut b] {
+            let color = s.color;
             normalize_patchable(s);
-            // Pseudo-elementos herdam a cor do dono: compara sem as cores.
+            // A cor que um pseudo-elemento herda do dono é remendada com a
+            // dele. O resto não tem marca nem camada: `a:hover::after` com
+            // outra opacidade, transformação ou fundo pede layout.
             if let Some(p) = s.pseudo.as_mut() {
                 let p = Arc::make_mut(p);
                 for ps in [
@@ -1357,7 +1360,9 @@ impl Live {
                 .into_iter()
                 .flatten()
                 {
-                    normalize_patchable(ps);
+                    if ps.color == color {
+                        ps.color = Color::TRANSPARENT;
+                    }
                 }
             }
         }
@@ -3400,6 +3405,19 @@ mod tests {
         assert_eq!(bg(&l).r, 0);
         assert_eq!(l.next_frame(1200.0, view), None, "ocioso");
         assert_eq!(l.stats.layouts, 1);
+    }
+
+    #[test]
+    fn hover_shows_a_faded_pseudo_element() {
+        let p = page(
+            "<style>#a{height:50px} #a::after{content:'';display:block;height:9px;
+             background:rgb(7,0,0);opacity:0} #a:hover::after{opacity:1}</style><div id=a></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        assert!(painted(&l).is_empty());
+        let inside = Some(((20.0, 20.0), (20.0, 20.0)));
+        l.hover_at(&p, inside, &Mono, 10.0).expect("hover mudou");
+        assert_eq!(painted(&l), [7]);
     }
 
     /// Link de texto (inline): ganha caixa por fragmento e `:hover` troca a
