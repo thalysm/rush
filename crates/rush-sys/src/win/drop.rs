@@ -4,7 +4,8 @@
 use std::cell::Cell;
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::rc::Rc;
 
 use windows::core::{implement, w, Ref, HRESULT};
 use windows::Win32::Foundation::{HGLOBAL, HWND, POINTL, S_OK};
@@ -16,23 +17,25 @@ use windows::Win32::System::Ole::{
     RevokeDragDrop, CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
     DROPEFFECT_NONE,
 };
-use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-use crate::{DropEvent, Dropped};
+use crate::{DropEvent, DropKeys, DropReply, Dropped, Offer};
 
 /// Nada maior que isto é um endereço ou uma busca.
 const MAX_BYTES: usize = 4 << 20;
 const MAX_FILES: usize = 40;
 
-pub struct DropTarget(isize);
+pub struct DropTarget(isize, Rc<Cell<DropReply>>);
 
 impl DropTarget {
     pub fn new(hwnd: isize, f: Box<dyn Fn(DropEvent)>) -> Result<DropTarget, String> {
+        let reply = Rc::new(Cell::new(DropReply::default()));
         let t: IDropTarget = Target {
             f,
             wanted: Cell::new(false),
+            reply: reply.clone(),
         }
         .into();
         // SAFETY: a thread é a da janela (STA; chamar de novo só conta uma
@@ -41,7 +44,11 @@ impl DropTarget {
             OleInitialize(None).map_err(|e| e.message())?;
             RegisterDragDrop(HWND(hwnd as *mut c_void), &t).map_err(|e| e.message())?;
         }
-        Ok(DropTarget(hwnd))
+        Ok(DropTarget(hwnd, reply))
+    }
+
+    pub fn reply(&self, r: DropReply) {
+        self.1.set(r);
     }
 }
 
@@ -57,14 +64,32 @@ struct Target {
     f: Box<dyn Fn(DropEvent)>,
     /// O que está sendo arrastado serve.
     wanted: Cell<bool>,
+    /// O que a página de baixo respondeu (na mesma thread).
+    reply: Rc<Cell<DropReply>>,
+}
+
+fn keys_of(k: MODIFIERKEYS_FLAGS) -> DropKeys {
+    /// `MK_ALT`, que só o OLE usa.
+    const ALT: u32 = 0x20;
+    DropKeys {
+        ctrl: k.0 & MK_CONTROL.0 != 0,
+        shift: k.0 & MK_SHIFT.0 != 0,
+        alt: k.0 & ALT != 0,
+    }
 }
 
 impl Target_Impl {
     fn effect(&self, effect: *mut DROPEFFECT) {
         // SAFETY: o OLE passa um ponteiro válido (ou nulo, conferido).
         if let Some(e) = unsafe { effect.as_mut() } {
-            // A origem diz o que permite; copiar primeiro, senão ligar.
-            *e = [DROPEFFECT_COPY, DROPEFFECT_LINK]
+            // A origem diz o que permite. Nunca mover: ela apagaria o que
+            // é dela.
+            let order = match self.reply.get() {
+                DropReply::Copy => [DROPEFFECT_COPY, DROPEFFECT_LINK],
+                DropReply::Link => [DROPEFFECT_LINK, DROPEFFECT_COPY],
+                DropReply::No => [DROPEFFECT_NONE; 2],
+            };
+            *e = order
                 .into_iter()
                 .find(|k| self.wanted.get() && e.contains(*k))
                 .unwrap_or(DROPEFFECT_NONE);
@@ -76,27 +101,30 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(
         &self,
         data: Ref<IDataObject>,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        self.wanted.set(data.as_ref().is_some_and(offers));
+        let offer = data.as_ref().and_then(offers);
+        self.wanted.set(offer.is_some());
+        self.reply.set(DropReply::default());
         self.effect(effect);
-        if self.wanted.get() {
-            (self.f)(DropEvent::Over(pt.x, pt.y));
+        if let Some(o) = offer {
+            (self.f)(DropEvent::Enter(o));
+            (self.f)(DropEvent::Over(pt.x, pt.y, keys_of(keys)));
         }
         Ok(())
     }
 
     fn DragOver(
         &self,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         self.effect(effect);
         if self.wanted.get() {
-            (self.f)(DropEvent::Over(pt.x, pt.y));
+            (self.f)(DropEvent::Over(pt.x, pt.y, keys_of(keys)));
         }
         Ok(())
     }
@@ -111,14 +139,14 @@ impl IDropTarget_Impl for Target_Impl {
     fn Drop(
         &self,
         data: Ref<IDataObject>,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         self.effect(effect);
         self.wanted.set(false);
         (self.f)(match data.as_ref().and_then(read) {
-            Some(d) => DropEvent::Drop(pt.x, pt.y, d),
+            Some(d) => DropEvent::Drop(pt.x, pt.y, keys_of(keys), d),
             None => DropEvent::Leave,
         });
         Ok(())
@@ -141,13 +169,22 @@ fn format(id: u16) -> FORMATETC {
     }
 }
 
-fn offers(d: &IDataObject) -> bool {
-    [url_format(), CF_HDROP.0, CF_UNICODETEXT.0]
-        .iter()
-        .any(|f| {
-            // SAFETY: `d` é um objeto vivo e o formato, uma estrutura local.
-            unsafe { d.QueryGetData(&format(*f)) == HRESULT(S_OK.0) }
-        })
+/// O que há para soltar, sem ler o conteúdo: dos arquivos, só a extensão.
+fn offers(d: &IDataObject) -> Option<Offer> {
+    // SAFETY: `d` é um objeto vivo e o formato, uma estrutura local.
+    let has = |f: u16| unsafe { d.QueryGetData(&format(f)) == HRESULT(S_OK.0) };
+    if has(url_format()) {
+        return Some(Offer::Url);
+    }
+    if has(CF_HDROP.0) {
+        let list = bytes(d, CF_HDROP.0).map(|b| files(&b)).unwrap_or_default();
+        let ext = |p: &PathBuf| {
+            let e = p.extension().unwrap_or_default();
+            e.to_string_lossy().to_ascii_lowercase()
+        };
+        return Some(Offer::Files(list.iter().map(ext).collect()));
+    }
+    has(CF_UNICODETEXT.0).then_some(Offer::Text)
 }
 
 /// Cópia dos bytes de um formato.
@@ -206,29 +243,12 @@ fn files(b: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Atalho da internet (`.url`): o endereço que ele guarda.
-fn internet_shortcut(p: &Path) -> Option<String> {
-    let is = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("url"));
-    if !is || std::fs::metadata(p).ok()?.len() > 64 * 1024 {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&std::fs::read(p).ok()?).into_owned();
-    s.lines()
-        .find_map(|l| l.trim().strip_prefix("URL="))
-        .map(str::to_string)
-}
-
 fn read(d: &IDataObject) -> Option<Dropped> {
     if let Some(u) = bytes(d, url_format()).as_deref().and_then(text) {
         return Some(Dropped::Url(u));
     }
     if let Some(b) = bytes(d, CF_HDROP.0) {
         let f = files(&b);
-        if let [one] = f.as_slice() {
-            if let Some(u) = internet_shortcut(one) {
-                return Some(Dropped::Url(u));
-            }
-        }
         if !f.is_empty() {
             return Some(Dropped::Files(f));
         }
@@ -242,8 +262,8 @@ fn read(d: &IDataObject) -> Option<Dropped> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::rc::Rc;
     use windows::Win32::System::Com::{STGMEDIUM, STGMEDIUM_0};
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
     use windows::Win32::UI::Shell::SHCreateDataObject;
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GMEM_MOVEABLE};
 
@@ -273,6 +293,15 @@ mod tests {
     }
 
     fn drag(fill: impl Fn(&IDataObject)) -> (Vec<DropEvent>, DROPEFFECT) {
+        let all = DROPEFFECT_COPY | DROPEFFECT_LINK | DROPEFFECT_MOVE;
+        drag_with(DropReply::Copy, all, fill)
+    }
+
+    fn drag_with(
+        r: DropReply,
+        may: DROPEFFECT,
+        fill: impl Fn(&IDataObject),
+    ) -> (Vec<DropEvent>, DROPEFFECT) {
         let log = Rc::new(std::cell::RefCell::new(Vec::new()));
         let l = log.clone();
         // SAFETY: COM iniciado na própria thread; objetos locais ao bloco.
@@ -280,15 +309,21 @@ mod tests {
             OleInitialize(None).unwrap();
             let d: IDataObject = SHCreateDataObject(None, None, None).unwrap();
             fill(&d);
+            let reply = Rc::new(Cell::new(DropReply::No));
             let t: IDropTarget = Target {
                 f: Box::new(move |e| l.borrow_mut().push(e)),
                 wanted: Cell::new(false),
+                reply: reply.clone(),
             }
             .into();
-            let keys = MODIFIERKEYS_FLAGS(0);
-            let mut e = DROPEFFECT_COPY | DROPEFFECT_LINK;
+            let keys = MK_CONTROL;
+            let mut e = may;
             t.DragEnter(&d, keys, POINTL { x: 1, y: 2 }, &mut e)
                 .unwrap();
+            // A resposta do arrasto anterior não vale para este.
+            assert_eq!(reply.get(), DropReply::Copy);
+            reply.set(r);
+            e = may;
             t.Drop(&d, keys, POINTL { x: 3, y: 4 }, &mut e).unwrap();
             e
         };
@@ -298,14 +333,19 @@ mod tests {
 
     #[test]
     fn reads_links_files_and_text() {
-        let over = DropEvent::Over(1, 2);
+        let k = DropKeys {
+            ctrl: true,
+            ..DropKeys::default()
+        };
+        let over = DropEvent::Over(1, 2, k);
         let (ev, eff) = drag(|d| {
             put(d, CF_UNICODETEXT.0, &wide("texto do link"));
             put(d, url_format(), &wide("https://a.test/é"));
         });
         assert_eq!(eff, DROPEFFECT_COPY);
         let want = Dropped::Url("https://a.test/é".into());
-        assert_eq!(ev, [over.clone(), DropEvent::Drop(3, 4, want)]);
+        let enter = DropEvent::Enter(Offer::Url);
+        assert_eq!(ev, [enter, over, DropEvent::Drop(3, 4, k, want)]);
 
         let mut b = vec![0u8; 20];
         b[0] = 20;
@@ -315,10 +355,29 @@ mod tests {
         b.extend([0, 0]);
         let (ev, _) = drag(|d| put(d, CF_HDROP.0, &b));
         let want = Dropped::Files(vec![r"C:\a b\c.html".into(), r"C:\d.png".into()]);
-        assert_eq!(ev[1], DropEvent::Drop(3, 4, want));
+        // Antes de soltar, nem o nome nem a pasta.
+        let exts = Offer::Files(vec!["html".into(), "png".into()]);
+        assert_eq!(ev[0], DropEvent::Enter(exts));
+        assert_eq!(ev[2], DropEvent::Drop(3, 4, k, want));
 
         let (ev, _) = drag(|d| put(d, CF_UNICODETEXT.0, &wide(" gatos ")));
-        assert_eq!(ev[1], DropEvent::Drop(3, 4, Dropped::Text("gatos".into())));
+        let want = Dropped::Text("gatos".into());
+        assert_eq!(ev[2], DropEvent::Drop(3, 4, k, want));
+    }
+
+    #[test]
+    fn the_answer_is_never_to_move() {
+        let text = |d: &IDataObject| put(d, CF_UNICODETEXT.0, &wide("a"));
+        let all = DROPEFFECT_COPY | DROPEFFECT_LINK | DROPEFFECT_MOVE;
+        for (r, may, want) in [
+            (DropReply::Copy, all, DROPEFFECT_COPY),
+            (DropReply::Link, all, DROPEFFECT_LINK),
+            (DropReply::No, all, DROPEFFECT_NONE),
+            (DropReply::Copy, DROPEFFECT_LINK, DROPEFFECT_LINK),
+            (DropReply::Copy, DROPEFFECT_MOVE, DROPEFFECT_NONE),
+        ] {
+            assert_eq!(drag_with(r, may, text).1, want, "{r:?}");
+        }
     }
 
     #[test]
