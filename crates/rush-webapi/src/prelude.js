@@ -2224,7 +2224,10 @@
     if (el && N.isDisabled(el)) return true;
     var post = el && preActivate(el);
     var e = make(), ok = dispatch(target, e);
-    if (post) post(ok);
+    if (post) {
+      if (ok && make !== makeClick) N.typed(el);
+      post(ok);
+    }
     if (ok && el) activate(el, target, byUser, e.isTrusted && e.screenX | e.screenY ? [e.offsetX, e.offsetY] : null);
     return ok;
   }

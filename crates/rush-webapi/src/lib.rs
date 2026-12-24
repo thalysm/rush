@@ -62,6 +62,7 @@ mod sheets;
 mod state;
 mod style_decl;
 pub mod subtle;
+mod typed;
 pub mod url;
 mod wasm;
 mod webgl;
@@ -368,6 +369,7 @@ impl WebRuntime {
         self.rt.debug_end_turn();
         let mut s = state::uninstall();
         edit::publish(&mut s);
+        typed::refresh(&mut s);
         sheets::ensure(&mut s);
         std::mem::swap(&mut s.images, &mut page.images);
         crate::canvas::sync_to_page(&mut s, &mut page.images);

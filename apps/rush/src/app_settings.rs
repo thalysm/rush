@@ -215,6 +215,11 @@ impl App {
                     h.send(&ToRenderer::Privileged(m));
                     continue;
                 }
+                if crate::newtab::is_home(t.url()) {
+                    let m = crate::newtab::state_message(&self.cfg.s, &self.cfg.theme);
+                    h.send(&ToRenderer::Privileged(m));
+                    continue;
+                }
                 let m = msg.get_or_insert_with(|| self.state_for(&self.cfg.s));
                 h.send(&ToRenderer::Privileged(m.clone()));
             }
@@ -257,6 +262,12 @@ impl App {
             self.send_privileged(tab, r);
             return;
         }
+        let home = crate::newtab::is_home(&url);
+        if home && !crate::newtab::may_send(&req) {
+            let r = privileged::reply(req.id, Err("não permitido".into()));
+            self.send_privileged(tab, r);
+            return;
+        }
         // Permissões dos sites (lista, revogar): decisões no perfil.
         if let Some(r) = privileged::handle_permissions_op(Some(&url), &req) {
             self.send_privileged(tab, r);
@@ -271,6 +282,11 @@ impl App {
                     self.send_privileged(
                         tab,
                         crate::reader::state_message(&self.cfg.s, &self.cfg.theme),
+                    );
+                } else if req.op == "hello" && home {
+                    self.send_privileged(
+                        tab,
+                        crate::newtab::state_message(&self.cfg.s, &self.cfg.theme),
                     );
                 } else if req.op == "hello" || m.starts_with(r#"{"type":"reply""#) {
                     self.send_privileged(tab, m);
@@ -375,6 +391,13 @@ impl App {
                     self.back();
                 }
             }
+            "search" if home => {
+                let url = self.resolve_typed(req.str("text").unwrap_or(""));
+                if super::navigable(&url) {
+                    self.navigate_tab(tab, url, true);
+                }
+            }
+            "resume" if home => self.shared.ask(super::windows::Request::Resume),
             "open" => {
                 let url = req.str("url").unwrap_or("").to_string();
                 if privileged::is_privileged(&url) || super::navigable(&url) {
@@ -402,6 +425,8 @@ impl App {
                 self.omni.clear();
                 self.shared.closed.borrow_mut().clear();
                 crate::session::forget_previous();
+                crate::newtab::take_previous();
+                crate::newtab::history_cleared();
             }
             _ => {}
         }

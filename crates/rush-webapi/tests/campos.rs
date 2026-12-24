@@ -683,3 +683,54 @@ fn only_what_can_have_focus_gets_it() {
     t.js("host.attachShadow({mode: 'open', delegatesFocus: true}).innerHTML = '<b>x</b><input id=i>'");
     assert_eq!(t.js("at(host) + host.shadowRoot.activeElement.id"), "hosti");
 }
+
+#[test]
+fn boxes_and_lists_chosen_by_the_person_count_as_typed() {
+    let mut t = T::new(
+        "<style>*{margin:0}</style><input type=checkbox id=a style='display:block;width:20px;height:20px'>\
+         <select id=s><option>um<option>dois</select>",
+    );
+    t.js("a.checked = true; a.checked = false; a.click(); s.value = 'dois'");
+    assert!(!t.web.has_typed(), "o que o JS marca não conta");
+    t.js("a.checked = false; s.value = 'um'");
+    t.click(10.0, 10.0);
+    assert_eq!(t.js("a.checked + ''"), "true");
+    assert!(t.web.has_typed());
+    t.click(10.0, 10.0);
+    assert!(!t.web.has_typed(), "desmarcada de novo");
+    t.js("s.focus()");
+    t.keys("ArrowDown");
+    assert_eq!(t.js("s.value"), "dois");
+    assert!(t.web.has_typed());
+}
+
+/// O navegador só deixa de pôr a aba para dormir pelo que a pessoa
+/// digitou e ainda está ali.
+#[test]
+fn typed_text_is_noticed_until_it_is_sent_or_cleared() {
+    let mut t = T::new("<input id=a value=padrao><p id=p>");
+    t.js("a.value = 'posto pela página'");
+    assert!(!t.web.has_typed(), "valor posto pelo JS não conta");
+    t.js("a.value = 'padrao'; a.focus()");
+    t.kind("x");
+    assert!(t.web.has_typed());
+    // A conversa enviada limpa o campo.
+    t.js("a.value = ''");
+    assert!(!t.web.has_typed());
+    t.kind("de novo");
+    assert!(t.web.has_typed());
+    t.js("a.remove()");
+    assert!(!t.web.has_typed(), "o campo saiu da página");
+
+    let mut t = T::new("<textarea id=a>oi</textarea>");
+    t.js("a.focus()");
+    t.kind("!");
+    assert!(t.web.has_typed());
+
+    let mut t = T::new("<div id=a contenteditable></div>");
+    t.js("a.focus()");
+    t.kind("nota");
+    assert!(t.web.has_typed());
+    t.js("a.textContent = ''");
+    assert!(!t.web.has_typed());
+}
