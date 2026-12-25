@@ -1160,7 +1160,11 @@ impl Live {
         Seen {
             live: self,
             doc,
-            moves: self.moves(now),
+            moves: {
+                let mut moves = self.moves(now);
+                moves.retain(|_, t| *t != Affine::IDENTITY);
+                moves
+            },
         }
     }
 
@@ -1202,7 +1206,11 @@ impl Live {
             if !base && !self.state.contains_key(&s.node) {
                 continue;
             }
-            let t = self.own_transform(s.node, &l.bounds, now);
+            // Só a opacidade anima: não sai do lugar.
+            let turns = base || self.track_props(s.node).any(turns);
+            let t = turns
+                .then(|| self.own_transform(s.node, &l.bounds, now))
+                .flatten();
             out.insert(s.node, t.unwrap_or(Affine::IDENTITY));
         }
         // Sem nada pintado, mas com caixa: o script mede e acha pelo ponto.
@@ -1644,6 +1652,16 @@ impl Live {
             let Some(style) = self.base.get(n) else {
                 continue;
             };
+            // Quase todos: nada que anime, nem antes nem agora. Esta volta
+            // passa pelo documento inteiro a cada mudança de estilo.
+            let entering = |s: &ComputedStyle| s.ext.as_ref().is_some_and(|e| e.starting.is_some());
+            if style.animation.is_none()
+                && style.pseudo.is_none()
+                && !entering(style)
+                && (self.state.is_empty() || !self.state.contains_key(&n))
+            {
+                continue;
+            }
             for (n, style) in std::iter::once((n, style)).chain(part::list(n, style)) {
                 if style.animation.is_none() && style.ext().starting.is_none() {
                     if let Some(st) = self.state.get_mut(&n) {
@@ -1759,12 +1777,6 @@ impl Live {
     /// o que olhar.)
     pub fn drifting(&self, now: f64) -> bool {
         self.state.values().any(|s| {
-            let turns = |p: Prop| {
-                matches!(
-                    p,
-                    Prop::Transform | Prop::Translate | Prop::Scale | Prop::Rotate
-                )
-            };
             let on = |(a, b): (f64, f64)| a <= now && now <= b + 100.0;
             s.tracks.props().any(turns) && s.tracks.window().is_some_and(on)
         })
@@ -3511,6 +3523,14 @@ fn paint_only_change(old: &ComputedStyle, cur: &ComputedStyle) -> u8 {
         bits |= HOT_SHADOW;
     }
     bits
+}
+
+/// `p` leva a caixa para outro lugar sem layout?
+fn turns(p: Prop) -> bool {
+    matches!(
+        p,
+        Prop::Transform | Prop::Translate | Prop::Scale | Prop::Rotate
+    )
 }
 
 /// A troca de `old` por `cur` pode mudar a caixa de alguém? Cores, sombras
