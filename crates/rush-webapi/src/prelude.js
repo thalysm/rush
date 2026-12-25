@@ -2857,21 +2857,19 @@
   function MediaSource() {
     def(this, '_el', -1);
     def(this, '_st', 'closed');
-    def(this, '_dur', NaN);
     def(this, '_url', null);
     def(this, 'sourceBuffers', new SourceBufferList());
     def(this, 'activeSourceBuffers', new SourceBufferList());
   }
   MediaSource.prototype = Object.create(ETP);
   getter(MediaSource.prototype, 'readyState', function () { return this._st; });
-  getter(MediaSource.prototype, 'duration', function () { return this._st === 'closed' ? NaN : this._dur; }, function (v) {
+  getter(MediaSource.prototype, 'duration', function () { return this._st === 'closed' ? NaN : N.mseGetDuration(this._el); }, function (v) {
     v = Number(v);
     if (v !== v || v < 0) throw new TypeError("Failed to set the 'duration' property on 'MediaSource': The value provided (" + v + ') is negative or NaN.');
     if (this._st !== 'open') throw new DOMException("Failed to set the 'duration' property on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
     for (var i = 0; i < this.sourceBuffers._a.length; i++) {
       if (this.sourceBuffers._a[i].updating) throw new DOMException("Failed to set the 'duration' property on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.", 'InvalidStateError');
     }
-    def(this, '_dur', v);
     N.mseDuration(this._el, v);
   });
   getter(MediaSource.prototype, 'handle', function () { return null; });
@@ -2934,7 +2932,6 @@
       }
       def(this, '_el', -1);
       def(this, '_st', 'closed');
-      def(this, '_dur', NaN);
       var all = this.sourceBuffers._a.slice();
       for (var i = 0; i < all.length; i++) {
         def(all[i], '_removed', true);
