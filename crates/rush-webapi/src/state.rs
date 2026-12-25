@@ -358,7 +358,7 @@ pub(crate) enum Task {
     /// Evento de animação ou transição do CSS.
     Anim(rush_engine::live::AnimEvent),
     /// Um objeto de `getAnimations()` terminou (ou foi cancelado).
-    AnimDone(u64, bool),
+    AnimDue(u64),
     /// Um `<iframe loading=lazy>` chegou perto da janela.
     Frame(NodeId),
     /// As legendas de uma mídia precisam ser conferidas (`tracks.rs`).
@@ -763,6 +763,8 @@ pub(crate) struct State {
     pub time_origin: Instant,
     /// Adiantamento do relógio virtual (o modo sem janela pula esperas).
     pub skew_ms: f64,
+    /// Relógio parado neste instante (ver `WebRuntime::hold_clock`).
+    pub held_ms: Option<f64>,
     /// Relógio do último quadro de animação (ms; quadros a ~60 Hz).
     pub last_frame: f64,
     /// Intervalo mínimo entre quadros de animação (ver
@@ -812,6 +814,17 @@ pub(crate) struct State {
     pub selector_cache: HashMap<String, Rc<Vec<Selector>>>,
     /// Caixas do último layout (por nó) e a época do documento delas.
     pub boxes: Option<(u64, rush_dom::NodeMap<BoxRect>)>,
+    /// `boxes` veio do layout que a própria página pediu: já conta as
+    /// transformações das animações. As do motor não contam (`moves`).
+    pub(crate) boxes_own: bool,
+    /// A transformação de cada camada do motor, neste instante.
+    pub(crate) moves: rush_dom::NodeMap<rush_gfx::Affine>,
+    /// O script mexeu numa animação que muda o layout.
+    pub(crate) anim_boxes: bool,
+    /// `moves` mudou: os observadores de geometria têm o que rever.
+    pub(crate) moved_pending: bool,
+    /// Há observadores de geometria (`IntersectionObserver`...).
+    pub(crate) geo_watch: bool,
     /// Geração das folhas usada na última atualização de `boxes`.
     pub(crate) sync_layout_sheets_gen: u64,
     /// Tempo gasto em layouts síncronos na janela atual (início, ms).
@@ -920,9 +933,7 @@ pub(crate) struct State {
     pub canvas_dirty: bool,
     /// Um `<link rel="icon">` entrou ou mudou.
     pub icon_changed: bool,
-    /// Valores que as animações do motor mostram agora (`set_animated`).
-    pub animated: rush_dom::NodeMap<rush_style::anim::Shown>,
-    /// Entre eles, as propriedades personalizadas, que passam pela cascata.
+    /// Propriedades personalizadas com valor de animação: passam pela cascata.
     pub animated_vars: std::sync::Arc<rush_style::registered::Animated>,
     /// Contextos WebGL (vazio até a página pedir um).
     pub(crate) webgl: crate::webgl::GlState,
@@ -1068,6 +1079,7 @@ impl State {
             dark: false,
             time_origin: Instant::now(),
             skew_ms: 0.0,
+            held_ms: None,
             last_frame: f64::NEG_INFINITY,
             sheet_keys: Vec::new(),
             sheet_store: HashMap::new(),
@@ -1157,7 +1169,11 @@ impl State {
             next_canvas_obj: 1,
             canvas_dirty: false,
             icon_changed: false,
-            animated: Default::default(),
+            moves: Default::default(),
+            boxes_own: false,
+            anim_boxes: false,
+            moved_pending: false,
+            geo_watch: false,
             animated_vars: Default::default(),
             workers: HashMap::new(),
             next_worker: 0,
@@ -1198,7 +1214,8 @@ impl State {
 
     /// Milissegundos desde a origem do tempo (`performance.now()`).
     pub fn now(&self) -> f64 {
-        self.time_origin.elapsed().as_secs_f64() * 1000.0 + self.skew_ms
+        let real = || self.time_origin.elapsed().as_secs_f64() * 1000.0;
+        self.held_ms.unwrap_or_else(real) + self.skew_ms
     }
 
     pub fn log(&mut self, msg: &str) {

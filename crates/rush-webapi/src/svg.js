@@ -112,11 +112,11 @@
   domIface('DOMMatrixReadOnly', null, DOMMatrixReadOnly);
   function DOMMatrix(init) { return Reflect.construct(DOMMatrixReadOnly, init === undefined ? [] : [init], new.target || DOMMatrix); }
   domIface('DOMMatrix', DOMMatrixReadOnly, DOMMatrix);
-  var MP = DOMMatrixReadOnly.prototype;
+  var MATRIX = DOMMatrixReadOnly.prototype;
   (function () {
     var FLAT = [0, 1, 4, 5, 12, 13];
     function field(k, i) {
-      getter(MP, k, function () { return this.__m[i]; });
+      getter(MATRIX, k, function () { return this.__m[i]; });
       getter(DOMMatrix.prototype, k, function () { return this.__m[i]; }, function (v) {
         v = Number(v); this.__m[i] = v;
         if (v !== ID4[i] && FLAT.indexOf(i) < 0) def(this, '__2d', false);
@@ -125,8 +125,8 @@
     for (var c = 0; c < 4; c++) for (var r = 0; r < 4; r++) field('m' + (c + 1) + (r + 1), c * 4 + r);
     ['a', 'b', 'c', 'd', 'e', 'f'].forEach(function (k, i) { field(k, FLAT[i]); });
   })();
-  getter(MP, 'is2D', function () { return this.__2d; });
-  getter(MP, 'isIdentity', function () { return this.__m.every(function (v, i) { return v === ID4[i]; }); });
+  getter(MATRIX, 'is2D', function () { return this.__2d; });
+  getter(MATRIX, 'isIdentity', function () { return this.__m.every(function (v, i) { return v === ID4[i]; }); });
   function mkMatrix(m, two) { var o = new DOMMatrix(); def(o, '__m', m); def(o, '__2d', two); return o; }
   function asMatrix(o) { return o instanceof DOMMatrixReadOnly ? o : DOMMatrixReadOnly.fromMatrix(o); }
   // Eliminação de Gauss-Jordan com pivô.
@@ -171,10 +171,10 @@
     skewY: function (a) { return [mul4(this.__m, from6([1, Math.tan(num(a, 0) * RAD), 0, 1, 0, 0])), this.__2d]; }
   };
   Object.keys(MOPS).forEach(function (k) {
-    def(MP, k, function () { var r = MOPS[k].apply(this, arguments); return mkMatrix(r[0], r[1]); });
+    def(MATRIX, k, function () { var r = MOPS[k].apply(this, arguments); return mkMatrix(r[0], r[1]); });
     def(DOMMatrix.prototype, k + 'Self', function () { var r = MOPS[k].apply(this, arguments); def(this, '__m', r[0]); def(this, '__2d', r[1]); return this; });
   });
-  methods(MP, {
+  methods(MATRIX, {
     scaleNonUniform: function (x, y) { return this.scale(num(x, 1), num(y, 1)); },
     flipX: function () { return this.multiply(new DOMMatrix([-1, 0, 0, 1, 0, 0])); },
     flipY: function () { return this.multiply(new DOMMatrix([1, 0, 0, -1, 0, 0])); },

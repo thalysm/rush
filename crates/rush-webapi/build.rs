@@ -51,6 +51,44 @@ fn paste(dir: &Path, name: &str, out: &mut String) {
     }
 }
 
+/// As partes dividem um escopo só: de duas funções com o mesmo nome vale a
+/// última, calada, e a outra parte passa a chamar a errada.
+fn no_repeated_names(src: &str) {
+    // Um conjunto por escopo aberto: há partes inteiras dentro de uma função
+    // (`var X = (function () {`), sem recuo a mais.
+    let mut seen = vec![std::collections::HashSet::new()];
+    for line in src.lines() {
+        // Uma linha encostada na margem abre ou fecha o de fora.
+        if !line.starts_with([' ', '\t', '/']) && !line.trim().is_empty() {
+            seen = vec![Default::default()];
+        }
+        let Some(decl) = line.strip_prefix("  ") else {
+            continue;
+        };
+        if decl.starts_with("})(") && seen.len() > 1 {
+            seen.pop();
+        }
+        for kind in ["function ", "async function ", "var ", "let ", "const "] {
+            let Some(rest) = decl.strip_prefix(kind) else {
+                continue;
+            };
+            let name = rest
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .next()
+                .unwrap_or_default();
+            let fresh = seen.last_mut().map_or(true, |s| s.insert(name));
+            assert!(
+                name.is_empty() || fresh,
+                "prelúdio: `{name}` declarado duas vezes no mesmo escopo"
+            );
+        }
+        let wraps = decl.starts_with("(function") || decl.contains(" (function");
+        if !decl.starts_with(' ') && wraps && decl.ends_with('{') {
+            seen.push(Default::default());
+        }
+    }
+}
+
 fn main() {
     // Sem otimização, o motor gasta mais pilha do que a thread principal tem.
     std::thread::Builder::new()
@@ -68,6 +106,7 @@ fn build() {
     let out = std::path::PathBuf::from(var("OUT_DIR"));
     let mut src = String::new();
     paste(&dir, "prelude.js", &mut src);
+    no_repeated_names(&src);
     // A mesma versão que o `rush-net` manda no User-Agent.
     let src = src.replace("@versao@", env!("CARGO_PKG_VERSION"));
 

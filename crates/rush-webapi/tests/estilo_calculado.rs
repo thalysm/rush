@@ -255,9 +255,9 @@ fn estilo_calculado_durante_a_animacao() {
     let mut l = rush_engine::live::Live::new(&p, 400.0, 300.0, &Mono, 0.0);
     let view = rush_gfx::Rect::new(0.0, 0.0, 400.0, 300.0);
     l.frame(&p, 250.0, view, &Mono);
-    w.set_animated(l.animated(250.0));
+    w.sync_tracks(&mut l, 250.0);
     assert_eq!(eval(&mut w, &mut p, js), "0.25");
-    w.set_animated(Default::default());
+    w.sync_tracks(&mut l, 1000.0);
     assert_eq!(eval(&mut w, &mut p, js), "1");
 }
 
@@ -517,23 +517,14 @@ fn decoracao_do_texto_e_aceita_e_lida() {
 
 #[test]
 fn propriedade_animada_vale_para_quem_a_usa() {
-    use rush_style::anim::{AnimValue, Prop, Shown};
     let (mut p, mut w) = page(
         "<style>#a { --l: 5 } #b { z-index: var(--l) }</style><div id=a><div id=b></div></div>",
     );
     let read = "getComputedStyle(b).zIndex";
     assert_eq!(eval(&mut w, &mut p, read), "5");
-    let mut all = p.doc.descendants(rush_dom::NodeId::ROOT);
-    let a = all.find(|n| p.doc.element(*n).and_then(|e| e.attr("id")) == Some("a"));
-    let a = a.unwrap();
-    let id = Prop::Var(rush_style::registered::VarId::of("--l").unwrap());
-    let now = AnimValue::Tokens(Some(rush_css::parse_value("30").into()));
-    let shown = Shown {
-        animation: None,
-        values: vec![(id, AnimValue::Tokens(None), now)],
-    };
-    w.set_animated([(a, shown)].into_iter().collect());
+    let start = "window.an = a.animate({ '--l': ['30', '30'] }, 1000); an.pause(); 0";
+    eval(&mut w, &mut p, start);
     assert_eq!(eval(&mut w, &mut p, read), "30");
-    w.set_animated(Default::default());
+    eval(&mut w, &mut p, "an.cancel(); 0");
     assert_eq!(eval(&mut w, &mut p, read), "5");
 }
