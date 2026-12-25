@@ -299,6 +299,12 @@ impl Renderer {
         let web = js.web();
         match m {
             FrameIn::Loaded { node, gen } => web.frame_loaded(&mut p.page, node, gen),
+            FrameIn::Here {
+                node,
+                gen,
+                url,
+                html,
+            } => web.frame_here(&mut p.page, node, gen, &url, &html),
             FrameIn::Message(m) => web.frame_message(&mut p.page, &m),
             FrameIn::Port { from, doc, data } => {
                 web.frame_port_message(&mut p.page, from, doc, &data)

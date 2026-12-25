@@ -200,6 +200,10 @@ para comparar o custo do isolamento.
 Um `<iframe>` com endereço (`http`, `https`, `data:`, `blob:`) é **outro
 renderer**, com a mesma sandbox e travado na origem dele. `srcdoc` e
 `about:blank` continuam dentro do processo da página, que tem a mesma origem.
+Um endereço `http` da mesma origem que responde com um documento vazio e sem
+script também: o navegador confere a origem e o conteúdo antes de devolvê-lo
+à página (`FrameIn::Here`), que o usa como um `about:blank` (bibliotecas de
+login e de anúncios escrevem dentro de quadros assim).
 
 - **Quem manda é o navegador** (`apps/rush/src/frames.rs`, uma árvore por
   aba). A página só diz "o elemento X quer a URL Y"; o navegador confere,
@@ -339,8 +343,9 @@ encerra o processo. Detalhes no [ADR 0017](0017-cofre-de-senhas.md).
 - Linux e macOS sem sandbox.
 - Um processo por aba, sem limite nem compartilhamento entre abas do mesmo site.
 - Quadros: um processo por quadro, sem dividir entre quadros do mesmo site.
-  Quadro `http` da mesma origem da página também é outro processo: o
-  `contentDocument` dele não é acessível (no Chrome é).
+  Quadro `http` da mesma origem da página também é outro processo, a não
+  ser que venha vazio: com conteúdo ou script, o `contentDocument` dele não
+  é acessível (no Chrome é).
 - Quadros na impressão e no PDF saem vazios; `--shot` sem `--isolated`
   continua a mostrar uma foto sem JS.
 - Quadros não têm Service Worker, tela cheia, histórico na aba nem busca de

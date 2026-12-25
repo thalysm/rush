@@ -501,3 +501,97 @@ fn forms_post_with_the_body_and_tab_moves_between_frames() {
         [FrameOut::TabOut { back: false }]
     ));
 }
+
+/// Um documento vazio da mesma origem mora na página: a janela que o script
+/// já tinha na mão passa a abrir, com os objetos da linguagem dela.
+#[test]
+fn a_blank_frame_of_the_same_origin_opens_to_the_page() {
+    let (mut page, mut web) = open(
+        "https://a.test/",
+        "<iframe id=f src=/vazio></iframe><script>
+         var w = f.contentWindow, log = [];
+         try { w.eval; } catch (e) { log.push(e.name); }
+         f.onload = function () { log.push('load ' + typeof w.eval); };
+         </script>",
+        FrameSelf::root(),
+    );
+    let (node, gen) = match &web.take_frame_out()[..] {
+        [FrameOut::Open { node, gen, .. }] => (*node, *gen),
+        o => panic!("{o:?}"),
+    };
+    let url = "https://a.test/vazio?x=1";
+    let html = "<!doctype html><title>nada</title>";
+    // A resposta de um pedido antigo não conta.
+    web.frame_here(&mut page, node, gen + 9, url, html);
+    assert_eq!(eval(&mut page, &mut web, "f.contentDocument"), "null");
+    web.frame_here(&mut page, node, gen, url, html);
+    web.frame_loaded(&mut page, node, gen);
+    settle(&mut page, &mut web);
+    for (src, want) in [
+        ("log.join()", "SecurityError,load function"),
+        ("w.eval('1 + 1')", "2"),
+        (
+            "w.Array !== Array && w.eval('[]') instanceof w.Array",
+            "true",
+        ),
+        ("f.contentWindow.self === f.contentWindow", "true"),
+        (
+            "f.contentDocument.title + f.contentDocument.URL",
+            "nadahttps://a.test/vazio?x=1",
+        ),
+        (
+            "w.location.href + w.location.pathname",
+            "https://a.test/vazio?x=1/vazio",
+        ),
+        (
+            "w.document === f.contentDocument && w.frameElement === f",
+            "true",
+        ),
+        ("w.marca = 7, f.contentWindow.marca", "7"),
+        (
+            "'marca' in w && Object.keys(w).indexOf('marca') >= 0",
+            "true",
+        ),
+    ] {
+        assert_eq!(eval(&mut page, &mut web, src), want, "{src}");
+    }
+    // Ir para outro endereço fecha de novo.
+    eval(&mut page, &mut web, "w.location = '/outro'");
+    match &web.take_frame_out()[..] {
+        [FrameOut::Navigate { url, .. }] => assert_eq!(url, "https://a.test/outro"),
+        o => panic!("{o:?}"),
+    }
+    eval(&mut page, &mut web, "f.src = 'https://b.test/'");
+    assert_eq!(eval(&mut page, &mut web, "f.contentDocument"), "null");
+    let shut = "try { w.eval; 'abriu' } catch (e) { e.name }";
+    assert_eq!(eval(&mut page, &mut web, shut), "SecurityError");
+    eval(&mut page, &mut web, "f.remove()");
+    let out = web.take_frame_out();
+    assert!(
+        matches!(out.last(), Some(FrameOut::Close(n)) if *n == node),
+        "{out:?}"
+    );
+}
+
+/// O que um script põe num quadro vazio aparece nele, e muda com ele.
+#[test]
+fn what_a_script_builds_inside_a_frame_is_drawn() {
+    let (mut page, mut web) = open(
+        "https://a.test/",
+        "<iframe id=f></iframe><script>f.contentDocument.body.innerHTML = '<b>um</b>';</script>",
+        FrameSelf::root(),
+    );
+    let drawn = |page: &Page| {
+        let f = page.frames.values().next().expect("nada no quadro");
+        rush_html::serialize_children(&f.doc, rush_dom::NodeId::ROOT)
+    };
+    assert!(drawn(&page).contains("<b>um</b>"), "{}", drawn(&page));
+    let set = "f.contentDocument.querySelector('b').textContent = 'dois'";
+    eval(&mut page, &mut web, set);
+    settle(&mut page, &mut web);
+    assert!(drawn(&page).contains("<b>dois</b>"), "{}", drawn(&page));
+    let write = "var d = f.contentDocument; d.open(); d.write('<i>tres</i>'); d.close()";
+    eval(&mut page, &mut web, write);
+    settle(&mut page, &mut web);
+    assert!(drawn(&page).contains("<i>tres</i>"), "{}", drawn(&page));
+}

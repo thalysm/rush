@@ -950,6 +950,9 @@ pub(crate) struct State {
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// HTML editado em `<iframe>` (`srcdoc` / `contentDocument`) a sincronizar em `Page::frames`.
     pub iframe_pending: rush_dom::NodeMap<String>,
+    /// `contentDocument` que um script pegou, por `<iframe>`: a raiz dele e o
+    /// resumo do que já foi para `Page::frames`.
+    pub iframe_docs: rush_dom::NodeMap<(NodeId, u64)>,
     pub iframe_srcdoc_cache: rush_dom::NodeMap<String>,
     /// `(serial, epoch)` do documento na última varredura de `srcdoc`: sem
     /// mutação desde então, a saída do JS não percorre a árvore de novo.
@@ -1185,6 +1188,7 @@ impl State {
             platform: Default::default(),
             waker: None,
             iframe_pending: rush_dom::NodeMap::default(),
+            iframe_docs: rush_dom::NodeMap::default(),
             iframe_srcdoc_cache: rush_dom::NodeMap::default(),
             iframe_scanned: (u64::MAX, u64::MAX),
             storage_dirty: false,

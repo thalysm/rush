@@ -58,6 +58,10 @@ struct Live {
     blocks: bool,
     /// `loading=lazy` esperando chegar perto da janela.
     waiting: bool,
+    /// O documento dele mora nesta página ([`FrameIn::Here`]).
+    ///
+    /// [`FrameIn::Here`]: rush_ipc::frames::FrameIn::Here
+    here: bool,
 }
 
 #[derive(Default)]
@@ -112,6 +116,11 @@ impl FrameState {
 
     pub fn holds(&self, n: NodeId) -> bool {
         self.live.contains_key(&n)
+    }
+
+    /// O documento do quadro mora noutro processo.
+    pub fn remote(&self, n: NodeId) -> bool {
+        self.live.get(&n).is_some_and(|l| !l.here)
     }
 
     /// Algum quadro do HTML ainda não carregou.
@@ -349,7 +358,8 @@ pub(crate) fn update(s: &mut State, n: NodeId, entered: bool) {
     let old = s.frames.live.get(&n);
     let waiting = lazy && old.map_or(true, |l| l.waiting);
     let serial = old.map_or(gen, |l| l.serial);
-    s.frames.stale |= old.is_none();
+    s.frames.stale |= old.map_or(true, |l| l.here);
+    s.iframe_docs.remove(&n);
     s.frames.live.insert(
         n,
         Live {
@@ -357,6 +367,7 @@ pub(crate) fn update(s: &mut State, n: NodeId, entered: bool) {
             serial,
             blocks,
             waiting,
+            here: false,
         },
     );
     if !waiting {
@@ -367,6 +378,7 @@ pub(crate) fn update(s: &mut State, n: NodeId, entered: bool) {
 fn close(s: &mut State, n: NodeId) {
     if let Some(l) = s.frames.live.remove(&n) {
         s.frames.stale = true;
+        s.iframe_docs.remove(&n);
         if !l.waiting {
             s.frames.out.push(FrameOut::Close(n.0));
         }
@@ -432,8 +444,8 @@ pub(crate) fn sync(s: &mut State, page: &mut Page) {
     }
     let live = &s.frames.live;
     page.frames
-        .retain(|n, f| f.live.is_none() || live.contains_key(n));
-    for &n in live.keys() {
+        .retain(|n, f| f.live.is_none() || live.get(n).is_some_and(|l| !l.here));
+    for (&n, _) in live.iter().filter(|(_, l)| !l.here) {
         if page.frames.get(&n).map_or(true, |f| f.live.is_none()) {
             page.frames.insert(n, rush_layout::FrameDoc::live(false));
         }
@@ -573,16 +585,22 @@ fn frame_tree(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(rt.new_array(&rows))
 }
 
-/// `N.frameLive(iframe)`: `[nó, janela]` de um quadro noutro processo, ou
-/// `null`.
+/// `N.frameLive(iframe)`: `[nó, janela, mora aqui]` de um quadro com endereço,
+/// ou `null`.
 fn frame_live(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let Some(n) = node_of(rt, arg(args, 0)) else {
         return Ok(Value::Null);
     };
-    Ok(match with(|s| s.frames.live.get(&n).map(|l| l.serial)) {
-        Some(serial) => rt.new_array(&[Value::Number(n.0 as f64), Value::Number(serial as f64)]),
-        None => Value::Null,
-    })
+    Ok(
+        match with(|s| s.frames.live.get(&n).map(|l| (l.serial, l.here))) {
+            Some((serial, here)) => rt.new_array(&[
+                Value::Number(n.0 as f64),
+                Value::Number(serial as f64),
+                Value::Bool(here),
+            ]),
+            None => Value::Null,
+        },
+    )
 }
 
 /// `N.frameElement(nó)`.
@@ -720,6 +738,23 @@ impl WebRuntime {
                 }
             });
             crate::scripts::pump(rt);
+        });
+    }
+
+    /// O documento do quadro `node` passa a morar nesta página.
+    pub fn frame_here(&mut self, page: &mut Page, node: u32, gen: u32, url: &str, html: &str) {
+        let n = NodeId(node);
+        self.inside(page, |rt| {
+            let mine = with(|s| {
+                let l = s.frames.live.get_mut(&n).filter(|l| l.gen == gen);
+                let mine = l.map(|l| l.here = true).is_some();
+                s.frames.stale |= mine;
+                mine
+            });
+            if mine {
+                let args = [wrap(rt, n), js_str(rt, url), js_str(rt, html)];
+                dom::call_hook(rt, "frameHere", &args);
+            }
         });
     }
 

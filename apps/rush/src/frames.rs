@@ -26,7 +26,7 @@ use rush_engine::{origin_of, Credentials, Destination, Request, RequestMode, Res
 use rush_gfx::{Image, Radii, Rect};
 use rush_ipc::frames::{
     Allowed, FocusMove, FrameContext, FrameIn, FrameInfo, FrameMessage, FrameOut, FrameRef,
-    FrameSlot, FrameSource, PostBody, ROOT_FRAME,
+    FrameSlot, FrameSource, PostBody, MAX_HERE, ROOT_FRAME,
 };
 use rush_ipc::{
     Button, Disposition, DragIn, DragOver, IRect, InputEvent, PermissionKind, ToBrowser,
@@ -280,6 +280,69 @@ fn data_document(url: &str) -> Result<FrameSource, String> {
         content_type,
         body,
     })
+}
+
+/// O HTML não tem nada que rode, busque ou apareça: só o esqueleto do
+/// documento e um título. Na dúvida, não.
+fn blank_document(html: &str) -> bool {
+    const PLAIN: [&str; 8] = [
+        "lang", "dir", "class", "id", "charset", "name", "content", "xmlns",
+    ];
+    let low = html.trim_start_matches('\u{feff}').to_ascii_lowercase();
+    let mut rest = low.as_str();
+    while let Some(at) = rest.find('<') {
+        if !rest[..at].trim().is_empty() {
+            return false;
+        }
+        rest = &rest[at..];
+        if let Some(c) = rest.strip_prefix("<!--") {
+            // `<!-->` acaba ali mesmo: outra leitura do mesmo texto.
+            if c.starts_with('>') || c.starts_with("->") || c.contains("--!>") {
+                return false;
+            }
+            let Some(end) = c.find("-->") else {
+                return false;
+            };
+            rest = &c[end + 3..];
+            continue;
+        }
+        let Some(end) = rest.find('>') else {
+            return false;
+        };
+        let tag = rest[1..end].trim_end_matches('/');
+        rest = &rest[end + 1..];
+        let name = tag
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        let attrs = &tag[name.len()..];
+        match name.trim_start_matches('/') {
+            "!doctype" => continue,
+            "html" | "head" | "body" | "meta" => {}
+            "title" => {
+                if name == "title" {
+                    let Some(end) = rest.find("</title") else {
+                        return false;
+                    };
+                    rest = &rest[end..];
+                }
+            }
+            _ => return false,
+        }
+        // Cada nome antes de um `=`; os valores não têm `=` nem `<`.
+        let names = attrs.split('=').collect::<Vec<_>>();
+        for part in &names[..names.len() - 1] {
+            let key = part
+                .rsplit(|c: char| c.is_ascii_whitespace() || c == '"' || c == '\'')
+                .next();
+            let known = key.is_some_and(|k| PLAIN.contains(&k));
+            // `content="width=device-width"`: dentro de um `<meta>` comum.
+            if !known && !(name == "meta" && !attrs.contains("http-equiv")) {
+                return false;
+            }
+        }
+    }
+    rest.trim().is_empty()
 }
 
 /// Um quadro pode levar a página de cima embora? `same`: é da mesma origem
@@ -967,7 +1030,7 @@ impl Frames {
         let (known, tab) = (adblock::ready(), root.id);
         let ad = move |url: &str| adblock::check(tab, Some(&first), url, rush_filter::Kind::Frame);
         if known && is_http(&url) && ad(&url).is_err() {
-            self.vacate(root, id, &url, out);
+            self.vacate(root, id, &url, None, out);
             return;
         }
         let Some(n) = self.nodes.get_mut(&id) else {
@@ -1080,9 +1143,17 @@ impl Frames {
             });
     }
 
-    /// O bloqueador recusou o documento do quadro: ele fica vazio e
-    /// transparente, e para a página ele carregou.
-    fn vacate(&mut self, root: &Host, id: u32, url: &str, out: &mut Vec<Effect>) {
+    /// O quadro fica sem processo, vazio e transparente, e para a página ele
+    /// carregou: o bloqueador recusou o documento ou, com `here`, ele mora na
+    /// própria página (ver [`Frames::inside`]).
+    fn vacate(
+        &mut self,
+        root: &Host,
+        id: u32,
+        url: &str,
+        here: Option<String>,
+        out: &mut Vec<Effect>,
+    ) {
         self.drag_gone(id);
         for c in self.children(id) {
             self.remove(c, out);
@@ -1096,6 +1167,7 @@ impl Frames {
         n.doc = Doc {
             num: n.doc.num + 1,
             url: url.to_string(),
+            origin: here.as_ref().and_then(|_| origin_of(url)),
             ..Doc::default()
         };
         (n.loading, n.failed, n.painted, n.opaque) = (false, false, false, false);
@@ -1107,6 +1179,24 @@ impl Frames {
         let (parent, node, gen) = (n.parent, n.elem, n.gen);
         let opaque = false;
         self.send(root, parent, FrameIn::Opaque { node, opaque });
+        if here.is_some() {
+            self.send_tree(root);
+        }
+        if let Some(html) = here {
+            let url = url.to_string();
+            self.send(
+                root,
+                parent,
+                FrameIn::Here {
+                    node,
+                    gen,
+                    url,
+                    html,
+                },
+            );
+            self.send(root, parent, FrameIn::Loaded { node, gen });
+            return;
+        }
         self.send(root, parent, FrameIn::Loaded { node, gen });
         self.send_tree(root);
     }
@@ -1179,7 +1269,7 @@ impl Frames {
             if !rule.is_empty() {
                 adblock::count(root.id, &f.url, rule);
             }
-            self.vacate(root, f.frame, &f.url, &mut out);
+            self.vacate(root, f.frame, &f.url, None, &mut out);
             return out;
         }
         let checked = f.result.and_then(|r| {
@@ -1189,8 +1279,37 @@ impl Frames {
             }
             Ok(r)
         });
+        if let Some((url, html)) = checked.as_ref().ok().and_then(|r| self.inside(f.frame, r)) {
+            self.vacate(root, f.frame, &url, Some(html), &mut out);
+            return out;
+        }
         self.commit(env, root, f.frame, f.nav, &f.url, checked, &mut out);
         out
+    }
+
+    /// O documento pode morar na página de fora? Só o da mesma origem dela
+    /// (que já o leria com um `fetch`) e sem nada que rode ou apareça.
+    /// Páginas de login e de pagamento usam quadros assim e entram neles por
+    /// `contentWindow`, o que não dá para fazer noutro processo.
+    fn inside(&self, id: u32, r: &NavFetch) -> Option<(String, String)> {
+        let n = self.nodes.get(&id)?;
+        let url = &r.resource.url;
+        let outer = self.doc(n.parent)?;
+        let same = is_http(url)
+            && n.granted.has(Allowed::SAME_ORIGIN)
+            && outer.origin.is_some()
+            && outer.origin == origin_of(url);
+        let kind = r.resource.content_type.to_ascii_lowercase();
+        let policy = header_all(&r.headers, "content-security-policy");
+        if !same
+            || !kind.trim_start().starts_with("text/html")
+            || r.resource.body.len() > MAX_HERE
+            || policy.iter().any(|p| p.contains("sandbox"))
+        {
+            return None;
+        }
+        let html = std::str::from_utf8(&r.resource.body).ok()?;
+        blank_document(html).then(|| (url.clone(), html.to_string()))
     }
 
     /// Regras do próprio documento e do endereço final.
@@ -2668,6 +2787,36 @@ mod tests {
 
     /// O quadro `data:` abre com o que está no endereço, sem a origem de quem
     /// o pôs ali.
+    #[test]
+    fn only_a_blank_document_may_live_in_the_page() {
+        for yes in [
+            "",
+            "<!DOCTYPE html>",
+            "\u{feff}<!doctype html>\n<html lang=\"pt\"><head><meta charset=utf-8>\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <title>Nada <b></title></head>\n<body class='x'><!-- vazio --></body></html>",
+        ] {
+            assert!(blank_document(yes), "{yes}");
+        }
+        for no in [
+            "oi",
+            "<p>",
+            "<script>1</script>",
+            "<body onload=alert(1)>",
+            "<body class=\"a\"onload=alert(1)>",
+            "<body style=\"background:red\">",
+            "<meta http-equiv=refresh content=\"0;url=/x\">",
+            "<link rel=stylesheet href=/x>",
+            "<title>a</title><img src=x>",
+            "<!--><script>1</script>-->",
+            "<!-- a --!><script>1</script>-->",
+            "<title>",
+            "<html",
+        ] {
+            assert!(!blank_document(no), "{no}");
+        }
+    }
+
     #[test]
     fn a_data_frame_belongs_to_nobody() {
         let Ok(FrameSource::Inline {

@@ -442,9 +442,25 @@ impl WebRuntime {
         } else {
             Vec::new()
         };
+        // O que os scripts mudaram por dentro (`contentDocument`).
+        if s.iframe_scanned != mark && !s.iframe_docs.is_empty() {
+            let mut docs = std::mem::take(&mut s.iframe_docs);
+            docs.retain(|n, (root, seen)| {
+                if !s.doc.is_connected(*n) {
+                    return false;
+                }
+                let html = rush_html::serialize_children(&s.doc, *root);
+                let now = window::frame_digest(&html);
+                if std::mem::replace(seen, now) != now {
+                    iframes.push((*n, html));
+                }
+                true
+            });
+            s.iframe_docs = docs;
+        }
         s.iframe_scanned = mark;
         frames::sync(&mut s, page);
-        iframes.retain(|(n, _)| !s.frames.holds(*n));
+        iframes.retain(|(n, _)| !s.frames.remote(*n));
         for n in all {
             if s.frames.holds(n) {
                 continue;

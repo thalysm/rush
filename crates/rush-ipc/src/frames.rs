@@ -19,6 +19,8 @@ pub const MAX_TREE: usize = 64;
 pub const MAX_SLOTS: usize = 64;
 /// Teto de uma mensagem entre quadros (texto do clone estruturado).
 pub const MAX_POST: usize = 48 << 20;
+/// Teto do documento de um [`FrameIn::Here`].
+pub const MAX_HERE: usize = 64 << 10;
 /// Teto de `sandbox` e `allow` de um elemento.
 pub const MAX_ATTR: usize = 16 << 10;
 /// Teto do nome de um quadro. É bem mais que um nome: os anúncios do Google
@@ -139,6 +141,15 @@ pub enum FrameIn {
     Loaded {
         node: u32,
         gen: u32,
+    },
+    /// O documento do quadro `node` é da mesma origem desta página e não tem
+    /// nada que rode ou apareça: mora aqui, como um `about:blank`. O
+    /// `Loaded` vem em seguida.
+    Here {
+        node: u32,
+        gen: u32,
+        url: String,
+        html: String,
     },
     Message(FrameMessage),
     /// Mensagem de uma `MessagePort` que já atravessou (sem origem).
@@ -320,6 +331,18 @@ impl FrameIn {
                 e.u32(*node);
                 e.u32(*gen);
             }
+            FrameIn::Here {
+                node,
+                gen,
+                url,
+                html,
+            } => {
+                e.u8(9);
+                e.u32(*node);
+                e.u32(*gen);
+                e.str(url);
+                e.str(html);
+            }
             FrameIn::Message(m) => {
                 e.u8(5);
                 e.u32(m.from);
@@ -397,6 +420,12 @@ impl FrameIn {
             4 => FrameIn::Loaded {
                 node: d.u32()?,
                 gen: d.u32()?,
+            },
+            9 => FrameIn::Here {
+                node: d.u32()?,
+                gen: d.u32()?,
+                url: d.str(MAX_URL)?,
+                html: d.str(MAX_HERE)?,
             },
             5 => FrameIn::Message(FrameMessage {
                 from: d.u32()?,

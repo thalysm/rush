@@ -44,6 +44,12 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             opaque: true,
         }),
         ToRenderer::Frames(FrameIn::Loaded { node: 4, gen: 2 }),
+        ToRenderer::Frames(FrameIn::Here {
+            node: 4,
+            gen: 2,
+            url: "https://a.test/vazio".into(),
+            html: "<!doctype html>".into(),
+        }),
         ToRenderer::Frames(FrameIn::Message(FrameMessage {
             from: 1,
             doc: 1,

@@ -1151,7 +1151,6 @@
     function write(d, text) {
       def(d, '__w', (d.__w || '') + text);
       N.fillDocument(d, d.__w);
-      if (d.__frame) N.iframeSetHtml(d.__frame, d.__w);
     }
     methods(DP, {
       write: function () { if (subDoc(this)) write(this, Array.prototype.join.call(arguments, '')); else return mainWrite.apply(this, arguments); },

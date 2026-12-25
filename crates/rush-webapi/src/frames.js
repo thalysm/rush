@@ -93,9 +93,11 @@
   }
   // O que se lê sem erro em qualquer objeto de outra origem.
   function crossSymbol(k) { return k === 'then' || k === Symbol.toStringTag || k === Symbol.hasInstance || k === Symbol.isConcatSpreadable; }
-  function sealed(get, set, keys) {
+  // `local()`: a janela de verdade, se o documento mora nesta página.
+  function sealed(get, set, keys, local) {
     var deny = function (t, k) { throw crossDenied(k); };
-    return new Proxy(Object.create(null), {
+    var none = function () { return null; };
+    var shut = {
       get: function (t, k) { return get(k); },
       set: function (t, k, v) { if (!set(k, v)) throw crossDenied(k); return true; },
       has: function (t, k) { if (keys().indexOf(k) >= 0 || crossSymbol(k)) return keys().indexOf(k) >= 0; throw crossDenied(k); },
@@ -111,7 +113,26 @@
       preventExtensions: function () { return false; },
       defineProperty: deny,
       deleteProperty: deny
+    };
+    var open = {}, w = local || none;
+    Object.keys(shut).forEach(function (trap) {
+      open[trap] = function (t) {
+        var real = w();
+        if (!real) return shut[trap].apply(null, arguments);
+        var args = Array.prototype.slice.call(arguments);
+        args[0] = real;
+        if (trap === 'get') args.length = 2;
+        if (trap === 'set') args.length = 3;
+        // O alvo do Proxy é outro objeto: nada pode dizer que é fixo.
+        if (trap === 'isExtensible') return true;
+        if (trap === 'preventExtensions') return false;
+        if (trap === 'defineProperty') args[2] = Object.assign({}, args[2], { configurable: true });
+        var out = Reflect[trap].apply(null, args);
+        if (trap === 'getOwnPropertyDescriptor' && out) out.configurable = true;
+        return out;
+      };
     });
+    return new Proxy(Object.create(null), open);
   }
   function remoteLocation(h) {
     var fns = { replace: function replace(u) { remoteNavigate(h, u, true); } };
@@ -168,7 +189,10 @@
       if (k !== 'location') return false;
       remoteNavigate(h, v, false);
       return true;
-    }, function () { return kids().map(function (t, i) { return String(i); }).concat(CROSS_PROPS); });
+    }, function () { return kids().map(function (t, i) { return String(i); }).concat(CROSS_PROPS); }, function () {
+      var el = h.node && N.frameElement(h.node), l = el && N.frameLive(el);
+      return l && l[2] && l[1] === h.serial ? el.contentWindow : null;
+    });
     frameHandles.set(me, h);
     return me;
   }
@@ -192,11 +216,11 @@
     var localDocument = Object.getOwnPropertyDescriptor(IP, 'contentDocument').get;
     getter(IP, 'contentWindow', function () {
       var l = N.frameLive(this);
-      if (!l) return localWindow.call(this);
+      if (!l || l[2]) return localWindow.call(this);
       var k = 'n' + l[0] + ':' + l[1];
       return frameWins[k] || (frameWins[k] = remoteWindow({ node: l[0], serial: l[1] }));
     });
-    getter(IP, 'contentDocument', function () { return N.frameLive(this) ? null : localDocument.call(this); });
+    getter(IP, 'contentDocument', function () { var l = N.frameLive(this); return l && !l[2] ? null : localDocument.call(this); });
     methods(IP, { getSVGDocument: function () { return null; } });
 
     // `[Replaceable]`: a página pode pôr outro valor por cima.

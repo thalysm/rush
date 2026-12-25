@@ -2761,11 +2761,23 @@
   // As ligações internas chamam estas funções, não `contentDocument` e
   // `contentWindow`: filtros de anúncio trocam as propriedades por versões que
   // leem `contentWindow.document`, e as duas se chamariam sem fim.
+  // [endereço, html] do documento da mesma origem que o navegador entregou
+  // para morar aqui (frames.js).
+  function hereOf(fr) {
+    var l = fr.__here && N.frameLive(fr);
+    return l && l[2] ? fr.__here : null;
+  }
   function frameDocument(fr) {
-    if (!fr.__idoc) {
-      var html = fr.getAttribute('srcdoc') || '<!doctype html><html><head></head><body></body></html>';
+    var here = hereOf(fr);
+    if (!fr.__idoc || fr.__idocHere !== here) {
+      var html = here ? here[1] : fr.getAttribute('srcdoc') || '<!doctype html><html><head></head><body></body></html>';
+      def(fr, '__idocHere', here);
       fr.__idoc = new G.DOMParser().parseFromString(html, 'text/html');
       def(fr.__idoc, '__frame', fr);
+      N.iframeBind(fr, fr.__idoc);
+      if (here) ['URL', 'documentURI', 'baseURI'].forEach(function (k) {
+        Object.defineProperty(fr.__idoc, k, { get: function () { return here[0]; }, configurable: true });
+      });
       try { Object.defineProperty(fr.__idoc, 'defaultView', { get: function () { return frameWindowOf(fr); }, configurable: true }); } catch (e) {}
     }
     return fr.__idoc;
@@ -2825,7 +2837,15 @@
         port: '', pathname: 'blank', search: '', hash: '',
         assign: function () {}, replace: function () {}, reload: function () {},
         toString: function () { return this.href; } };
-      getter(w, 'location', function () { return loc; });
+      var here = hereOf(fr), goto = null;
+      if (here) {
+        goto = function (url, replace) { N.frameNavigate(true, N.frameLive(fr)[0], new URL(String(url), here[0]).href, !!replace); };
+        var parts = N.urlParse(here[0]) || [];
+        loc = { assign: function (u) { goto(u, false); }, replace: function (u) { goto(u, true); }, reload: function () { goto(here[0], true); },
+          toString: function () { return here[0]; } };
+        URL_PARTS.forEach(function (k, i) { getter(loc, k, function () { return parts[i]; }, k === 'href' ? function (u) { goto(u, false); } : undefined); });
+      }
+      getter(w, 'location', function () { return loc; }, goto ? function (u) { goto(u, false); } : undefined);
       def(w, 'name', fr.getAttribute('name') || '');
       def(w, 'length', 0);
       def(w, 'closed', false);
@@ -2843,8 +2863,9 @@
   }
   function frameWindowOf(fr) {
     if (!fr.isConnected) return null;
-    var same = frameSameOrigin(fr);
-    if (!fr.__iwin || fr.__iwinSame !== same) {
+    var here = hereOf(fr), same = !!here || frameSameOrigin(fr);
+    if (!fr.__iwin || fr.__iwinSame !== same || fr.__iwinHere !== here) {
+      def(fr, '__iwinHere', here);
       def(fr, '__iwin', frameWindow(fr, same));
       def(fr, '__iwinSame', same);
     }
@@ -3066,6 +3087,7 @@
     },
     goFragment: function (url) { navTo(url, false); },
     frameTree: readTree,
+    frameHere: function (fr, url, html) { def(fr, '__here', [url, html]); },
     frameMessage: frameMessage,
     framePort: framePort,
     // O modo responsivo mudou a tela imitada.

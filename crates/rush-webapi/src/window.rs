@@ -1382,8 +1382,29 @@ fn iframe_set_html(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     };
     let html = str_arg(rt, args, 1)?;
     with(|s| {
+        s.iframe_docs.remove(&node);
         s.iframe_pending.insert(node, html);
     });
+    Ok(Value::Undefined)
+}
+
+/// Resumo do HTML de um documento de `<iframe>`.
+pub(crate) fn frame_digest(html: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    html.hash(&mut h);
+    h.finish()
+}
+
+/// `N.iframeBind(iframe, documento)`: o que mudar no documento aparece no
+/// quadro.
+fn iframe_bind(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    if let (Some(n), Some(root)) = (node_of(rt, arg(args, 0)), node_of(rt, arg(args, 1))) {
+        with(|s| {
+            let now = frame_digest(&rush_html::serialize_children(&s.doc, root));
+            s.iframe_docs.insert(n, (root, now));
+        });
+    }
     Ok(Value::Undefined)
 }
 
@@ -1558,6 +1579,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("moTake", crate::mo::take_records, 1),
         ("iframeSetHtml", iframe_set_html, 2),
         ("newRealm", new_realm, 0),
+        ("iframeBind", iframe_bind, 2),
         ("postMessageOpener", post_message_opener, 2),
         ("postMessageChild", post_message_child, 2),
         ("pickFile", crate::dom::pick_file, 1),
