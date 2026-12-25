@@ -84,3 +84,42 @@ fn aspect_ratio_is_a_minimum_for_flex_and_grid() {
         assert_eq!(tops(&t), [(0.0, 100.0)], "{display}");
     }
 }
+
+/// A lista de notícias do crates.io: as datas mandam na primeira coluna,
+/// com o recuo da linha, que é um `subgrid` dentro de outro.
+#[test]
+fn items_of_a_subgrid_size_the_parent_columns() {
+    let css = "body{margin:0} ul,li{padding:0;margin:0}
+         ul{display:grid;grid-template-columns:auto 1fr;column-gap:10px;width:400px}
+         li,p{display:grid;grid-column:1/-1;grid-template-columns:subgrid;margin:0}
+         b{display:block;width:50px;height:9px;background:red} s{display:block}";
+    let cols = |html: &str| sizes(&grids(&lay(html, css, 800.0))[0].cols);
+    let one = "<ul><li><p style='padding:0 5px 0 20px'><b></b><s></s></p></li>";
+    assert_eq!(cols(one), [70.0, 320.0]);
+    // Fora de ordem, e o maior de duas linhas.
+    let two = format!("{one}<li><s style='order:1'></s><b style='width:90px'></b></li></ul>");
+    assert_eq!(cols(&two), [90.0, 300.0]);
+    // Só o recuo, sem itens; e o que ocupa as duas não pesa na `auto`.
+    assert_eq!(
+        cols("<ul><li style='padding-left:7px'></li></ul>"),
+        [7.0, 383.0]
+    );
+    let wide = "<ul><li><b style='grid-column:1/3;width:300px'></b></li></ul>";
+    assert_eq!(cols(wide), [0.0, 390.0]);
+}
+
+#[test]
+fn a_subgrid_with_uneven_padding_keeps_the_parent_lines() {
+    let t = lay(
+        "<div id=g><section><i></i><u></u></section></div>",
+        "body{margin:0} #g{display:grid;grid-template-columns:100px 100px}
+         section{display:grid;grid-column:span 2;grid-template-columns:subgrid;padding-left:30px}
+         i,u{display:block;height:5px} u{background:red}",
+        400.0,
+    );
+    let x = t.items.iter().find_map(|i| match i {
+        DisplayItem::Rect { rect, .. } => Some((rect.x, rect.w)),
+        _ => None,
+    });
+    assert_eq!(x, Some((100.0, 100.0)));
+}

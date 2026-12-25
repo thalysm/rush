@@ -623,40 +623,80 @@ impl<'a> Lay<'a> {
                 && matches!(t.max, TrackSize::Len(_) | TrackSize::Fr(_))
                 && t.fit.is_none()
         };
-        items
-            .iter()
-            .zip(cells)
-            .map(|(it, c)| {
-                let (at, span) = c.col;
-                if definite && tracks[at..at + span].iter().all(blind) {
-                    return Contrib {
-                        at,
-                        span,
-                        auto_min: 0.0,
-                        min: 0.0,
-                        max: 0.0,
-                    };
+        let mut out = Vec::with_capacity(items.len());
+        for (it, c) in items.iter().zip(cells) {
+            let (at, span) = c.col;
+            if definite && tracks[at..at + span].iter().all(blind) {
+                continue;
+            }
+            if let Some(cs) = it.s.filter(|_| spans(it, false)) {
+                self.sub_contribs(it.node, cs, at, span, &mut out);
+                continue;
+            }
+            let (min, max) = self.item_widths(it, node);
+            // Itens que recortam podem encolher além do conteúdo.
+            let auto_min = match it.s {
+                Some(cs) if cs.clips() && cs.width.is_auto() && cs.min_width.is_auto() => {
+                    cs.border_width[LEFT]
+                        + cs.border_width[RIGHT]
+                        + cs.padding[LEFT].or_zero(0.0)
+                        + cs.padding[RIGHT].or_zero(0.0)
                 }
-                let (min, max) = self.item_widths(it, node);
-                // Itens que recortam podem encolher além do conteúdo.
-                let auto_min = match it.s {
-                    Some(cs) if cs.clips() && cs.width.is_auto() && cs.min_width.is_auto() => {
-                        cs.border_width[LEFT]
-                            + cs.border_width[RIGHT]
-                            + cs.padding[LEFT].or_zero(0.0)
-                            + cs.padding[RIGHT].or_zero(0.0)
-                    }
-                    _ => min,
-                };
-                Contrib {
-                    at: c.col.0,
-                    span: c.col.1,
-                    auto_min,
-                    min,
-                    max,
-                }
-            })
-            .collect()
+                _ => min,
+            };
+            out.push(Contrib {
+                at,
+                span,
+                auto_min,
+                min,
+                max,
+            });
+        }
+        out
+    }
+
+    /// Um `subgrid` nas colunas `at..at + span` do pai: quem pede largura são
+    /// os itens dele, cada um na sua trilha, com o recuo do `subgrid` nas das
+    /// pontas.
+    fn sub_contribs(
+        &self,
+        node: NodeId,
+        s: &'a ComputedStyle,
+        at: usize,
+        span: usize,
+        out: &mut Vec<Contrib>,
+    ) {
+        let items = self.anon_items(node);
+        let mut cols = self.grid_axis(s, false, None);
+        cols.tracks = vec![Track::AUTO; span];
+        let rows = self.grid_axis(s, true, None);
+        let mut cells = self.grid_cells(s, &items, &cols, &rows);
+        for c in &mut cells {
+            // Um `subgrid` não tem colunas além das do pai.
+            c.col.0 = c.col.0.min(span - 1);
+            c.col.1 = c.col.1.min(span - c.col.0);
+        }
+        let edge = sub_edges(s, 0.0);
+        let inner = self.col_contribs(node, &items, &cells, &cols.tracks, false);
+        let bare = [0, span - 1].map(|at| Contrib {
+            at,
+            span: 1,
+            auto_min: 0.0,
+            min: 0.0,
+            max: 0.0,
+        });
+        for c in inner.into_iter().chain(bare) {
+            let first = if c.at == 0 { edge[0] } else { 0.0 };
+            let last = if c.at + c.span == span { edge[1] } else { 0.0 };
+            let more = first + last;
+            out.push(Contrib {
+                at: at + c.at,
+                span: c.span,
+                auto_min: c.auto_min + more,
+                min: c.min + more,
+                max: c.max + more,
+            });
+        }
     }
 
     /// (min-content, max-content) do conteúdo de um grid.
@@ -704,13 +744,14 @@ impl<'a> Lay<'a> {
         if let Some((sizes, gap)) = sub {
             // As trilhas do pai, descontando borda e padding deste elemento.
             let total: f32 = sizes.iter().sum::<f32>() + gap * (sizes.len() - 1) as f32;
-            let inset = ((total - w) / 2.0).max(0.0);
+            let edge = sub_edges(s, total);
             let last = sizes.len() - 1;
             cols.tracks = sizes
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    let cut = inset * (usize::from(i == 0) + usize::from(i == last)) as f32;
+                    let first = if i == 0 { edge[0] } else { 0.0 };
+                    let cut = first + if i == last { edge[1] } else { 0.0 };
                     let l = TrackSize::Len(Len::Px((v - cut).max(0.0)));
                     Track {
                         min: l,
@@ -987,10 +1028,29 @@ impl<'a> Lay<'a> {
     }
 }
 
-/// O item é um grid que usa as linhas do pai (`grid-template-rows: subgrid`)?
-fn spans_rows(it: &FItem) -> bool {
-    let sub = |s: &ComputedStyle| s.grid_rows.as_deref().is_some_and(|g| g.subgrid);
+/// O item é um grid que usa as linhas (`rows`) ou as colunas do pai
+/// (`grid-template-*: subgrid`)?
+fn spans(it: &FItem, rows: bool) -> bool {
+    let sub = |s: &ComputedStyle| {
+        let g = if rows { &s.grid_rows } else { &s.grid_cols };
+        g.as_deref().is_some_and(|g| g.subgrid)
+    };
     it.s.is_some_and(|s| s.display.is_grid() && sub(s))
+}
+
+fn spans_rows(it: &FItem) -> bool {
+    spans(it, true)
+}
+
+/// Margem, borda e padding de um `subgrid` na primeira e na última coluna;
+/// `cb` é a largura da área dele.
+fn sub_edges(s: &ComputedStyle, cb: f32) -> [f32; 2] {
+    let edge = |i: usize| s.margin[i].or_zero(cb) + s.border_width[i] + s.padding[i].or_zero(cb);
+    if s.inh().rtl {
+        [edge(RIGHT), edge(LEFT)]
+    } else {
+        [edge(LEFT), edge(RIGHT)]
+    }
 }
 
 fn auto_track(auto: Option<&rush_style::GridAuto>, rows: bool, k: usize) -> Track {
