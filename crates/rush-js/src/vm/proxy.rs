@@ -956,7 +956,7 @@ impl Runtime {
             }
             cur = self.heap.obj(c).proto();
         }
-        self.heap.obj_mut(o).set_proto(np);
+        self.heap.set_proto(o, np);
         self.heap.epoch = self.heap.epoch.wrapping_add(1);
         Ok(true)
     }

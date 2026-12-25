@@ -924,8 +924,8 @@ impl Runtime {
                     let p = pop!();
                     if let Value::Object(o) = top!() {
                         match p {
-                            Value::Object(po) => self.heap.obj_mut(o).set_proto(Some(po)),
-                            Value::Null => self.heap.obj_mut(o).set_proto(None),
+                            Value::Object(po) => self.heap.set_proto(o, Some(po)),
+                            Value::Null => self.heap.set_proto(o, None),
                             _ => {}
                         }
                     }
@@ -1489,7 +1489,7 @@ impl Runtime {
                         return Some(Value::Number(ob.elements().len() as f64));
                     }
                 }
-                None
+                self.memo_get(o, site)
             }
             Value::String(s) => {
                 if site.key == self.atoms.length {

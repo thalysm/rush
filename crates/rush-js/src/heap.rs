@@ -8,7 +8,7 @@
 //! globais, raízes do embutidor). A coleta só roda em pontos seguros, onde
 //! todo valor vivo está numa raiz.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -386,6 +386,93 @@ impl Env {
     pub(crate) fn values(&self) -> Vec<Value> {
         self.slots.iter().map(|p| p.get()).collect()
     }
+}
+
+/// Até tantas propriedades, percorrer a shape sai mais barato que lembrar.
+const SHORT_SHAPE: u32 = 4;
+const NO_SLOT: u16 = u16::MAX;
+
+/// Resposta guardada de uma busca numa shape (`shape` 0: vazia).
+#[derive(Clone, Copy, Default)]
+struct ShapeHit {
+    shape: u32,
+    key: u32,
+    slot: u16,
+    kind: u8,
+    attrs: u8,
+}
+
+/// Transição guardada (`to` 0: vazia).
+#[derive(Clone, Copy, Default)]
+struct AddHit {
+    shape: u32,
+    key: u32,
+    to: u32,
+    kind: u8,
+    attrs: u8,
+}
+
+/// O que a subida pelos protótipos achou (ver [`Heap::find_in_chain`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Chain {
+    /// Dono, lugar e atributos.
+    Found(ObjRef, PropLoc, u8),
+    Absent,
+    /// Há no caminho quem responda por conta própria (um Proxy).
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct ChainHit {
+    gen: u64,
+    proto: u32,
+    key: u32,
+    kind: u8,
+    found: Chain,
+}
+
+/// Buscas de propriedade já feitas, em tabelas de tamanho fixo (a mais nova
+/// toma o lugar). Valem até a próxima coleta.
+struct Memo {
+    shapes: Box<[Cell<ShapeHit>]>,
+    adds: Box<[AddHit]>,
+    chains: Box<[ChainHit]>,
+    /// Só valem as subidas desta geração.
+    gen: u64,
+}
+
+impl Default for Memo {
+    fn default() -> Self {
+        let none = ChainHit {
+            gen: 0,
+            proto: 0,
+            key: 0,
+            kind: 0,
+            found: Chain::Absent,
+        };
+        Memo {
+            shapes: vec![Cell::default(); 1024].into(),
+            adds: vec![AddHit::default(); 512].into(),
+            chains: vec![none; 1024].into(),
+            gen: 1,
+        }
+    }
+}
+
+impl Memo {
+    fn clear(&mut self) {
+        self.shapes.iter().for_each(|c| c.set(ShapeHit::default()));
+        self.adds.fill(AddHit::default());
+        self.gen += 1;
+    }
+}
+
+/// Lugar de (`a`, chave) numa tabela de `len` (potência de 2) entradas.
+#[inline]
+fn memo_slot(a: u32, key: u32, kind: u8, len: usize) -> usize {
+    let h = (a.wrapping_mul(0x9E37_79B1) ^ key.wrapping_add((kind as u32) << 30))
+        .wrapping_mul(0x85EB_CA6B);
+    (h >> 16) as usize & (len - 1)
 }
 
 pub(crate) struct Shape {
@@ -1238,7 +1325,9 @@ pub(crate) struct Ext {
 }
 
 // Bits altos de `Object::proto`: o resto é o índice do protótipo + 1.
-const PROTO_MASK: u32 = 0x0FFF_FFFF;
+const PROTO_MASK: u32 = 0x07FF_FFFF;
+/// Alguma resposta de [`Heap::find_in_chain`] passou por este objeto.
+const F_IN_CHAIN: u32 = 1 << 27;
 const F_NOT_EXTENSIBLE: u32 = 1 << 28;
 const F_FROZEN: u32 = 1 << 29;
 const F_SEALED: u32 = 1 << 30;
@@ -1246,6 +1335,18 @@ const F_SEALED: u32 = 1 << 30;
 const F_OLD_CLEAN: u32 = 1 << 31;
 /// Maior índice de objeto que cabe em `proto`.
 const MAX_OBJECTS: usize = PROTO_MASK as usize - 1;
+
+impl ObjKind {
+    /// Tem propriedades que não estão na shape, no dicionário nem nos
+    /// elementos.
+    #[inline]
+    pub(crate) fn answers_alone(&self) -> bool {
+        matches!(
+            self,
+            ObjKind::Proxy(_) | ObjKind::Namespace(_) | ObjKind::TypedArray(_)
+        )
+    }
+}
 
 /// Objeto de JS em 48 bytes: tipo, slots das propriedades nomeadas (o
 /// número usado vem da shape; o resto da caixa é folga), a caixa opcional
@@ -1305,7 +1406,8 @@ impl Object {
         self.proto & PROTO_MASK
     }
 
-    pub(crate) fn set_proto(&mut self, p: Option<ObjRef>) {
+    /// Só por [`Heap::set_proto`], que esquece as subidas guardadas.
+    fn set_proto(&mut self, p: Option<ObjRef>) {
         self.proto = (self.proto & !PROTO_MASK) | p.map_or(0, |p| p.0 + 1);
     }
 
@@ -1490,7 +1592,7 @@ impl Object {
 }
 
 /// Onde mora uma propriedade própria.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PropLoc {
     Slot(u32),
     Dict(u32),
@@ -1506,6 +1608,7 @@ pub(crate) struct Heap {
     pub(crate) envs: Arena<Env>,
     pub(crate) bigints: Arena<BigInt>,
     shapes: Arena<Shape>,
+    memo: Memo,
     /// Strings internadas por hash de conteúdo: uma entrada de 12 bytes por
     /// texto (sem `Vec` por balde). Colisões de hash, raras, vão para
     /// `intern_more`; ele só tem um hash se `intern` também tiver.
@@ -1568,6 +1671,7 @@ impl Heap {
             envs: Arena::default(),
             bigints: Arena::default(),
             shapes: Arena::default(),
+            memo: Memo::default(),
             intern: HashMap::default(),
             intern_more: HashMap::default(),
             debt: 0,
@@ -1925,6 +2029,31 @@ impl Heap {
     // --------------------------------------------------------------- shapes
 
     fn shape_lookup(&self, shape: u32, key: Key) -> Option<(u32, u8)> {
+        let last = self.shapes.get(shape);
+        if last.key == key {
+            return Some((last.len - 1, last.attrs));
+        }
+        if last.len <= SHORT_SHAPE {
+            return self.shape_walk(last.parent, key);
+        }
+        let (kind, k) = key.split();
+        let at = &self.memo.shapes[memo_slot(shape, k, kind, self.memo.shapes.len())];
+        let hit = at.get();
+        if hit.shape == shape && hit.key == k && hit.kind == kind {
+            return (hit.slot != NO_SLOT).then_some((hit.slot as u32, hit.attrs));
+        }
+        let r = self.shape_walk(last.parent, key);
+        at.set(ShapeHit {
+            shape,
+            key: k,
+            kind,
+            attrs: r.map_or(0, |r| r.1),
+            slot: r.map_or(NO_SLOT, |r| r.0 as u16),
+        });
+        r
+    }
+
+    fn shape_walk(&self, shape: u32, key: Key) -> Option<(u32, u8)> {
         let mut s = shape;
         while s != 0 {
             let sh = self.shapes.get(s);
@@ -1937,15 +2066,32 @@ impl Heap {
     }
 
     fn shape_add(&mut self, shape: u32, key: Key, attrs: u8) -> u32 {
-        if let Some(&(_, _, t)) = self
-            .shapes
-            .get(shape)
-            .transitions
-            .iter()
-            .find(|(k, a, _)| *k == key && *a == attrs)
-        {
-            return t;
+        // A shape vazia chega a ter milhares de filhas: uma por primeira
+        // propriedade.
+        let (kind, k) = key.split();
+        let at = memo_slot(shape, k, kind, self.memo.adds.len());
+        let many = self.shapes.get(shape).transitions.len() > SHORT_SHAPE as usize;
+        if many {
+            let hit = self.memo.adds[at];
+            if (hit.shape, hit.key, hit.kind, hit.attrs) == (shape, k, kind, attrs) && hit.to != 0 {
+                return hit.to;
+            }
         }
+        let known = self.shape_child(shape, key, attrs);
+        let to = known.unwrap_or_else(|| self.shape_new(shape, key, attrs));
+        if many {
+            self.memo.adds[at] = AddHit {
+                shape,
+                key: k,
+                to,
+                kind,
+                attrs,
+            };
+        }
+        to
+    }
+
+    fn shape_new(&mut self, shape: u32, key: Key, attrs: u8) -> u32 {
         let len = self.shapes.get(shape).len + 1;
         let t = self.shapes.alloc(Shape {
             parent: shape,
@@ -2030,6 +2176,74 @@ impl Heap {
             .map(|(slot, a)| (PropLoc::Slot(slot), a))
     }
 
+    /// Procura `key` de `p` para cima. As respostas ficam guardadas até um
+    /// dos objetos percorridos mudar de forma ou de protótipo: numa
+    /// hierarquia de classes, a mesma subida se repete a cada chamada de
+    /// método. `length` é virtual em alguns objetos, e índices também.
+    pub(crate) fn find_in_chain(&mut self, p: ObjRef, key: Key, length: Key) -> Chain {
+        if let Some(c) = self.peek_chain(p, key) {
+            return c;
+        }
+        if matches!(key, Key::Index(_)) || key == length {
+            return Chain::Unknown;
+        }
+        let mut cur = p;
+        let found = loop {
+            let ob = self.obj(cur);
+            if ob.kind.answers_alone() {
+                return Chain::Unknown;
+            }
+            if let Some((loc, attrs)) = self.find_own(cur, key) {
+                break Chain::Found(cur, loc, attrs);
+            }
+            match ob.proto() {
+                Some(n) => cur = n,
+                None => break Chain::Absent,
+            }
+        };
+        let last = cur;
+        let mut cur = Some(p);
+        while let Some(c) = cur {
+            let ob = self.objects.get_mut(c.0);
+            ob.proto |= F_IN_CHAIN;
+            cur = ob.proto().filter(|_| c != last);
+        }
+        let (kind, k) = key.split();
+        let at = memo_slot(p.0, k, kind, self.memo.chains.len());
+        self.memo.chains[at] = ChainHit {
+            gen: self.memo.gen,
+            proto: p.0,
+            key: k,
+            kind,
+            found,
+        };
+        found
+    }
+
+    /// A resposta guardada de [`Heap::find_in_chain`].
+    #[inline]
+    pub(crate) fn peek_chain(&self, p: ObjRef, key: Key) -> Option<Chain> {
+        let (kind, k) = key.split();
+        let hit = &self.memo.chains[memo_slot(p.0, k, kind, self.memo.chains.len())];
+        let same = hit.gen == self.memo.gen && hit.proto == p.0 && hit.key == k;
+        (same && hit.kind == kind).then_some(hit.found)
+    }
+
+    /// A forma de `o` vai mudar: esquece as subidas que passaram por ele.
+    #[inline]
+    fn chain_changed(&mut self, o: ObjRef) {
+        let ob = self.objects.get_mut(o.0);
+        if ob.proto & F_IN_CHAIN != 0 {
+            ob.proto &= !F_IN_CHAIN;
+            self.memo.gen += 1;
+        }
+    }
+
+    pub(crate) fn set_proto(&mut self, o: ObjRef, p: Option<ObjRef>) {
+        self.chain_changed(o);
+        self.obj_mut(o).set_proto(p);
+    }
+
     #[inline]
     pub(crate) fn read_loc(&self, o: ObjRef, loc: PropLoc) -> Value {
         let ob = self.obj(o);
@@ -2069,6 +2283,7 @@ impl Heap {
                 ob.elements_mut().resize(i as usize + 1, Value::Empty);
             }
         }
+        self.chain_changed(o);
         let shape = self.obj(o).shape;
         if shape != DICT_SHAPE && self.shapes.get(shape).len >= MAX_SHAPE_PROPS {
             self.make_dict(o);
@@ -2096,6 +2311,7 @@ impl Heap {
     /// novo. Quem chama garante que `from` é a shape atual do objeto.
     #[inline]
     pub(crate) fn add_prop_transition(&mut self, o: ObjRef, to: u32, v: Value) {
+        self.chain_changed(o);
         let n = self.shapes.get(to).len as usize;
         let ob = self.obj_mut(o);
         ob.shape = to;
@@ -2105,8 +2321,7 @@ impl Heap {
     }
 
     /// Shape filha (`from` + chave com atributos), se já existir.
-    #[allow(dead_code)]
-    pub(crate) fn shape_child(&self, from: u32, key: Key, attrs: u8) -> Option<u32> {
+    fn shape_child(&self, from: u32, key: Key, attrs: u8) -> Option<u32> {
         if from == DICT_SHAPE {
             return None;
         }
@@ -2157,6 +2372,7 @@ impl Heap {
         if shape == DICT_SHAPE {
             return;
         }
+        self.chain_changed(o);
         let props = self.shape_props(shape);
         let ob = self.obj_mut(o);
         let slots = std::mem::take(&mut ob.slots);
@@ -2180,6 +2396,7 @@ impl Heap {
             self.add_prop(o, key, v, attrs);
             return;
         }
+        self.chain_changed(o);
         self.make_dict(o);
         if let Some(d) = self.obj_mut(o).dict_mut() {
             if let Some(i) = d.find(key) {
@@ -2205,6 +2422,7 @@ impl Heap {
                 true
             }
             Some(_) => {
+                self.chain_changed(o);
                 self.make_dict(o);
                 self.obj_mut(o).dict_mut().is_some_and(|d| d.remove(key))
             }
@@ -2286,6 +2504,8 @@ impl Heap {
         lazy: bool,
     ) -> Vec<ObjRef> {
         let t0 = std::time::Instant::now();
+        // Os números das células mortas (textos, shapes, objetos) são reusados.
+        self.memo.clear();
         self.objects.finish_pending();
         self.envs.finish_pending();
         if full {

@@ -1835,6 +1835,8 @@ impl App {
             | ToBrowser::WsSend { .. }
             | ToBrowser::WsClose { .. }
             | ToBrowser::GetCookie { .. }
+            | ToBrowser::GetCode { .. }
+            | ToBrowser::PutCode { .. }
             | ToBrowser::SetCookie { .. }
             | ToBrowser::GetStorage { .. }
             | ToBrowser::SetStorage { .. }

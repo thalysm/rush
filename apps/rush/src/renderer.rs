@@ -100,6 +100,7 @@ enum Reply {
     Fetch(Result<FetchResponse, String>),
     Cookie(Option<String>),
     Dialog(rush_ipc::DialogAnswer),
+    Code(Option<Vec<u8>>),
 }
 
 enum StreamEv {
@@ -163,7 +164,7 @@ impl SocketHandle for IpcSocketHandle {
 pub struct IpcLoader {
     out: Arc<Out>,
     next: AtomicU32,
-    nav: AtomicU64,
+    nav: Arc<AtomicU64>,
     waiting: Mutex<HashMap<u32, (u64, mpsc::Sender<Reply>)>>,
     streams: Arc<Mutex<StreamMap>>,
     sockets: Mutex<HashMap<u32, WsCb>>,
@@ -171,6 +172,7 @@ pub struct IpcLoader {
     doc: Mutex<Option<Resource>>,
     /// Pedidos terminados, para o `performance` da página.
     timings: Mutex<Vec<FetchTiming>>,
+    code: code::Builder,
     closed: AtomicBool,
 }
 
@@ -185,12 +187,13 @@ impl IpcLoader {
         Arc::new(IpcLoader {
             out,
             next: AtomicU32::new(1),
-            nav: AtomicU64::new(0),
+            nav: Arc::default(),
             waiting: Mutex::new(HashMap::new()),
             streams: Arc::default(),
             sockets: Mutex::new(HashMap::new()),
             doc: Mutex::new(None),
             timings: Mutex::default(),
+            code: Default::default(),
             closed: AtomicBool::new(false),
         })
     }
@@ -373,6 +376,18 @@ impl ResourceLoader for IpcLoader {
             Some(Reply::Cookie(c)) => c,
             _ => None,
         }
+    }
+
+    fn compiled(&self, key: &str) -> Option<Vec<u8>> {
+        let key = key.to_string();
+        match self.call(|id| ToBrowser::GetCode { id, key }) {
+            Some(Reply::Code(c)) => c,
+            _ => None,
+        }
+    }
+
+    fn compile_later(&self, key: &str, src: &str) {
+        self.code.add(&self.out, &self.nav, key, src);
     }
 
     fn set_document_cookie(&self, url: &str, cookie: &str) -> bool {
@@ -585,6 +600,7 @@ impl Surface {
 mod anim;
 mod autofill;
 mod breathe;
+mod code;
 mod ctxmenu;
 mod debug;
 mod devtools;
@@ -1128,6 +1144,9 @@ fn spawn_reader(
                 match ToRenderer::decode(&b) {
                     Ok(ToRenderer::FetchDone { id, result }) => {
                         loader.complete(id, Reply::Fetch(result))
+                    }
+                    Ok(ToRenderer::CodeValue { id, code }) => {
+                        loader.complete(id, Reply::Code(code))
                     }
                     Ok(ToRenderer::CookieValue { id, value }) => {
                         loader.complete(id, Reply::Cookie(value))
@@ -2011,6 +2030,7 @@ impl Renderer {
             ToRenderer::Device(d) => self.set_device(d),
             // Respondidos na thread leitora.
             ToRenderer::FetchDone { .. }
+            | ToRenderer::CodeValue { .. }
             | ToRenderer::CookieValue { .. }
             | ToRenderer::DialogDone(_)
             | ToRenderer::StorageData { .. }

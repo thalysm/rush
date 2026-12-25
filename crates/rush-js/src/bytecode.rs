@@ -5,10 +5,11 @@
 //! (strings, números, funções, sítios de propriedade com cache inline).
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast;
-use crate::lexer::Atom;
+use crate::lexer::{Atom, FastBuild};
 use crate::value::{Key, StrRef};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -573,6 +574,23 @@ pub(crate) struct StaticScope {
     pub(crate) parent: Option<Rc<StaticScope>>,
     /// Ambiente de `with` (o slot 0 guarda o objeto; nomes são dinâmicos).
     pub(crate) is_with: bool,
+    /// Posição de cada nome, montada na primeira busca: um pacote tem
+    /// milhares no escopo de fora, e cada função interna procura neles.
+    pub(crate) index: OnceCell<HashMap<Atom, u32, FastBuild>>,
+}
+
+impl StaticScope {
+    pub(crate) fn find(&self, name: &str) -> Option<&StaticBinding> {
+        if self.names.len() <= 8 {
+            return self.names.iter().find(|b| &*b.name == name);
+        }
+        let index = self.index.get_or_init(|| {
+            let at = self.names.iter().enumerate();
+            // De trás para a frente: vale o primeiro de um nome repetido.
+            at.rev().map(|(i, b)| (b.name.clone(), i as u32)).collect()
+        });
+        index.get(name).map(|&i| &self.names[i as usize])
+    }
 }
 
 /// Função ainda não necessariamente compilada.
@@ -588,18 +606,34 @@ pub(crate) struct FuncInfo {
     pub(crate) name_str: Cell<Option<StrRef>>,
     pub(crate) code: RefCell<Option<Rc<Code>>>,
     /// Bytecode que veio pronto no executável, lido na primeira chamada.
-    pub(crate) ready: Cell<Option<Ready>>,
+    pub(crate) ready: Option<Ready>,
     /// `length` da função: parâmetros antes do primeiro com padrão.
     pub(crate) length: u32,
     /// Intervalo do fonte para `toString` (classes usam o da classe).
     pub(crate) src_range: (u32, u32),
 }
 
-/// Onde está o código de uma função num bytecode embutido.
-#[derive(Clone, Copy)]
+/// Onde está o código de uma função num bytecode já pronto.
 pub(crate) struct Ready {
-    pub(crate) bytes: &'static [u8],
+    pub(crate) blob: Blob,
     pub(crate) at: usize,
+}
+
+/// Bytecode pronto: do executável ou guardado de outra visita.
+#[derive(Clone)]
+pub(crate) enum Blob {
+    Static(&'static [u8]),
+    Shared(Rc<Vec<u8>>),
+}
+
+impl std::ops::Deref for Blob {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Blob::Static(b) => b,
+            Blob::Shared(b) => b,
+        }
+    }
 }
 
 pub(crate) const CMP_LT: u8 = 0;
@@ -629,6 +663,28 @@ pub(crate) fn cmp_code(op: Op) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_names_are_found_by_the_first_one() {
+        for n in [3, 8, 9, 500] {
+            let name = |i: u32| Atom::from(format!("v{}", i % (n - 1)));
+            let names = (0..n).map(|i| StaticBinding {
+                name: name(i),
+                slot: i,
+                kind: BindKind::Let,
+            });
+            let s = StaticScope {
+                names: names.collect(),
+                parent: None,
+                is_with: false,
+                index: OnceCell::new(),
+            };
+            for i in 0..n - 1 {
+                assert_eq!(s.find(&name(i)).map(|b| b.slot), Some(i), "{n}");
+            }
+            assert!(s.find("w").is_none());
+        }
+    }
 
     #[test]
     fn instrucao_cabe_em_8_bytes() {

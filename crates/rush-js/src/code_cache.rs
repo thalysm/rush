@@ -1,109 +1,111 @@
-//! Cache de bytecode em disco (estilo V8 Code Cache).
+//! Código compilado pronto para usar (como o Code Cache do V8).
 //!
-//! Serializa `Code` (e todas as suas funções internas compiladas) num formato
-//! binário compacto `RUSHBC03`, indexado por um hash de 128 bits do código-fonte.
-//! Em carregamentos seguintes (incluindo `prelude.js`, `extras.js`, `streams.js`
-//! e scripts de sites), o bytecode volta direto do disco sem lexer, parser nem
-//! compilador.
+//! Serializa `Code`, com todas as funções internas, num formato binário
+//! compacto. O do prelúdio vai embutido no executável; o dos scripts da
+//! página, quem usa o motor guarda ([`CodeStore`]), pelo hash do texto. Numa
+//! visita seguinte ele volta sem lexer, parser nem compilador, e cada função
+//! só é lida quando é chamada.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::ast::FnFlags;
 use crate::bytecode::{
-    Code, FuncInfo, GlobalDecls, Op, PropSite, Ready, RegExpLit, ScriptInfo, WithRef,
+    Blob, Code, FuncInfo, GlobalDecls, Op, PropSite, Ready, RegExpLit, ScriptInfo, WithRef,
 };
 use crate::heap::Heap;
 use crate::string::JsString;
 use crate::value::{Key, StrRef};
 
 const MAGIC: &[u8; 8] = b"RUSHBC03";
-const MIN_CACHE_BYTES: usize = 16_384;
-const MAX_CACHED_FUNCS: usize = 8_192;
+/// Menor script que vale guardar: compilar menos que isto sai mais barato que
+/// perguntar.
+const MIN_STORED: usize = 32 << 10;
 
-/// Diretório do cache em disco (`None` se `RUSH_CODE_CACHE=0`).
-fn cache_dir() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("RUSH_CODE_CACHE") {
-        if v == "0" {
-            return None;
-        }
-        if !v.is_empty() {
-            return Some(PathBuf::from(v));
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return Some(PathBuf::from(local).join("rush").join("code-cache"));
-    }
-    Some(std::env::temp_dir().join("rush-code-cache"))
+/// Onde quem usa o motor guarda o código pronto dos scripts da página.
+pub trait CodeStore {
+    /// O que [`build_code`] fez para `key`. Vazio: esse script não se guarda.
+    fn get(&self, key: &str) -> Option<Vec<u8>>;
+    /// Não havia nada em `key`, o texto `src`. [`build_code`] prepara o código
+    /// em qualquer thread.
+    fn missing(&self, key: &str, src: &str);
 }
 
-/// Hash de 128 bits (dois FNV-1a com sementes distintas) do fonte.
-fn content_hash(src: &[u8]) -> (u64, u64) {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
-    for &b in src {
-        h1 ^= b as u64;
-        h1 = h1.wrapping_mul(0x0100_0000_01b3);
-        h2 = h2
-            .wrapping_add(b as u64)
-            .wrapping_mul(0x517c_c1b7_2722_0a95);
-        h2 ^= h2 >> 32;
+/// O código de `src` com todas as funções, para um [`CodeStore`]. Vazio se o
+/// script não se guarda (tem erro de sintaxe ou `eval` direto).
+pub fn build_code(src: &str) -> Vec<u8> {
+    let build = || {
+        let mut heap = Heap::new();
+        let prog = crate::parser::parse_script(src).ok()?;
+        let script = Rc::new(ScriptInfo::new("", Rc::from(src)));
+        let code = crate::compiler::compile_program(&mut heap, &prog, script).ok()?;
+        drop(prog);
+        blob_of(&mut heap, &code)
+    };
+    let mut blob = build().unwrap_or_default();
+    if !blob.is_empty() {
+        let d = digest(&blob);
+        blob.extend_from_slice(&d.0.to_le_bytes());
     }
-    (h1, h2)
+    blob
 }
 
-fn cache_path(src: &str) -> Option<PathBuf> {
-    if src.len() < MIN_CACHE_BYTES {
+/// A chave de `src` num [`CodeStore`]. `None`: pequeno demais.
+pub(crate) fn store_key(src: &str) -> Option<String> {
+    if src.len() < MIN_STORED {
         return None;
     }
-    let dir = cache_dir()?;
-    let (h1, h2) = content_hash(src.as_bytes());
-    Some(dir.join(format!("{h1:016x}{h2:016x}-{}.rbc", src.len())))
+    let (a, b) = digest(src.as_bytes());
+    let magic = String::from_utf8_lossy(MAGIC);
+    Some(format!("{magic}-{a:016x}{b:016x}-{}", src.len()))
 }
 
-/// Tenta carregar o `Code` pré-compilado do disco.
-pub(crate) fn load(heap: &mut Heap, src: &str, filename: &str) -> Option<Rc<Code>> {
-    let path = cache_path(src)?;
-    let bytes = std::fs::read(&path).ok()?;
-    let script = Rc::new(ScriptInfo::new(filename, Rc::from(src)));
-    decode_blob(&bytes, heap, script)
+/// Lê o que [`build_code`] fez. `None` se veio estragado.
+pub(crate) fn decode_stored(
+    mut blob: Vec<u8>,
+    heap: &mut Heap,
+    script: Rc<ScriptInfo>,
+) -> Option<Rc<Code>> {
+    let body = blob.len().checked_sub(8)?;
+    let sum = u64::from_le_bytes(blob[body..].try_into().ok()?);
+    blob.truncate(body);
+    if digest(&blob).0 != sum {
+        return None;
+    }
+    decode_later(Blob::Shared(Rc::new(blob)), heap, script)
 }
 
-/// Salva o `Code` no disco (compilando as funções internas para que o reload
-/// não precise mais de AST). Falhas de E/S são ignoradas silenciosamente.
-pub(crate) fn save(heap: &mut Heap, src: &str, code: &Code) {
-    let Some(path) = cache_path(src) else {
-        return;
+/// Resumo de 128 bits, 8 bytes por vez (são megabytes de script).
+fn digest(data: &[u8]) -> (u64, u64) {
+    const K: [u64; 2] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f];
+    let (mut a, mut b) = (K[0], K[1] ^ data.len() as u64);
+    let mut word = |w: u64| {
+        a = (a ^ w).wrapping_mul(K[1]).rotate_left(29);
+        b = (b.rotate_left(23).wrapping_add(w) ^ a).wrapping_mul(K[0]);
     };
-    if path.exists() {
-        return;
+    let mut it = data.chunks_exact(8);
+    for c in &mut it {
+        word(u64::from_le_bytes([
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+        ]));
     }
-    let mut count = 0usize;
-    if !can_cache_and_compile(heap, code, &mut count) {
-        return;
-    }
-    let Some(bytes) = encode_blob(heap, code) else {
-        return;
+    let mut last = [0u8; 8];
+    last[..it.remainder().len()].copy_from_slice(it.remainder());
+    word(u64::from_le_bytes(last));
+    word(0);
+    let end = |mut x: u64| {
+        x = (x ^ x >> 33).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x = (x ^ x >> 33).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ x >> 33
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("rbc.tmp");
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    (end(a), end(b ^ a))
 }
 
-fn can_cache_and_compile(heap: &mut Heap, code: &Code, count: &mut usize) -> bool {
+fn compile_all(heap: &mut Heap, code: &Code) -> bool {
     if !code.evals.is_empty() || !code.debug.is_empty() || code.module.is_some() {
         return false;
     }
     for fi in &code.funcs {
-        *count += 1;
-        if *count > MAX_CACHED_FUNCS {
-            return false;
-        }
         let existing = fi.code.borrow().clone();
         let compiled = match existing {
             Some(c) => c,
@@ -116,7 +118,7 @@ fn can_cache_and_compile(heap: &mut Heap, code: &Code, count: &mut usize) -> boo
                 c
             }
         };
-        if !can_cache_and_compile(heap, &compiled, count) {
+        if !compile_all(heap, &compiled) {
             return false;
         }
     }
@@ -432,24 +434,10 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(crate) fn decode_blob(
-    bytes: &[u8],
-    heap: &mut Heap,
-    script: Rc<ScriptInfo>,
-) -> Option<Rc<Code>> {
-    let mut r = Reader::new(bytes)?;
-    let code = decode_code(&mut r, heap, script, None)?;
-    if r.pos != bytes.len() {
-        return None;
-    }
-    Some(code)
-}
-
 /// Compila `src` por inteiro num bytecode para embutir no executável
 /// ([`crate::Runtime::eval_ready`]).
 pub(crate) fn blob_of(heap: &mut Heap, code: &Code) -> Option<Vec<u8>> {
-    let mut count = 0usize;
-    if !can_cache_and_compile(heap, code, &mut count) {
+    if !compile_all(heap, code) {
         return None;
     }
     encode_blob(heap, code)
@@ -462,26 +450,28 @@ pub(crate) fn decode_ready(
     heap: &mut Heap,
     script: Rc<ScriptInfo>,
 ) -> Option<Rc<Code>> {
-    let mut r = Reader::new(bytes)?;
-    decode_code(&mut r, heap, script, Some(bytes))
+    decode_later(Blob::Static(bytes), heap, script)
 }
 
-/// O código de uma função que [`decode_ready`] deixou para depois.
-pub(crate) fn decode_at(f: Ready, heap: &mut Heap, script: Rc<ScriptInfo>) -> Option<Rc<Code>> {
+fn decode_later(blob: Blob, heap: &mut Heap, script: Rc<ScriptInfo>) -> Option<Rc<Code>> {
+    decode_code(&mut Reader::new(&blob)?, heap, script, Some(&blob))
+}
+
+/// O código de uma função que ficou para depois.
+pub(crate) fn decode_at(f: &Ready, heap: &mut Heap, script: Rc<ScriptInfo>) -> Option<Rc<Code>> {
     let mut r = Reader {
-        b: f.bytes,
+        b: &f.blob,
         pos: f.at,
     };
-    decode_code(&mut r, heap, script, Some(f.bytes))
+    decode_code(&mut r, heap, script, Some(&f.blob))
 }
 
-/// `later`: o bytecode vive para sempre, e as funções internas são lidas só
-/// na primeira chamada.
+/// `later`: de onde `r` lê; as funções internas ficam para a primeira chamada.
 fn decode_code(
     r: &mut Reader<'_>,
     heap: &mut Heap,
     script: Rc<ScriptInfo>,
-    later: Option<&'static [u8]>,
+    later: Option<&Blob>,
 ) -> Option<Rc<Code>> {
     let n_ops = r.u32()? as usize;
     let mut ops = Vec::with_capacity(n_ops);
@@ -594,8 +584,11 @@ fn decode_code(
         let s0 = r.u32()?;
         let s1 = r.u32()?;
         let len = r.u32()? as usize;
-        let ready = later.map(|bytes| Ready { bytes, at: r.pos });
-        let sub = match ready {
+        let ready = later.map(|b| Ready {
+            blob: b.clone(),
+            at: r.pos,
+        });
+        let sub = match later {
             Some(_) => {
                 r.pos = r.pos.checked_add(len)?;
                 None
@@ -610,7 +603,7 @@ fn decode_code(
             name: fname,
             name_str: Cell::new(None),
             code: RefCell::new(sub),
-            ready: Cell::new(ready),
+            ready,
             length,
             src_range: (s0, s1),
         }));
@@ -1187,6 +1180,85 @@ mod tests {
     use crate::vm::Runtime;
     use crate::Value;
 
+    /// Um depósito em memória que prepara na hora e conta as perguntas.
+    #[derive(Default)]
+    struct Shelf {
+        kept: RefCell<std::collections::HashMap<String, Vec<u8>>>,
+        misses: Cell<u32>,
+    }
+
+    impl CodeStore for Shelf {
+        fn get(&self, key: &str) -> Option<Vec<u8>> {
+            self.kept.borrow().get(key).cloned()
+        }
+        fn missing(&self, key: &str, src: &str) {
+            self.misses.set(self.misses.get() + 1);
+            let code = build_code(src);
+            self.kept.borrow_mut().insert(key.into(), code);
+        }
+    }
+
+    #[test]
+    fn page_scripts_come_back_compiled() {
+        let filler = "// enche ".repeat(5000);
+        let good = format!(
+            "{filler}\nvar f = (function () {{ let n = 0; class A {{ m() {{ return ++n }} }} \
+             const a = new A; return () => [a.m(), 'é', f.toString().length, 1.5].join() }})(); f()"
+        );
+        let shelf = Rc::new(Shelf::default());
+        let run = |src: &str| {
+            let mut rt = Runtime::new();
+            rt.set_code_store(Some(shelf.clone()));
+            let r = rt.eval_script(src, "https://a.test/x.js");
+            let out = r.map(|v| rt.display(v)).map_err(|e| e.to_string());
+            rt.gc();
+            (
+                out,
+                rt.eval_script("f()", "b.js").map(|v| rt.display(v)).ok(),
+            )
+        };
+        let first = run(&good);
+        assert!(first.0.is_ok() && first.1.is_some(), "{first:?}");
+        assert_eq!(run(&good), first);
+        assert_eq!(shelf.misses.get(), 1, "a segunda vez já estava pronta");
+        // Um byte trocado em qualquer lugar: volta ao texto.
+        for v in shelf.kept.borrow_mut().values_mut() {
+            let i = v.len() / 2;
+            v[i] ^= 1;
+        }
+        assert_eq!(run(&good), first);
+        assert_eq!(shelf.misses.get(), 2);
+        // `eval` direto e erro de sintaxe não se guardam nem insistem.
+        for src in ["eval('var f = () => 7'); f()", "let ="] {
+            let n = shelf.misses.get();
+            let src = format!("{filler}\n{src}");
+            let first = run(&src);
+            assert_eq!(run(&src), first);
+            assert!(shelf.misses.get() <= n + 1, "{src:?}");
+        }
+        // Os pequenos nem perguntam.
+        let n = shelf.misses.get();
+        assert!(run("var f = () => 1; f()").0.is_ok());
+        assert_eq!(shelf.misses.get(), n);
+    }
+
+    #[test]
+    fn the_digest_sees_every_byte() {
+        let base: Vec<u8> = (0..100).collect();
+        let mut seen = std::collections::HashSet::new();
+        for n in 0..100 {
+            assert!(seen.insert(digest(&base[..n])));
+        }
+        for i in 0..100 {
+            for bit in 0..8 {
+                let mut b = base.clone();
+                b[i] ^= 1 << bit;
+                assert!(seen.insert(digest(&b)));
+            }
+        }
+        assert!(seen.insert(digest(&[0; 8])) && seen.insert(digest(&[0; 9])));
+    }
+
     #[test]
     fn bytecode_cache_roundtrip_runs_identically() {
         let mut rt = Runtime::new();
@@ -1195,13 +1267,14 @@ mod tests {
                    for (var i = 1; i <= 10; i++) total = add(total, i);\n\
                    total;";
         let code = rt.compile_script(src, "test.js").unwrap();
-        let mut count = 0;
-        assert!(can_cache_and_compile(&mut rt.heap, &code, &mut count));
+        assert!(compile_all(&mut rt.heap, &code));
         let blob = encode_blob(&rt.heap, &code).expect("encode");
 
         let mut rt2 = Runtime::new();
         let script = Rc::new(ScriptInfo::new("test.js", Rc::from(src)));
-        let decoded = decode_blob(&blob, &mut rt2.heap, script).expect("decode");
+        let mut r = Reader::new(&blob).expect("cabeçalho");
+        let decoded = decode_code(&mut r, &mut rt2.heap, script, None).expect("decode");
+        assert_eq!(r.pos, blob.len());
         let val = rt2.run_code(decoded).unwrap();
         assert_eq!(val.as_number(), Some(55.0));
     }

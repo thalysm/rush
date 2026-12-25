@@ -464,6 +464,7 @@ pub struct Runtime {
     /// Depurador (só com ele ligado) e os scripts da página.
     pub(crate) debugger: Option<Box<debug::Debugger>>,
     pub(crate) scripts: debug::Scripts,
+    code_store: Option<Rc<dyn crate::CodeStore>>,
 }
 
 impl Default for Runtime {
@@ -583,6 +584,7 @@ impl Runtime {
             default_locale: "en-US".into(),
             debugger: None,
             scripts: debug::Scripts::default(),
+            code_store: None,
         };
         crate::builtins::setup(&mut rt);
         rt.gc_stress_from_env();
@@ -599,6 +601,11 @@ impl Runtime {
         let r = self.run_code(code);
         let r = self.finish_outer(r);
         r.map_err(|e| self.to_js_error(e))
+    }
+
+    /// Onde procurar e deixar o código pronto dos scripts.
+    pub fn set_code_store(&mut self, store: Option<Rc<dyn crate::CodeStore>>) {
+        self.code_store = store;
     }
 
     /// O bytecode de `src`, com todas as funções, para embutir no executável
@@ -651,11 +658,16 @@ impl Runtime {
 
     pub(crate) fn compile_script(&mut self, src: &str, filename: &str) -> JsResult<Rc<Code>> {
         let t0 = std::time::Instant::now();
-        let cached = match self.debugger {
-            // O depurador precisa do código com os pontos de parada.
-            Some(_) => None,
-            None => crate::code_cache::load(&mut self.heap, src, filename),
-        };
+        // O depurador precisa do código com os pontos de parada.
+        let store = self.code_store.clone().filter(|_| self.debugger.is_none());
+        let store = store.and_then(|s| Some((s, crate::code_cache::store_key(src)?)));
+        let stored = store.as_ref().and_then(|(s, key)| s.get(key));
+        // Vazio: esse script não se guarda.
+        let store = store.filter(|_| !stored.as_ref().is_some_and(Vec::is_empty));
+        let cached = stored.and_then(|blob| {
+            let script = Rc::new(ScriptInfo::new(filename, Rc::from(src)));
+            crate::code_cache::decode_stored(blob, &mut self.heap, script)
+        });
         if let Some(cached) = cached {
             self.debug_register(&cached.script);
             crate::perf::update(|p| {
@@ -684,8 +696,8 @@ impl Runtime {
         crate::perf::update(|p| p.compile_us += crate::perf::us(t0));
         match compiled {
             Ok(c) => {
-                if !script.debug.get() {
-                    crate::code_cache::save(&mut self.heap, src, &c);
+                if let Some((s, key)) = store {
+                    s.missing(&key, src);
                 }
                 Ok(c)
             }

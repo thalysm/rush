@@ -2,9 +2,9 @@
 //! getters/setters, atributos e propriedades "virtuais" (`length` de array,
 //! índices de string, `prototype` criado sob demanda).
 
-use crate::bytecode::Ic;
+use crate::bytecode::{Ic, PropSite};
 use crate::heap::{
-    Accessor, ObjKind, Object, PropLoc, ACCESSOR, CONFIGURABLE, DEFAULT_ATTRS, DICT_SHAPE,
+    Accessor, Chain, ObjKind, Object, PropLoc, ACCESSOR, CONFIGURABLE, DEFAULT_ATTRS, DICT_SHAPE,
     ENUMERABLE, HIDDEN, WRITABLE,
 };
 use crate::string::JsString;
@@ -304,9 +304,20 @@ impl Runtime {
             } else if let Some(v) = self.host_index(cur, key) {
                 return Ok(v);
             }
-            match self.heap.obj(cur).proto() {
-                Some(p) => cur = p,
-                None => return Ok(Value::Undefined),
+            let Some(p) = self.heap.obj(cur).proto() else {
+                return Ok(Value::Undefined);
+            };
+            match self.heap.find_in_chain(p, key, self.atoms.length) {
+                Chain::Found(holder, loc, attrs) => {
+                    let v = self.slot_value(holder, loc);
+                    if attrs & ACCESSOR != 0 {
+                        let (g, _) = self.accessor_pair(v);
+                        return self.call_getter(g, receiver);
+                    }
+                    return Ok(v);
+                }
+                Chain::Absent => return Ok(Value::Undefined),
+                Chain::Unknown => cur = p,
             }
         }
     }
@@ -457,6 +468,56 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// Um dado (não um getter) achado sem chamar ninguém, por buscas já
+    /// feitas: serve aos sítios que veem muitas formas e às hierarquias
+    /// fundas, que o cache do sítio não alcança.
+    pub(crate) fn memo_get(&self, o: ObjRef, site: &PropSite) -> Option<Value> {
+        let key = site.key;
+        let ob = self.heap.obj(o);
+        if matches!(key, Key::Index(_)) || key == self.atoms.length || ob.kind.answers_alone() {
+            return None;
+        }
+        let epoch = self.heap.epoch;
+        let entry = |shape, loc, holder: Option<ObjRef>| {
+            let (slot, dict) = match loc {
+                PropLoc::Slot(s) => (s, false),
+                PropLoc::Dict(i) => (i, true),
+                PropLoc::Elem(_) => return,
+            };
+            let of = |h: ObjRef| self.heap.obj(h).shape;
+            site.ic.set(Ic {
+                shape,
+                slot,
+                holder: holder.map_or(u32::MAX, |h| h.0),
+                holder_shape: match (holder, dict) {
+                    (None, _) => 0,
+                    (Some(_), true) => DICT_SHAPE,
+                    (Some(h), false) => of(h),
+                },
+                epoch,
+            });
+        };
+        let (holder, loc, attrs) = match self.heap.find_own(o, key) {
+            Some((loc, attrs)) => (o, loc, attrs),
+            None => match self.heap.peek_chain(ob.proto()?, key)? {
+                Chain::Found(h, loc, attrs) => (h, loc, attrs),
+                Chain::Absent => return Some(Value::Undefined),
+                Chain::Unknown => return None,
+            },
+        };
+        let v = self.heap.read_loc(holder, loc);
+        // Vazio: o `prototype` de uma função que ninguém leu ainda.
+        if attrs & ACCESSOR != 0 || v.is_empty() {
+            return None;
+        }
+        if holder == o {
+            entry(ob.shape, loc, None);
+        } else if ob.proto() == Some(holder) && ob.shape != DICT_SHAPE {
+            entry(ob.shape, loc, Some(holder));
+        }
+        Some(v)
     }
 
     /// Tenta o cache inline; `None` = falha (caminho lento).
@@ -672,9 +733,27 @@ impl Runtime {
                 }
                 break;
             }
-            match self.heap.obj(cur).proto() {
-                Some(p) => cur = p,
-                None => break,
+            let Some(p) = self.heap.obj(cur).proto() else {
+                break;
+            };
+            match self.heap.find_in_chain(p, key, self.atoms.length) {
+                Chain::Found(holder, loc, attrs) => {
+                    if attrs & ACCESSOR != 0 {
+                        let acc = self.heap.read_loc(holder, loc);
+                        let (_, s) = self.accessor_pair(acc);
+                        if s.is_undefined() {
+                            return Ok(false);
+                        }
+                        self.call_function(s, receiver, &[v])?;
+                        return Ok(true);
+                    }
+                    if attrs & WRITABLE == 0 {
+                        return Ok(false);
+                    }
+                    break;
+                }
+                Chain::Absent => break,
+                Chain::Unknown => cur = p,
             }
         }
         // Propriedade nova no receptor.

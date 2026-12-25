@@ -275,6 +275,15 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             value: Some("a=1; b=2".into()),
         },
         ToRenderer::CookieValue { id: 8, value: None },
+        ToRenderer::CodeValue {
+            id: 9,
+            code: Some(vec![1, 2, 3]),
+        },
+        ToRenderer::CodeValue {
+            id: 10,
+            code: Some(Vec::new()),
+        },
+        ToRenderer::CodeValue { id: 11, code: None },
         ToRenderer::Capture {
             max_height: 6000,
             js_wait_ms: 1500,
@@ -735,6 +744,15 @@ fn to_browser_samples() -> Vec<ToBrowser> {
                 method: "GET".into(),
                 ..FetchRequest::default()
             },
+        },
+        ToBrowser::GetCode {
+            id: 4,
+            key: "RUSHBC03-ab-9".into(),
+        },
+        ToBrowser::PutCode {
+            nav: 7,
+            key: "RUSHBC03-ab-9".into(),
+            code: vec![0, 255],
         },
         ToBrowser::GetCookie {
             id: 3,

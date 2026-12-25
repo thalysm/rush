@@ -28,6 +28,9 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 pub const MAX_MESSAGE: usize = 64 << 20;
 /// Teto de um corpo de resposta ou de documento (sobra folga para o resto).
 pub const MAX_BODY: usize = MAX_MESSAGE - (1 << 20);
+/// Maior código pronto de um script, e a maior chave.
+pub const MAX_CODE: usize = MAX_BODY;
+pub const MAX_CODE_KEY: usize = 128;
 /// Teto de uma URL (o mesmo do Chrome).
 /// Texto de uma queda do renderer.
 pub const MAX_PANIC: usize = 32 << 10;
@@ -429,6 +432,11 @@ pub enum ToRenderer {
         id: u32,
         value: Option<String>,
     },
+    /// Resposta a [`ToBrowser::GetCode`]. `None`: nada guardado.
+    CodeValue {
+        id: u32,
+        code: Option<Vec<u8>>,
+    },
     /// Modo sem janela: pintar a página inteira (até `max_height`) quando
     /// terminar de carregar (e o JS sossegar, até `js_wait_ms`).
     Capture {
@@ -821,6 +829,18 @@ pub enum ToBrowser {
     GetCookie {
         id: u32,
         url: String,
+    },
+    /// O código pronto de um script, se este site o guardou.
+    GetCode {
+        id: u32,
+        key: String,
+    },
+    /// Guarda o código pronto de um script do documento da navegação `nav`.
+    /// Vazio: esse script não se guarda.
+    PutCode {
+        nav: u64,
+        key: String,
+        code: Vec<u8>,
     },
     SetCookie {
         url: String,
@@ -1416,6 +1436,13 @@ impl ToRenderer {
                 }
                 e.finish()
             }
+            ToRenderer::CodeValue { id, code } => {
+                let mut e = Enc::new(32);
+                e.u32(*id);
+                e.bool(code.is_some());
+                e.bytes(code.as_deref().unwrap_or_default());
+                e.finish()
+            }
             ToRenderer::CookieValue { id, value } => {
                 let mut e = Enc::new(9);
                 e.u32(*id);
@@ -1854,6 +1881,14 @@ impl ToRenderer {
                 };
                 ToRenderer::FetchDone { id, result }
             }
+            32 => {
+                let (id, some) = (d.u32()?, d.bool()?);
+                let code = d.bytes(MAX_CODE)?;
+                ToRenderer::CodeValue {
+                    id,
+                    code: some.then(|| code.to_vec()),
+                }
+            }
             9 => ToRenderer::CookieValue {
                 id: d.u32()?,
                 value: d.opt_str(MAX_TEXT)?,
@@ -2107,6 +2142,19 @@ impl ToBrowser {
                 let mut e = Enc::new(2);
                 e.u32(*id);
                 put_req(&mut e, req);
+                e.finish()
+            }
+            ToBrowser::GetCode { id, key } => {
+                let mut e = Enc::new(37);
+                e.u32(*id);
+                e.str(key);
+                e.finish()
+            }
+            ToBrowser::PutCode { nav, key, code } => {
+                let mut e = Enc::new(38);
+                e.u64(*nav);
+                e.str(key);
+                e.bytes(code);
                 e.finish()
             }
             ToBrowser::GetCookie { id, url } => {
@@ -2717,6 +2765,15 @@ impl ToBrowser {
             2 => ToBrowser::Fetch {
                 id: d.u32()?,
                 req: get_req(&mut d)?,
+            },
+            37 => ToBrowser::GetCode {
+                id: d.u32()?,
+                key: d.str(MAX_CODE_KEY)?,
+            },
+            38 => ToBrowser::PutCode {
+                nav: d.u64()?,
+                key: d.str(MAX_CODE_KEY)?,
+                code: d.bytes(MAX_CODE)?.to_vec(),
             },
             3 => ToBrowser::GetCookie {
                 id: d.u32()?,

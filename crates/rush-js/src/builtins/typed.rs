@@ -167,7 +167,7 @@ pub(crate) fn init(rt: &mut Runtime) {
         let p = new_plain(rt, Some(tap));
         rt.realm.typed_array_protos[i] = Some(p);
         let c = rt.make_native(name, ta_ctor, 3, true, Value::Number(i as f64));
-        rt.heap.obj_mut(c).set_proto(Some(ta));
+        rt.heap.set_proto(c, Some(ta));
         let pk = rt.atoms.prototype;
         rt.define_data(c, pk, Value::Object(p), 0);
         let ck = rt.atoms.constructor;

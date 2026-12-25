@@ -108,7 +108,7 @@ pub use rush_ipc::{DialogKind, PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::breathe;
 pub use rush_js::perf as js_perf;
-pub use rush_js::set_stack_budget;
+pub use rush_js::{build_code, set_stack_budget};
 
 /// Nomes das propriedades CSS conhecidas (autocompletar das ferramentas).
 pub fn css_properties() -> &'static [&'static str] {
@@ -260,6 +260,19 @@ pub struct WebRuntime {
 /// isto enquanto o HTML e o CSS são lidos noutra thread.
 pub struct WarmRuntime(WebRuntime);
 
+/// O código pronto dos scripts, pedido a quem carrega a página.
+struct StoredCode(Arc<dyn ResourceLoader>);
+
+impl rush_js::CodeStore for StoredCode {
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.0.compiled(key)
+    }
+
+    fn missing(&self, key: &str, src: &str) {
+        self.0.compile_later(key, src)
+    }
+}
+
 impl WarmRuntime {
     /// `url` é o endereço final do documento que vem aí.
     pub fn new(url: &str, loader: Arc<dyn ResourceLoader>, opts: Options) -> WarmRuntime {
@@ -295,6 +308,11 @@ impl WarmRuntime {
     ) -> WarmRuntime {
         let url = url::Url::parse(url)
             .unwrap_or_else(|| url::Url::parse("about:blank").expect("about:blank"));
+        // As páginas do Rush e as sem endereço não têm onde guardar.
+        let code: Option<std::rc::Rc<dyn rush_js::CodeStore>> = match url.scheme.as_str() {
+            "http" | "https" => Some(std::rc::Rc::new(StoredCode(loader.clone()))),
+            _ => None,
+        };
         let mut s = State::new(url, loader);
         s.viewport = opts.viewport;
         s.dark = opts.dark;
@@ -311,6 +329,7 @@ impl WarmRuntime {
         let mut rt = Runtime::new();
         // O mesmo de `navigator.language`.
         rt.set_default_locale("pt-BR");
+        rt.set_code_store(code);
         rt.set_auto_microtasks(false);
         rt.set_console(|level, msg| {
             let tag = match level {

@@ -123,7 +123,7 @@ pub fn new_target(rt: &Runtime) -> Value {
 /// Troca o `[[Prototype]]` de um objeto.
 pub fn set_prototype(rt: &mut Runtime, obj: Value, proto: Value) {
     if let Value::Object(o) = obj {
-        rt.heap.obj_mut(o).set_proto(proto.as_object());
+        rt.heap.set_proto(o, proto.as_object());
     }
 }
 

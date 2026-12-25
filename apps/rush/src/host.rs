@@ -37,6 +37,7 @@ use crate::convert;
 use crate::internal::AppLoader;
 use crate::platform::{self, Route};
 
+mod code;
 mod disposition;
 mod flow;
 mod page_fetch;
@@ -1085,6 +1086,13 @@ fn spawn_reader(
                         if let Some(h) = handle {
                             h.close(code, &reason);
                         }
+                    }
+                    ToBrowser::GetCode { id, key } => {
+                        let code = code::get(&shared, &loader.net, &key);
+                        shared.send(&ToRenderer::CodeValue { id, code });
+                    }
+                    ToBrowser::PutCode { nav, key, code } => {
+                        code::put(&shared, &loader.net, nav, &key, code)
                     }
                     ToBrowser::GetCookie { id, url } => {
                         let value = if !cookie_allowed(&shared, &url) {
@@ -2525,6 +2533,61 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(20));
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// O código pronto de um script só volta para a origem que o guardou.
+    #[test]
+    fn compiled_code_stays_with_its_origin() {
+        let net = AppLoader {
+            net: rush_net::NetLoader::new(),
+        };
+        let ask = |h: &mut Hostile| {
+            h.say(&ToBrowser::GetCode {
+                id: 5,
+                key: "K-1".into(),
+            });
+            match heard(h) {
+                ToRenderer::CodeValue { id: 5, code } => code,
+                _ => panic!("esperava o código"),
+            }
+        };
+        let put = |h: &mut Hostile, nav: u64, key: &str| {
+            h.say(&ToBrowser::PutCode {
+                nav,
+                key: key.into(),
+                code: vec![1, 2],
+            });
+        };
+        let mut a = Hostile::with("https://a.test/x", 3, net.clone());
+        assert_eq!(ask(&mut a), None);
+        // De um documento que já saiu, e com uma chave inventada.
+        put(&mut a, 2, "K-1");
+        put(&mut a, 3, "K-1 https://b.test");
+        assert_eq!(ask(&mut a), None);
+        put(&mut a, 3, "K-1");
+        let t0 = Instant::now();
+        while ask(&mut a).is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut again = Hostile::with("https://a.test/outra", 1, net.clone());
+        assert_eq!(ask(&mut again), Some(vec![1, 2]));
+        for lock in ["https://b.test/", "https://sub.a.test/", "about:blank"] {
+            let mut other = Hostile::with(lock, 1, net.clone());
+            assert_eq!(ask(&mut other), None, "{lock}");
+        }
+        // Um quadro da mesma origem em outro site também não.
+        let frame = |origin: Option<&str>, context: &str| {
+            let mut h = Hostile::with("https://a.test/quadro", 1, net.clone());
+            *h.shared.frame.lock().unwrap() = Some(FrameLock {
+                origin: origin.map(Into::into),
+                context: context.into(),
+            });
+            ask(&mut h)
+        };
+        assert_eq!(frame(Some("https://a.test"), "https://b.test/"), None);
+        assert_eq!(frame(None, "https://a.test/"), None);
+        assert!(frame(Some("https://a.test"), "https://a.test/").is_some());
     }
 
     /// Um corpo que a página não consome para na janela; consumido, chega

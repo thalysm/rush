@@ -622,9 +622,46 @@ impl NetLoader {
         self.inner.save_cookies();
     }
 
+    /// Código pronto de um script, guardado por [`NetLoader::store_code`].
+    /// Fica no cache HTTP: mesmo limite, mesma limpeza, e na memória numa
+    /// janela privada.
+    pub fn stored_code(&self, at: &CodeScope, key: &str) -> Option<Vec<u8>> {
+        let e = self.inner.cache.lookup(&at.key(key))?;
+        Some(e.body.clone())
+    }
+
+    pub fn store_code(&self, at: &CodeScope, key: &str, code: Vec<u8>) {
+        let now = date::now_ms();
+        self.inner.cache.store(cache::Entry {
+            key: at.key(key),
+            url: format!("{}/", at.origin),
+            status: 200,
+            request_time: now,
+            response_time: now,
+            body: code,
+            ..Default::default()
+        });
+    }
+
     /// Esvazia o cache HTTP (memória e disco).
     pub fn clear_cache(&self) {
         self.inner.cache.clear();
+    }
+}
+
+/// De quem é um código pronto: o site da aba e a origem do documento. Um
+/// quadro de outra origem não alcança o do site em volta.
+#[derive(Clone, Debug)]
+pub struct CodeScope {
+    /// Endereço do documento da aba.
+    pub top: String,
+    pub origin: String,
+}
+
+impl CodeScope {
+    fn key(&self, key: &str) -> String {
+        let (scheme, site) = site_of(&self.top).unwrap_or_default();
+        format!("{scheme}://{site} rush-code:{}:{key}", self.origin)
     }
 }
 
@@ -2304,6 +2341,25 @@ mod tests {
         assert!(n.inner.cache.lookup("k2").is_some());
         assert_eq!(n.clear_cache_where(Some(now + 10_000), None), 0);
         assert_eq!(n.clear_cache_where(None, None), 1);
+        // O código pronto é de um site e de uma origem, e sai com eles.
+        let at = |top: &str, origin: &str| CodeScope {
+            top: top.into(),
+            origin: origin.into(),
+        };
+        let a = at("https://www.a.test/x", "https://www.a.test");
+        n.store_code(&a, "k", vec![7]);
+        assert_eq!(n.stored_code(&a, "k"), Some(vec![7]));
+        assert_eq!(n.stored_code(&a, "outra"), None);
+        for other in [
+            at("https://www.a.test/x", "https://quadro.test"),
+            at("https://b.test/", "https://www.a.test"),
+            at("http://www.a.test/x", "https://www.a.test"),
+        ] {
+            assert_eq!(n.stored_code(&other, "k"), None, "{other:?}");
+        }
+        assert_eq!(n.clear_cache_where(None, Some("b.test")), 0);
+        assert_eq!(n.clear_cache_where(None, Some("a.test")), 1);
+        assert_eq!(n.stored_code(&a, "k"), None);
     }
 
     #[test]

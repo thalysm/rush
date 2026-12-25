@@ -17,7 +17,7 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::bytecode::*;
 use crate::heap::Heap;
-use crate::lexer::Atom;
+use crate::lexer::{Atom, FastBuild};
 use crate::value::{Key, StrRef};
 use crate::vm::debug::DebugSite;
 use scope::{
@@ -33,6 +33,8 @@ pub(crate) struct CompileError {
 }
 
 type CResult<T> = Result<T, CompileError>;
+
+type AtomMap<V> = HashMap<Atom, V, FastBuild>;
 
 /// Tipos de conclusão de `finally`.
 const FIN_NORMAL: i32 = 0;
@@ -63,7 +65,7 @@ struct CBinding {
 }
 
 struct CScope {
-    names: HashMap<Atom, CBinding>,
+    names: AtomMap<CBinding>,
     env_slots: Vec<(Atom, u32, BindKind)>,
     has_env: bool,
     static_cache: Option<Rc<StaticScope>>,
@@ -142,7 +144,7 @@ pub(crate) struct Compiler<'h> {
     script: Rc<ScriptInfo>,
     ops: Vec<Op>,
     strs: Vec<StrRef>,
-    str_idx: HashMap<StrRef, u32>,
+    str_idx: HashMap<StrRef, u32, FastBuild>,
     nums: Vec<f64>,
     funcs: Vec<Rc<FuncInfo>>,
     sites: Vec<PropSite>,
@@ -222,9 +224,9 @@ pub(crate) fn compile_eval(
 
 /// Compila o corpo de uma função (na primeira chamada).
 pub(crate) fn compile_function(heap: &mut Heap, info: &FuncInfo) -> CResult<Rc<Code>> {
-    if let Some(r) = info.ready.get() {
+    if let Some(r) = &info.ready {
         let code = crate::code_cache::decode_at(r, heap, info.script.clone());
-        return Ok(code.expect("bytecode embutido inválido"));
+        return Ok(code.expect("bytecode pronto inválido"));
     }
     let f = info
         .ast
@@ -269,7 +271,7 @@ pub(crate) fn make_func_info(
         name,
         name_str: std::cell::Cell::new(None),
         code: RefCell::new(None),
-        ready: Cell::new(None),
+        ready: None,
         length,
         src_range,
     })
@@ -367,7 +369,7 @@ impl<'h> Compiler<'h> {
             script,
             ops: Vec::new(),
             strs: Vec::new(),
-            str_idx: HashMap::new(),
+            str_idx: HashMap::default(),
             nums: Vec::new(),
             funcs: Vec::new(),
             sites: Vec::new(),
@@ -605,12 +607,12 @@ impl<'h> Compiler<'h> {
         &mut self,
         key: usize,
         decls: &[(Atom, BindKind)],
-        fixed: &HashMap<Atom, u32>,
+        fixed: &AtomMap<u32>,
         always_check: bool,
     ) {
         let reg_mark = self.next_reg;
         let force = self.force_env && self.scopes.is_empty();
-        let mut names: HashMap<Atom, CBinding> = HashMap::new();
+        let mut names: AtomMap<CBinding> = AtomMap::default();
         let mut env_slots = Vec::new();
         for (n, k) in decls {
             if let Some(b) = names.get_mut(n) {
@@ -718,6 +720,7 @@ impl<'h> Compiler<'h> {
                     .collect(),
                 parent: parent.clone(),
                 is_with: s.is_with,
+                index: Default::default(),
             });
             s.static_cache = Some(st.clone());
             parent = Some(st);
@@ -742,7 +745,7 @@ impl<'h> Compiler<'h> {
         }
         let mut cur = self.outer.as_ref();
         while let Some(s) = cur {
-            if let Some(b) = s.names.iter().find(|b| &b.name == name) {
+            if let Some(b) = s.find(name) {
                 let check = matches!(b.kind, BindKind::Let | BindKind::Const);
                 return Resolved::Env(hops as u16, b.slot as u16, b.kind, check);
             }
@@ -825,7 +828,7 @@ impl<'h> Compiler<'h> {
         }
         let mut cur = self.outer.as_ref();
         while let Some(s) = cur {
-            if s.names.iter().any(|b| &b.name == name) {
+            if s.find(name).is_some() {
                 return out;
             }
             if s.is_with {
@@ -1081,7 +1084,7 @@ impl<'h> Compiler<'h> {
             None
         };
         let mut decls: Vec<(Atom, BindKind)> = Vec::new();
-        let mut fixed: HashMap<Atom, u32> = HashMap::new();
+        let mut fixed: AtomMap<u32> = AtomMap::default();
         for (i, p) in f.params.iter().enumerate() {
             let mut names = Vec::new();
             pattern_names(p, &mut names);
@@ -1240,7 +1243,7 @@ impl<'h> Compiler<'h> {
         self.globals.push(g);
         self.emit(Op::DeclareGlobals(0));
         // Escopo vazio do topo (só para registradores e temporários).
-        self.enter_scope(FN_SCOPE, &[], &HashMap::new(), false);
+        self.enter_scope(FN_SCOPE, &[], &AtomMap::default(), false);
         let c = self.alloc_reg();
         self.completion = Some(c);
         self.hoist_functions(body, false)?;
@@ -1294,7 +1297,7 @@ impl<'h> Compiler<'h> {
         let mut lx = Vec::new();
         lexical_decls(body, true, &mut lx);
         decls.extend(lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))));
-        self.enter_scope(FN_SCOPE, &decls, &HashMap::new(), false);
+        self.enter_scope(FN_SCOPE, &decls, &AtomMap::default(), false);
         let c = self.alloc_reg();
         self.completion = Some(c);
         self.hoist_functions(body, false)?;
@@ -1379,7 +1382,7 @@ impl<'h> Compiler<'h> {
             decls.push((default_name.clone(), BindKind::Const));
         }
         self.force_env = true;
-        self.enter_scope(FN_SCOPE, &decls, &HashMap::new(), false);
+        self.enter_scope(FN_SCOPE, &decls, &AtomMap::default(), false);
         let slot_of = |c: &Self, n: &Atom| -> Option<u32> {
             match c.scopes[0].names.get(n).map(|b| b.loc) {
                 Some(Loc::Env(s)) => Some(s),
@@ -1498,7 +1501,7 @@ impl<'h> Compiler<'h> {
         }
         let decls: Vec<(Atom, BindKind)> =
             lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))).collect();
-        self.enter_scope(key, &decls, &HashMap::new(), false);
+        self.enter_scope(key, &decls, &AtomMap::default(), false);
         self.block_depth += 1;
         self.hoist_functions(list, true)?;
         let r = self.stmts(list);
@@ -1681,7 +1684,7 @@ impl<'h> Compiler<'h> {
                     continues: Vec::new(),
                 });
                 self.scopes.push(CScope {
-                    names: HashMap::new(),
+                    names: AtomMap::default(),
                     env_slots: vec![(Atom::from(" with"), 0, BindKind::Var)],
                     has_env: true,
                     static_cache: None,
@@ -1840,7 +1843,7 @@ impl<'h> Compiler<'h> {
                 }
                 let scoped = !decls.is_empty();
                 if scoped {
-                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &HashMap::new(), false);
+                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &AtomMap::default(), false);
                 }
                 let per_iter = scoped && self.scopes.last().is_some_and(|sc| sc.has_env);
                 match init {
@@ -1899,7 +1902,7 @@ impl<'h> Compiler<'h> {
                 let (decls, is_decl) = self.for_head_decls(left);
                 let scoped = !decls.is_empty();
                 if scoped {
-                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &HashMap::new(), false);
+                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &AtomMap::default(), false);
                 }
                 let per_iter = scoped && self.scopes.last().is_some_and(|sc| sc.has_env);
                 self.expr(right)?;
@@ -1945,7 +1948,7 @@ impl<'h> Compiler<'h> {
                 let (decls, is_decl) = self.for_head_decls(left);
                 let scoped = !decls.is_empty();
                 if scoped {
-                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &HashMap::new(), false);
+                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &AtomMap::default(), false);
                 }
                 let per_iter = scoped && self.scopes.last().is_some_and(|sc| sc.has_env);
                 self.expr(right)?;
@@ -2048,7 +2051,7 @@ impl<'h> Compiler<'h> {
             lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))).collect();
         let scoped = !decls.is_empty();
         if scoped {
-            self.enter_scope(scope_key(s, TAG_BLOCK), &decls, &HashMap::new(), true);
+            self.enter_scope(scope_key(s, TAG_BLOCK), &decls, &AtomMap::default(), true);
             for c in cases {
                 self.hoist_functions(&c.body, true)?;
             }
@@ -2148,7 +2151,7 @@ impl<'h> Compiler<'h> {
             let mut lx = Vec::new();
             lexical_decls(h, false, &mut lx);
             decls.extend(lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))));
-            self.enter_scope(kcatch, &decls, &HashMap::new(), false);
+            self.enter_scope(kcatch, &decls, &AtomMap::default(), false);
             match param {
                 Some(p) => self.bind_pattern(p, true)?,
                 None => {
@@ -2374,7 +2377,7 @@ impl<'h> Compiler<'h> {
                 }
             }
         }
-        self.enter_scope(key, &decls, &HashMap::new(), false);
+        self.enter_scope(key, &decls, &AtomMap::default(), false);
         for pn in &privs {
             let s = self.str_const(pn);
             self.emit(Op::NewPrivateName(s));

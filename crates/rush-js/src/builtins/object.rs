@@ -264,7 +264,7 @@ fn set_proto(rt: &mut Runtime, o: ObjRef, p: Value) -> Result<bool, Value> {
         }
         cur = rt.heap.obj(c).proto();
     }
-    rt.heap.obj_mut(o).set_proto(np);
+    rt.heap.set_proto(o, np);
     rt.heap.epoch = rt.heap.epoch.wrapping_add(1);
     Ok(true)
 }

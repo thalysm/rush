@@ -25,13 +25,11 @@ pub struct PrivateSession {
 ///
 /// Alguns componentes precisam de arquivos temporários (vídeo baixado,
 /// estado do PlayReady): ganham uma pasta só desta sessão, que os processos
-/// filhos herdam e que some no fim. O cache de código compilado, que diria
-/// quais scripts passaram por aqui, fica desligado.
+/// filhos herdam e que some no fim.
 pub fn set_private() -> PrivateSession {
     PRIVATE.store(true, Ordering::Relaxed);
     let base = std::env::temp_dir();
     sweep_stale(&base);
-    std::env::set_var("RUSH_CODE_CACHE", "0");
     let dir = base.join(format!("{TEMP_PREFIX}{}", std::process::id()));
     let temp = std::fs::create_dir_all(&dir).is_ok().then_some(dir);
     if let Some(d) = &temp {

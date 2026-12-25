@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
-use crate::lexer::Atom;
+use crate::lexer::{Atom, FastBuild};
 
 /// Chave do escopo de função da função analisada.
 pub(crate) const FN_SCOPE: usize = 1;
@@ -40,7 +40,7 @@ pub(crate) fn scope_key<T>(node: &T, tag: usize) -> usize {
 #[derive(Default)]
 pub(crate) struct Analysis {
     /// (escopo, nome) capturados por alguma função interna.
-    pub(crate) captured: HashSet<(usize, Atom)>,
+    pub(crate) captured: HashSet<(usize, Atom), FastBuild>,
     /// A função usa o objeto `arguments` (direto ou por arrows internas).
     pub(crate) uses_arguments: bool,
     /// Depurador ligado: toda variável vai para um ambiente, onde o painel a
@@ -250,7 +250,7 @@ pub(crate) fn lexical_decls_refs(stmts: &[&Stmt], out: &mut Vec<(Atom, LexKind)>
 struct RScope {
     key: usize,
     level: u32,
-    names: HashSet<Atom>,
+    names: HashSet<Atom, FastBuild>,
     implicit_args: bool,
 }
 
@@ -285,7 +285,7 @@ pub(crate) fn analyze_program(body: &[Stmt], module: bool, strict: bool) -> Anal
         strict,
         derived_arrow: false,
     };
-    let mut names = HashSet::new();
+    let mut names = HashSet::default();
     if module {
         let mut v = Vec::new();
         var_names(body, strict, &mut v);
@@ -799,7 +799,7 @@ pub(crate) fn private_name(n: &Atom) -> Atom {
 
 /// Mapa auxiliar de nomes declarados mais de uma vez.
 pub(crate) fn dedup(names: Vec<Atom>) -> Vec<Atom> {
-    let mut seen: HashMap<Atom, ()> = HashMap::new();
+    let mut seen: HashMap<Atom, (), FastBuild> = HashMap::default();
     let mut out = Vec::new();
     for n in names {
         if seen.insert(n.clone(), ()).is_none() {

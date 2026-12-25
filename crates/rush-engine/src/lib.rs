@@ -141,6 +141,17 @@ pub trait ResourceLoader: Send + Sync {
         let _ = (req, on_event);
         Err("WebSocket não suportado por este carregador".into())
     }
+    /// O código pronto de um script (`rush_js::CodeStore`), guardado numa
+    /// visita anterior a este site. O padrão não guarda.
+    fn compiled(&self, key: &str) -> Option<Vec<u8>> {
+        let _ = key;
+        None
+    }
+    /// Não havia código pronto em `key`, o do script `src`: prepara-o sem
+    /// segurar a página.
+    fn compile_later(&self, key: &str, src: &str) {
+        let _ = (key, src);
+    }
     /// Política de segurança (CSP) do documento que usa esta porta.
     fn policy(&self) -> Option<Arc<rush_csp::Policy>> {
         None

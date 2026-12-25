@@ -114,6 +114,14 @@ impl ResourceLoader for Guarded {
         self.inner.resolve(base, href)
     }
 
+    fn compiled(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.compiled(key)
+    }
+
+    fn compile_later(&self, key: &str, src: &str) {
+        self.inner.compile_later(key, src)
+    }
+
     fn request(&self, req: &Request) -> Result<Response, String> {
         let req = self.before(req)?;
         let resp = self.inner.request(&req)?;
