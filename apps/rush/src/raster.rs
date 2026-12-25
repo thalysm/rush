@@ -130,6 +130,7 @@ impl PageRaster {
             self.key = key;
             self.scroll = None;
         }
+        rush_paint::next_frame();
         let whole = Rect::new(0.0, 0.0, w as f32, h as f32);
         let Some(old) = self.scroll else {
             work.full = true;

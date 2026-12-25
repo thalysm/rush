@@ -40,6 +40,11 @@ pub(crate) struct Entry {
     pub px: Vec<u32>,
     pub w: usize,
     pub h: usize,
+    /// Canto do bitmap, nas coordenadas de quem o compõe.
+    pub x: i32,
+    pub y: i32,
+    /// Quadro em que `key` apareceu nesta entrada.
+    born: u64,
     used: Instant,
     seq: u64,
 }
@@ -52,8 +57,45 @@ impl Entry {
             px: Vec::new(),
             w: 0,
             h: 0,
+            x: 0,
+            y: 0,
+            born: 0,
             used: Instant::now(),
             seq: 0,
+        }
+    }
+
+    /// Deixa a entrada com o conteúdo `key` cobrindo `need`. `false`: precisa
+    /// ser pintada de novo, no tamanho que ela ficou.
+    ///
+    /// O dano de uma animação muda de lugar a cada quadro. Guardando só o
+    /// pedaço de cada dano, um fundo parado era refeito sempre: o mesmo
+    /// conteúdo, pedido outra vez num quadro seguinte, é pintado por inteiro
+    /// (`wide`, se couber) e serve a todos os danos. Na rolagem a posição
+    /// muda a chave a cada quadro, e só o pedaço pedido é pintado.
+    pub fn cover(&mut self, key: u64, need: Area, wide: impl FnOnce() -> Option<Area>) -> bool {
+        let known = self.key == key && self.w > 0;
+        if known && self.area().holds(&need) {
+            return true;
+        }
+        let a = match known && self.born != frame() {
+            true => wide().filter(|w| w.holds(&need)).unwrap_or(need),
+            false => need,
+        };
+        if !known {
+            self.born = frame();
+        }
+        self.reset(key, a.w, a.h);
+        (self.x, self.y) = (a.x, a.y);
+        false
+    }
+
+    fn area(&self) -> Area {
+        Area {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
         }
     }
 
@@ -72,10 +114,39 @@ impl Entry {
     }
 }
 
+/// Pedaço de um bitmap, em px inteiros.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Area {
+    fn holds(&self, o: &Area) -> bool {
+        o.x >= self.x
+            && o.y >= self.y
+            && o.x + o.w as i32 <= self.x + self.w as i32
+            && o.y + o.h as i32 <= self.y + self.h as i32
+    }
+}
+
 #[derive(Default)]
 struct Store {
     entries: Vec<Entry>,
     next_seq: u64,
+    frame: u64,
+}
+
+/// Começa outro quadro da página: o que se repetir daqui para a frente está
+/// parado enquanto outra coisa se mexe, e vale guardar por inteiro.
+pub fn next_frame() {
+    STORE.with(|s| s.borrow_mut().frame += 1);
+}
+
+fn frame() -> u64 {
+    STORE.with(|s| s.borrow().frame)
 }
 
 thread_local! {

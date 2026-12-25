@@ -18,13 +18,13 @@ mod fx;
 mod line;
 mod path;
 
-pub use cache::{cache_bytes, release_cache};
+pub use cache::{cache_bytes, next_frame, release_cache};
 pub use path::Path;
 
 use std::cell::Cell;
 use std::hash::Hasher;
 
-use cache::{Entry, Fx};
+use cache::{Area, Entry, Fx};
 
 use rush_gfx::{
     Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, GlyphBitmap, GlyphSource,
@@ -1649,11 +1649,21 @@ impl<'a> Canvas<'a> {
         glyphs: &dyn GlyphSource,
         base: IRect,
     ) {
-        let vis_top = (base.y0 as f32 - oy) / scale;
-        let vis_bottom = (base.y1 as f32 - oy) / scale;
         let map =
             |r: &Rect| Rect::new(ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale);
         let start_clip = self.clip;
+        // O que pode aparecer na tela toda, e não só neste dano: o grupo
+        // guardado serve aos outros. Um `Clip` aberto antes do grupo já veio
+        // cortado pelo dano, e aí só o pedaço pedido vale.
+        let screen = IRect {
+            x0: 0,
+            y0: 0,
+            x1: self.w,
+            y1: self.h,
+        };
+        let whole = if start_clip == base { screen } else { base };
+        let vis_top = (whole.y0 as f32 - oy) / scale;
+        let vis_bottom = (whole.y1 as f32 - oy) / scale;
         // Hash do que pode aparecer, área pintada e recorte no fim.
         let mut h = Fx::new(self.seed(0x6772));
         let mut area: Option<Rect> = None;
@@ -1664,7 +1674,7 @@ impl<'a> Canvas<'a> {
             if let DisplayItem::PushLayer(l) = it {
                 let end = matching_pop(run, j + 1);
                 let r = map(&l.outer_bounds());
-                if !irect_out(&r).intersect(&base).is_empty() {
+                if !irect_out(&r).intersect(&whole).is_empty() {
                     h.items(&run[j..(end + 1).min(run.len())]);
                     area = Some(area.map_or(r, |a| a.union(&r)));
                 }
@@ -1684,15 +1694,11 @@ impl<'a> Canvas<'a> {
                 area = Some(area.map_or(r, |a| a.union(&r)));
             }
         }
-        let r = match area {
-            Some(a) => irect_out(&a.outset(2.0)).intersect(&base),
-            None => IRect {
-                x0: 0,
-                y0: 0,
-                x1: 0,
-                y1: 0,
-            },
+        let Some(area) = area.map(|a| irect_out(&a.outset(2.0)).intersect(&whole)) else {
+            self.clip = end_clip;
+            return;
         };
+        let r = area.intersect(&base);
         if r.is_empty() {
             self.clip = end_clip;
             return;
@@ -1706,59 +1712,68 @@ impl<'a> Canvas<'a> {
         for v in [ox, oy, scale] {
             h.f(v);
         }
-        for q in [start_clip, base, r] {
+        let shared = start_clip == base && px_of(&area) <= LIVE_MAX_PX;
+        let corners = |h: &mut Fx, q: &IRect| {
             h.u64(((q.x0 as u32 as u64) << 32) | q.y0 as u32 as u64);
             h.u64(((q.x1 as u32 as u64) << 32) | q.y1 as u32 as u64);
+        };
+        if !shared {
+            for q in [start_clip, base, r] {
+                corners(&mut h, &q);
+            }
         }
         let key = h.finish();
         let slot = {
             let mut f = Fx::new(self.seed(0x736c));
             f.u64(run.as_ptr() as usize as u64);
             f.u64(run.len() as u64);
-            f.u64(((r.x0 as u32 as u64) << 32) | r.y0 as u32 as u64);
-            f.u64(((r.x1 as u32 as u64) << 32) | r.y1 as u32 as u64);
+            if !shared {
+                corners(&mut f, &r);
+            }
             f.finish()
         };
         let mut e = cache::take(slot).unwrap_or_else(|| Entry::new(slot));
-        if e.key != key || e.w != rw || e.h != rh {
+        let was_new = e.key == 0;
+        if !e.cover(key, area_of(&r), || shared.then(|| area_of(&area))) {
+            let (ew, eh, ex, ey) = (e.w, e.h, e.x, e.y);
             if paint_tree_debug() {
                 eprintln!(
-                    "[pintura] grupo refeito: {} itens, {rw}x{rh} em ({},{}), novo {}",
+                    "[pintura] grupo refeito: {} itens, {ew}x{eh} em ({ex},{ey}), novo {was_new}",
                     run.len(),
-                    r.x0,
-                    r.y0,
-                    e.key == 0
                 );
             }
-            e.reset(key, rw, rh);
-            note_layer(rw * rh * 4);
-            let shift = |q: IRect| {
-                IRect {
-                    x0: q.x0 - r.x0,
-                    y0: q.y0 - r.y0,
-                    x1: q.x1 - r.x0,
-                    y1: q.y1 - r.y0,
-                }
-                .intersect(&IRect {
-                    x0: 0,
-                    y0: 0,
-                    x1: rw as i32,
-                    y1: rh as i32,
-                })
+            note_layer(ew * eh * 4);
+            let all = IRect {
+                x0: 0,
+                y0: 0,
+                x1: ew as i32,
+                y1: eh as i32,
             };
-            let mut c = Canvas::sublayer(self.hole, &mut e.px, rw, rh);
+            let shift = |q: IRect| match shared {
+                true => all,
+                false => IRect {
+                    x0: q.x0 - ex,
+                    y0: q.y0 - ey,
+                    x1: q.x1 - ex,
+                    y1: q.y1 - ey,
+                }
+                .intersect(&all),
+            };
+            let mut c = Canvas::sublayer(self.hole, &mut e.px, ew, eh);
             c.clip = shift(start_clip);
             c.draw_items(
                 run,
-                ox - r.x0 as f32,
-                oy - r.y0 as f32,
+                ox - ex as f32,
+                oy - ey as f32,
                 scale,
                 glyphs,
                 shift(base),
             );
         }
         let w = self.w as usize;
-        for (y, src) in (r.y0..r.y1).zip(e.px.chunks_exact(rw)) {
+        let first = (r.y0 - e.y) as usize * e.w + (r.x0 - e.x) as usize;
+        for (y, src) in (r.y0..r.y1).zip(e.px[first..].chunks(e.w)) {
+            let src = &src[..rw];
             let row = y as usize * w + r.x0 as usize;
             if self.premul {
                 for (x, &p) in src.iter().enumerate() {
@@ -1995,6 +2010,31 @@ impl<'a> Canvas<'a> {
             .round_clip
             .map(|(r, radii)| (to_dev.map_rect(&r), radii.scale(scale)));
         let k256 = (l.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+        // Uma camada que não muda nada em volta de outra viva (o slide já
+        // aceso em volta da foto que se aproxima, em tikritica.com): num
+        // bitmap próprio ela seria refeita a cada quadro da de dentro.
+        if k256 >= 256
+            && translation
+            && round.is_none()
+            && l.filters.is_empty()
+            && l.mask.is_none()
+            && l.clip_path.is_none()
+            && l.blend == Blend::Normal
+            && has_live(inner)
+            && !inner
+                .iter()
+                .any(|it| matches!(it, DisplayItem::PushLayer(l) if l.reads_backdrop()))
+        {
+            // Uma camada viva só anda de pixel em pixel (texto nítido).
+            let (x, y) = match l.live {
+                true => (dev.e.round(), dev.f.round()),
+                false => (dev.e, dev.f),
+            };
+            let saved = std::mem::replace(&mut self.clip, out);
+            self.draw_items(inner, x, y, scale, glyphs, out);
+            self.clip = saved;
+            return;
+        }
         if l.live
             && self.draw_live_layer(
                 l,
@@ -2078,11 +2118,11 @@ impl<'a> Canvas<'a> {
             h.items(inner);
             h.filters(&l.filters);
             h.mask(l.mask.as_deref());
-            for v in [s, u.0, u.1] {
-                h.f(v);
+            h.f(s);
+            if translation {
+                h.f(dev.e);
+                h.f(dev.f);
             }
-            h.u64(((x0 as u32 as u64) << 32) | y0 as u32 as u64);
-            h.u64(((lw as u64) << 32) | lh as u64);
             let key = h.finish();
             let slot = {
                 let mut f = Fx::new(self.seed(0x6e73));
@@ -2096,8 +2136,29 @@ impl<'a> Canvas<'a> {
                 f.finish()
             };
             let mut e = cache::take(slot).unwrap_or_else(|| Entry::new(slot));
-            if e.key != key || e.w != lw || e.h != lh {
-                e.reset(key, lw, lh);
+            let need = Area {
+                x: x0,
+                y: y0,
+                w: lw,
+                h: lh,
+            };
+            // O que a tela inteira mostraria da camada.
+            let wide = || {
+                let screen = Rect::new(0.0, 0.0, self.w as f32, self.h as f32);
+                let r = content.intersect(&inv.map_rect(&screen).outset(margin));
+                let r = match translation {
+                    true => dev.map_rect(&r),
+                    false => Rect::new(r.x * s, r.y * s, r.w * s, r.h * s),
+                };
+                let a = irect_out(&r);
+                (px_of(&a) <= LIVE_MAX_PX).then(|| area_of(&a))
+            };
+            if !e.cover(key, need, wide) {
+                let (lw, lh) = (e.w, e.h);
+                let u = match translation {
+                    true => (dev.e - e.x as f32, dev.f - e.y as f32),
+                    false => (-e.x as f32, -e.y as f32),
+                };
                 note_layer(lw * lh * 4);
                 {
                     let mut c = Canvas::sublayer(self.hole, &mut e.px, lw, lh);
@@ -2110,6 +2171,12 @@ impl<'a> Canvas<'a> {
             }
             cached = Some(e);
         }
+        // O bitmap guardado pode ser maior que o pedaço deste dano.
+        let (x0, y0, lw, lh, u) = match &cached {
+            Some(e) if translation => (e.x, e.y, e.w, e.h, u),
+            Some(e) => (e.x, e.y, e.w, e.h, (-e.x as f32, -e.y as f32)),
+            None => (x0, y0, lw, lh, u),
+        };
         let mut owned = Vec::new();
         let buf: &[u32] = match &cached {
             Some(e) => &e.px,
@@ -2282,7 +2349,18 @@ impl<'a> Canvas<'a> {
                 y1: dy + lh as i32,
             });
             let w = self.w as usize;
-            let plain = k256 >= 256 && round.is_none() && mode == Blend::Normal && !self.premul;
+            let simple = round.is_none() && mode == Blend::Normal && !out.is_empty();
+            let plain = simple && k256 >= 256 && !self.premul;
+            if simple && !plain {
+                let n = (out.x1 - out.x0) as usize;
+                let rows = (out.y1 - out.y0) as usize;
+                let from = (out.y0 - dy) as usize * lw + (out.x0 - dx) as usize;
+                let to = out.y0 as usize * w + out.x0 as usize;
+                let dst = &mut self.px[to..to + (rows - 1) * w + n];
+                over(dst, w, &e.px[from..], lw, n, k256, self.premul);
+                cache::put(e);
+                return true;
+            }
             for y in out.y0..out.y1 {
                 let src = (y - dy) as usize * lw;
                 let row = y as usize * w;
@@ -2601,6 +2679,19 @@ fn has_live(items: &[DisplayItem]) -> bool {
     items
         .iter()
         .any(|it| matches!(it, DisplayItem::PushLayer(l) if l.live))
+}
+
+fn px_of(r: &IRect) -> usize {
+    (r.x1 - r.x0).max(0) as usize * (r.y1 - r.y0).max(0) as usize
+}
+
+fn area_of(r: &IRect) -> Area {
+    Area {
+        x: r.x0,
+        y: r.y0,
+        w: (r.x1 - r.x0).max(0) as usize,
+        h: (r.y1 - r.y0).max(0) as usize,
+    }
 }
 
 /// Fim do grupo que começa em `start`: vai até uma camada que lê o que está
@@ -3498,6 +3589,95 @@ mod tests {
         let warm = draw(48, 40, &items);
         assert_eq!(cold, warm);
         assert_eq!(cache_bytes(), bytes, "sem bitmaps novos");
+        release_cache();
+    }
+
+    /// Bitmaps de camada e de grupo pintados na última `draw_list`.
+    fn bitmaps() -> usize {
+        STATS.with(|s| s.get().0)
+    }
+
+    /// Uma camada parada e o que vem por cima de uma viva, com o dano de
+    /// outra coisa andando pela tela: a partir do segundo quadro o que está
+    /// parado vem do cache, seja qual for a área, e sai igual a pintar tudo.
+    #[test]
+    fn still_content_is_painted_once_for_every_damage() {
+        let mut still = Layer::new(Rect::new(0.0, 0.0, 60.0, 40.0));
+        still.filters = vec![Filter::Blur(1.0)];
+        let mut live = Layer::new(Rect::new(2.0, 2.0, 6.0, 6.0));
+        live.live = true;
+        live.owner = 3;
+        let items = vec![
+            DisplayItem::PushLayer(Box::new(still)),
+            rect_item(0.0, 40.0, Color::rgba(0, 120, 0, 255)),
+            rect_item(10.0, 10.0, Color::rgba(200, 0, 160, 255)),
+            DisplayItem::PopLayer,
+            DisplayItem::PushLayer(Box::new(live)),
+            rect_item(2.0, 6.0, Color::rgba(0, 0, 200, 255)),
+            DisplayItem::PopLayer,
+            rect_item(0.0, 60.0, Color::rgba(255, 0, 0, 60)),
+        ];
+        release_cache();
+        let full = draw(60, 40, &items);
+        release_cache();
+        let mut px = vec![0u32; 60 * 40];
+        let mut painted = Vec::new();
+        for n in 0..10 {
+            next_frame();
+            // Cada quadro danifica um quadradinho diferente.
+            let (x, y) = ((n * 7 % 50) as f32, (n * 11 % 30) as f32);
+            let mut c = Canvas::new(&mut px, 60, 40);
+            c.set_clip(Rect::new(x, y, 10.0, 10.0));
+            c.fill_rect(Rect::new(0.0, 0.0, 60.0, 40.0), Color::WHITE);
+            c.draw_list(&items, 0.0, 0.0, 1.0, &NoGlyphs);
+            painted.push(bitmaps());
+            for (yy, xx) in (0..10).flat_map(|a| (0..10).map(move |b| (a, b))) {
+                let i = (y as usize + yy) * 60 + x as usize + xx;
+                assert_eq!(px[i], full[i], "quadro {n}, pixel {xx},{yy}");
+            }
+        }
+        assert!(painted[2..].iter().all(|&n| n == 0), "{painted:?}");
+        // Rolando, a posição muda a cada quadro: só o pedaço pedido.
+        release_cache();
+        for n in 0..4 {
+            next_frame();
+            let mut c = Canvas::new(&mut px, 60, 40);
+            c.set_clip(Rect::new(0.0, 38.0, 60.0, 2.0));
+            c.draw_list(&items, 0.0, -(n as f32), 1.0, &NoGlyphs);
+        }
+        assert!(cache_bytes() < 60 * 40 * 4, "{}", cache_bytes());
+        release_cache();
+    }
+
+    /// Um slide já aceso (camada viva, opacidade 1) em volta da foto que se
+    /// aproxima: a de fora não pode virar um bitmap refeito a cada quadro.
+    #[test]
+    fn opaque_live_wrapper_is_not_repainted_around_a_moving_child() {
+        let list = |k: f32| {
+            let mut outer = Layer::new(Rect::new(0.0, 0.0, 40.0 * k, 30.0 * k));
+            outer.live = true;
+            outer.owner = 5;
+            outer.clip = Some(Rect::new(0.0, 0.0, 36.0, 30.0));
+            let mut inner = Layer::new(Rect::new(0.0, 0.0, 40.0, 30.0));
+            inner.live = true;
+            inner.owner = 4;
+            inner.transform = Some(Affine::scale(k, k));
+            vec![
+                DisplayItem::PushLayer(Box::new(outer)),
+                DisplayItem::PushLayer(Box::new(inner)),
+                rect_item(4.0, 20.0, Color::rgba(0, 120, 200, 255)),
+                DisplayItem::PopLayer,
+                DisplayItem::PopLayer,
+            ]
+        };
+        release_cache();
+        let _ = draw(48, 40, &list(1.01));
+        for k in [1.03, 1.05, 1.07, 1.09] {
+            let warm = draw(48, 40, &list(k));
+            assert_eq!(bitmaps(), 0, "escala {k}");
+            release_cache();
+            assert_eq!(warm, draw(48, 40, &list(k)), "escala {k}");
+        }
         release_cache();
     }
 
