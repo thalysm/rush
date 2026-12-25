@@ -6,7 +6,7 @@
 //! de um desenho. Nada aqui existe antes de uma página pedir
 //! `getContext('webgl')`: sem contexto, os ganchos só olham um mapa vazio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rush_dom::NodeId;
@@ -33,6 +33,8 @@ pub(crate) struct GlState {
     pub bitmaps: HashMap<String, Arc<rush_gfx::Image>>,
     /// Quadros de vídeo atuais (copiados da página a cada entrada).
     pub videos: HashMap<u32, Arc<rush_gfx::Image>>,
+    /// Vídeos que um script leu desde [`crate::WebRuntime::take_video_reads`].
+    pub read: HashSet<u32>,
 }
 
 /// Teto de imagens decodificadas guardadas.
@@ -132,6 +134,7 @@ pub(crate) fn drawable(
         let id = NodeId(rt.to_f64(id).map_err(|e| e.value)? as u32);
         return Ok(with(|s| {
             if kind == "video" {
+                s.webgl.read.insert(id.0);
                 let v = s.images.get(format!("__video:{}", id.0).as_str())?;
                 return Some((v.image.clone(), v.width, v.height));
             }
@@ -357,7 +360,10 @@ fn dom_source(rt: &mut Runtime, v: Value) -> Result<Option<DomImage>, Value> {
         }
         "video" => {
             let id = num(rt, 1)? as u32;
-            Ok(with(|s| s.webgl.videos.get(&id).map(|i| image_to_dom(i))))
+            Ok(with(|s| {
+                s.webgl.read.insert(id);
+                s.webgl.videos.get(&id).map(|i| image_to_dom(i))
+            }))
         }
         "canvas" => {
             let id = NodeId(num(rt, 1)? as u32);

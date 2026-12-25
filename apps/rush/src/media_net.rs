@@ -28,6 +28,8 @@ const BEHIND: u64 = 8 << 20;
 const CAP_RANGED: u64 = 64 << 20;
 const CAP_WHOLE: u64 = 128 << 20;
 const CAP_TIGHT: u64 = 16 << 20;
+/// Sem faixas, um arquivo até este tamanho vem inteiro de uma vez.
+const SMALL: u64 = 16 << 20;
 /// Mídia guardada no processo a partir da qual vale [`CAP_TIGHT`].
 const TIGHT: usize = 256 << 20;
 /// Sem nenhum byte por este tempo, avisa a página (`stalled`) e, depois,
@@ -165,6 +167,16 @@ impl St {
         if let Some(t) = self.urgent() {
             let near = at <= t && (!ranged || t - at <= NEAR);
             return if near { Verdict::Go } else { Verdict::Stop };
+        }
+        // Chegou ao fim: a conexão só fecha direito se o corpo termina. E sem
+        // faixas, parar no meio de um arquivo pequeno prenderia uma das
+        // poucas conexões do servidor, que os outros vídeos esperam.
+        let done = self.total.is_some_and(|t| at >= t);
+        let small = !ranged
+            && self.total.is_some_and(|t| t <= SMALL)
+            && STORED.load(Ordering::Relaxed) <= TIGHT;
+        if done || small {
+            return Verdict::Go;
         }
         let useful = self.wants.values().any(|w| {
             let from = if ranged { w.pos } else { 0 };

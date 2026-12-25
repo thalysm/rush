@@ -1830,6 +1830,7 @@ impl App {
             | ToBrowser::FetchStream { .. }
             | ToBrowser::StreamCancel(_)
             | ToBrowser::StreamAck { .. }
+            | ToBrowser::NextFrame(_)
             | ToBrowser::WsOpen { .. }
             | ToBrowser::WsSend { .. }
             | ToBrowser::WsClose { .. }

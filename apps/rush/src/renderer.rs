@@ -790,6 +790,8 @@ struct Renderer {
     /// Vídeos que a janela compõe (id → recorte e destino do último quadro):
     /// os quadros novos deles não repintam a página.
     composited: video::Shown,
+    /// Vídeos de que a página precisa de todos os quadros.
+    feed: video::Feed,
     /// `RUSH_VIDEO_STATS`: último quadro de vídeo recebido, se ainda não
     /// pintado, e quando o último quadro da página foi enviado.
     vstat_rx: Option<Instant>,
@@ -999,6 +1001,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         shown_gen: 0,
         frame_seq: 0,
         composited: HashMap::new(),
+        feed: video::Feed::default(),
         vstat_rx: None,
         vstat_pending: false,
         vstat_sent: None,
@@ -1361,6 +1364,7 @@ impl Renderer {
             self.apply_dom_changes();
             self.maybe_frame();
             self.share.frame(t1.elapsed() + (t_js - t0));
+            self.ask_frames();
             self.drag_tick();
             self.fill_tick();
             self.queue_fonts();
@@ -1914,6 +1918,7 @@ impl Renderer {
                 self.shot.hold_frame(id, w, h, rgba);
             }
             ToRenderer::MediaFrame { id, w, h, rgba } => {
+                self.feed.came(id);
                 if crate::vstats::on() {
                     let now_i = Instant::now();
                     if let Some(t) = self.vstat_rx {
@@ -1964,6 +1969,7 @@ impl Renderer {
                 // primeiro quadro (ou uma mudança de tamanho) refaz o layout,
                 // que lê esta chave em `paint_replaced`.
                 let composited = self.composited.contains_key(&id);
+                let known = old.as_ref().is_some_and(|o| (o.width, o.height) == (w, h));
                 let swapped = match (old, p.live.as_mut()) {
                     (Some(old), Some(l)) if (old.width, old.height) == (w, h) => {
                         let new = HashMap::from([(Arc::as_ptr(&old), img)]);
@@ -1983,10 +1989,14 @@ impl Renderer {
                     _ => false,
                 };
                 if !swapped {
-                    if let Some(l) = p.live.as_mut() {
-                        l.invalidate();
+                    // Fora da página (escondido, lido por um canvas), nada na
+                    // tela depende dele: o próximo layout lê o quadro novo.
+                    if !known {
+                        if let Some(l) = p.live.as_mut() {
+                            l.invalidate();
+                        }
+                        self.full = true;
                     }
-                    self.full = true;
                 }
             }
             ToRenderer::StorageData { id: 0, entries } => {
@@ -4471,7 +4481,11 @@ impl Renderer {
             }
         };
         self.frame_seq += 1;
-        let (videos, stale) = video::layers(
+        let video::Layers {
+            videos,
+            stale,
+            mine,
+        } = video::layers(
             &live.tree,
             &p.page.images,
             s,
@@ -4486,6 +4500,7 @@ impl Renderer {
         self.raster
             .cover(boxes.map(|(r, _)| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)));
         // Vídeos que a janela deixou de compor: o próximo quadro os pinta.
+        self.feed.mine = mine;
         let [page, pinned] = stale;
         self.damage.extend(page);
         self.fixed_damage.extend(pinned);
@@ -5082,6 +5097,7 @@ mod tests {
             shown_gen: 0,
             frame_seq: 0,
             composited: HashMap::new(),
+            feed: video::Feed::default(),
             vstat_rx: None,
             vstat_pending: false,
             vstat_sent: None,

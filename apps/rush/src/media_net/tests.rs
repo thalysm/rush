@@ -172,6 +172,18 @@ fn without_ranges_it_goes_in_order_and_starts_over_when_needed() {
     assert_eq!(f.log().len(), 1);
 }
 
+/// Uma conexão em espera é uma vaga a menos para os outros vídeos da página.
+#[test]
+fn without_ranges_a_small_or_finished_file_lets_go_of_the_connection() {
+    for size in [100_000, 3 * MB] {
+        let (_f, n) = start(Fake::new(numbered(size), false));
+        n.want(0, 0, 1000, 50_000);
+        until("soltar a conexão", || {
+            n.inner.lanes.load(Ordering::Relaxed) == 0 && n.status().complete
+        });
+    }
+}
+
 #[test]
 fn memory_has_a_ceiling_and_what_was_dropped_comes_back() {
     let (f, n) = start(Fake::new(numbered(100 * MB), true));

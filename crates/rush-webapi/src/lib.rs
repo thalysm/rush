@@ -1940,6 +1940,11 @@ impl WebRuntime {
         std::mem::take(&mut self.st_mut().media_cmds)
     }
 
+    /// Vídeos cujo quadro um script leu (`drawImage`, `texImage2D`).
+    pub fn take_video_reads(&mut self) -> std::collections::HashSet<u32> {
+        std::mem::take(&mut self.st_mut().webgl.read)
+    }
+
     /// Pedido pendente de tela cheia (`requestFullscreen` / `exitFullscreen`).
     pub fn take_fullscreen_request(&mut self) -> Option<bool> {
         self.st_mut().fullscreen_req.take()

@@ -20,7 +20,7 @@ use crate::spell::{SpellAsk, SpellReply};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -898,6 +898,10 @@ pub enum ToBrowser {
         id: u32,
         bytes: u32,
     },
+    /// A página mostra ela mesma o vídeo, ou o copiou para um canvas: quer o
+    /// próximo quadro dele ([`ToRenderer::MediaFrame`]). Sem isto só chega um
+    /// de vez em quando.
+    NextFrame(u32),
     WsOpen {
         id: u32,
         url: String,
@@ -2296,6 +2300,11 @@ impl ToBrowser {
                 e.u32(*bytes);
                 e.finish()
             }
+            ToBrowser::NextFrame(id) => {
+                let mut e = Enc::new(216);
+                e.u32(*id);
+                e.finish()
+            }
             ToBrowser::WsOpen { id, url, protocols } => {
                 let mut e = Enc::new(19);
                 e.u32(*id);
@@ -2883,6 +2892,7 @@ impl ToBrowser {
                 id: d.u32()?,
                 bytes: d.u32()?,
             },
+            216 => ToBrowser::NextFrame(d.u32()?),
             19 => {
                 let id = d.u32()?;
                 let url = d.str(MAX_URL)?;

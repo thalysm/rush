@@ -6,19 +6,82 @@
 //! página de volta onde o vídeo não aparece. Filtro, giro e mistura não: esses
 //! vídeos são pintados na página, quadro a quadro.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rush_engine::{Images, LayoutTree};
 use rush_gfx::{Affine, Blend, Color, DisplayItem, Image, Layer, Radii, Rect};
-use rush_ipc::{IRect, VideoLayer};
+use rush_ipc::{IRect, ToBrowser, VideoLayer};
 use rush_paint::Canvas;
 use rush_text::Fonts;
 
+use super::Renderer;
 use crate::raster;
 
 /// Recorte e destino de cada vídeo composto no último quadro.
 pub(super) type Shown = HashMap<u32, (IRect, [f32; 4])>;
+
+/// Os vídeos de que a página precisa de todos os quadros, e não só da amostra
+/// que o navegador manda quando é a janela que os mostra.
+#[derive(Default)]
+pub(super) struct Feed {
+    /// Pintados na página e à vista, no último quadro.
+    pub(super) mine: HashSet<u32>,
+    /// Pedidos ainda sem resposta: um por vez, e quem está ocupado não acumula
+    /// quadros.
+    asked: HashSet<u32>,
+}
+
+impl Feed {
+    pub(super) fn came(&mut self, id: u32) {
+        self.asked.remove(&id);
+    }
+}
+
+impl Renderer {
+    /// Pede o próximo quadro dos vídeos pintados aqui ou lidos por scripts.
+    pub(super) fn ask_frames(&mut self) {
+        let js = self.page.as_mut().and_then(|p| p.js.as_mut());
+        let mut want = js.map_or_else(HashSet::new, |js| js.web().take_video_reads());
+        if self.visible {
+            want.extend(&self.feed.mine);
+        }
+        for id in want {
+            if self.feed.asked.insert(id) {
+                self.out.send(&ToBrowser::NextFrame(id));
+            }
+        }
+    }
+}
+
+/// O que [`layers`] achou.
+#[derive(Default)]
+pub(super) struct Layers {
+    pub(super) videos: Vec<VideoLayer>,
+    /// Área, nas coordenadas da página e nas da janela, dos que passaram a ser
+    /// pintados na página: o que há lá é um quadro velho.
+    pub(super) stale: [Vec<Rect>; 2],
+    /// Os que a página pinta e estão à vista.
+    pub(super) mine: HashSet<u32>,
+}
+
+/// Onde `list[at]` aparece: transformações e filtros das camadas em volta.
+fn area(list: &[DisplayItem], at: usize) -> Rect {
+    let mut open: Vec<&Layer> = Vec::new();
+    for it in &list[..at] {
+        match it {
+            DisplayItem::PushLayer(l) => open.push(l),
+            DisplayItem::PopLayer => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open.iter().rev().fold(list[at].bounds(), |r, l| {
+        let r = r.outset(l.filter_margin());
+        l.transform.as_ref().map_or(r, |m| m.map_rect(&r))
+    })
+}
 
 /// Onde a janela põe um vídeo, nas coordenadas da lista.
 #[derive(Debug, PartialEq)]
@@ -150,8 +213,7 @@ fn matte(px: &mut [u32], (w, h): (u32, u32), paint: impl Fn(u32, &mut Canvas)) {
 
 /// Os vídeos visíveis deste quadro. A camada por cima só vai quando muda
 /// (`damage` a toca ou a posição mudou). `clear`: a página não tem fundo
-/// próprio. Devolve também a área, nas coordenadas da página e nas da janela,
-/// dos que passaram a ser pintados na página: o que há lá é um quadro velho.
+/// próprio.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn layers(
     tree: &LayoutTree,
@@ -163,7 +225,7 @@ pub(super) fn layers(
     fonts: &Fonts,
     shown: &mut Shown,
     clear: bool,
-) -> (Vec<VideoLayer>, [Vec<Rect>; 2]) {
+) -> Layers {
     let vids: Vec<(u32, &Arc<Image>)> = images
         .iter()
         .filter_map(|(k, pic)| {
@@ -171,11 +233,10 @@ pub(super) fn layers(
             Some((id, &pic.image))
         })
         .collect();
-    let mut out: Vec<VideoLayer> = Vec::new();
-    let mut stale = [Vec::new(), Vec::new()];
+    let mut found = Layers::default();
     if vids.is_empty() {
         shown.clear();
-        return (out, stale);
+        return found;
     }
     let whole = Rect::new(0.0, 0.0, pw as f32, ph as f32);
     let page = (-(scroll.0 as f32), -(scroll.1 as f32));
@@ -187,22 +248,25 @@ pub(super) fn layers(
             let Some(&(id, _)) = vids.iter().find(|(_, img)| Arc::ptr_eq(img, image)) else {
                 continue;
             };
-            if out.iter().any(|l| l.id == id) {
+            if found.videos.iter().any(|l| l.id == id) {
                 continue;
             }
-            let at = place(list, i)
-                .filter(|p| !(p.partial && clear) && out.len() < rush_ipc::MAX_VIDEO_LAYERS);
+            let at = place(list, i).filter(|p| {
+                !(p.partial && clear) && found.videos.len() < rush_ipc::MAX_VIDEO_LAYERS
+            });
+            let (dx, dy) = if fixed { (0.0, 0.0) } else { page };
+            let map = |r: &Rect| Rect::new(r.x * s + dx, r.y * s + dy, r.w * s, r.h * s);
             let Some(p) = at else {
+                let r = area(list, i);
+                let seen = map(&r).intersect(&whole);
+                if seen.w > 0.0 && seen.h > 0.0 {
+                    found.mine.insert(id);
+                }
                 if shown.contains_key(&id) {
-                    let same = HashMap::from([(Arc::as_ptr(image), image.clone())]);
-                    super::anim::swap(&mut list.clone(), &same, |_, r| {
-                        stale[fixed as usize].push(r);
-                    });
+                    found.stale[fixed as usize].push(r);
                 }
                 continue;
             };
-            let (dx, dy) = if fixed { (0.0, 0.0) } else { page };
-            let map = |r: &Rect| Rect::new(r.x * s + dx, r.y * s + dy, r.w * s, r.h * s);
             let dest = map(&p.rect);
             let vis = raster::snap(map(&p.clip).intersect(&dest)).intersect(&whole);
             if vis.w < 1.0 || vis.h < 1.0 {
@@ -255,7 +319,7 @@ pub(super) fn layers(
                 px
             });
             shown.insert(id, (clip, d));
-            out.push(VideoLayer {
+            found.videos.push(VideoLayer {
                 id,
                 dest: d.map(|v| v.clamp(-1.0e6, 1.0e6)),
                 clip,
@@ -263,8 +327,8 @@ pub(super) fn layers(
             });
         }
     }
-    shown.retain(|id, _| out.iter().any(|l| l.id == *id));
-    (out, stale)
+    shown.retain(|id, _| found.videos.iter().any(|l| l.id == *id));
+    found
 }
 
 #[cfg(test)]

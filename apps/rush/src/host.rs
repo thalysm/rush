@@ -16,7 +16,7 @@
 //! Uma thread por renderer lê o cano; um grupo de threads atende a rede; um
 //! vigia manda batimentos (`Ping`) e encerra quem não responde.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -186,6 +186,8 @@ struct Shared {
     busy: Arc<crate::sleep::Busy>,
     /// Pedidos de rede (aba "Rede" das ferramentas de desenvolvedor).
     netlog: Arc<crate::netlog::NetLog>,
+    /// Vídeos de que a página espera o próximo quadro.
+    frames_asked: Mutex<HashSet<u32>>,
 }
 
 impl Shared {
@@ -492,6 +494,7 @@ impl Host {
         };
         let shared = Arc::new(Shared {
             netlog: Arc::default(),
+            frames_asked: Mutex::default(),
             id,
             writer: Mutex::new(Some(to_child)),
             lock: Mutex::new(None),
@@ -1054,6 +1057,13 @@ fn spawn_reader(
                     ToBrowser::StreamAck { id, bytes } => {
                         if let Some(f) = shared.flow(id) {
                             f.ack(bytes as usize);
+                        }
+                    }
+                    ToBrowser::NextFrame(id) => {
+                        if let Ok(mut asked) = shared.frames_asked.lock() {
+                            if asked.len() < MAX_FRAMES_ASKED {
+                                asked.insert(id);
+                            }
                         }
                     }
                     ToBrowser::WsOpen { id, url, protocols } => {
@@ -2214,6 +2224,7 @@ mod tests {
             let tx = Mutex::new(tx);
             let shared = Arc::new(Shared {
                 netlog: Arc::default(),
+                frames_asked: Mutex::default(),
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 writer: Mutex::new(Some(Box::new(w_in))),
                 lock: Mutex::new(Some(lock.into())),
@@ -2792,15 +2803,17 @@ mod tests {
     }
 }
 
-/// Quadros de vídeo que ainda vão ao renderer: o primeiro, os de tamanho
-/// novo e um a cada [`RENDERER_FRAME_EVERY`] (para `drawImage(video)` e
-/// capturas). A janela recebe todos.
+/// Quadros de vídeo que vão ao renderer: o primeiro, os de tamanho novo, os
+/// que ele pede (`ToBrowser::NextFrame`) e um a cada
+/// [`RENDERER_FRAME_EVERY`] (capturas). A janela recebe todos.
 #[derive(Default)]
 struct FrameForward {
     last: Option<(u32, u32, Instant)>,
 }
 
 const RENDERER_FRAME_EVERY: Duration = Duration::from_millis(500);
+/// Pedidos de quadro guardados por página, no máximo.
+const MAX_FRAMES_ASKED: usize = 64;
 
 fn forward_video_frame(
     sh: &Shared,
@@ -2830,9 +2843,11 @@ fn forward_video_frame(
         },
     );
     let now = Instant::now();
+    let asked = sh.frames_asked.lock().is_ok_and(|mut a| a.remove(&id));
     let send = {
         let mut f = fwd.lock().unwrap_or_else(|e| e.into_inner());
         let due = match f.last {
+            _ if asked => true,
             None => true,
             Some((lw, lh, t)) => {
                 (lw, lh) != (w, h) || now.duration_since(t) >= RENDERER_FRAME_EVERY

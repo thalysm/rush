@@ -909,6 +909,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             id: 9,
             bytes: 1 << 20,
         },
+        ToBrowser::NextFrame(7),
         ToBrowser::WsClose {
             id: 3,
             code: 1000,
