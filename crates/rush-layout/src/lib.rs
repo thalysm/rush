@@ -241,6 +241,10 @@ struct CachedBlock {
     x: f32,
     y: f32,
     height: f32,
+    /// Flutuantes de fora que chegavam ao bloco, e os que ele deixou para
+    /// quem vem depois. Relativos ao canto dele (ver [`FloatBox::seen_from`]).
+    beside: Vec<FloatBox>,
+    added: Vec<FloatBox>,
     items: Vec<It>,
     links: Vec<LinkArea>,
     /// Trechos que não podem ser cortados entre colunas.
@@ -1282,6 +1286,42 @@ struct FloatBox {
     x1: f32,
     top: f32,
     bottom: f32,
+}
+
+impl FloatBox {
+    fn translate(&self, dx: f32, dy: f32) -> FloatBox {
+        FloatBox {
+            left: self.left,
+            x0: self.x0 + dx,
+            x1: self.x1 + dx,
+            top: self.top + dy,
+            bottom: self.bottom + dy,
+        }
+    }
+
+    /// Como um bloco em (`x`, `y`), que não olha acima do próprio topo, vê o
+    /// flutuante: `None` se ele já acabou ali; onde começou só importa se
+    /// for mais embaixo.
+    fn seen_from(&self, x: f32, y: f32) -> Option<FloatBox> {
+        let f = self.translate(-x, -y);
+        (self.bottom > y).then_some(FloatBox {
+            top: f.top.max(0.0),
+            ..f
+        })
+    }
+
+    /// Os mesmos, a menos do arredondamento de quem desceu a página.
+    fn alike(a: &[FloatBox], b: &[FloatBox]) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.left == b.left
+                    && near(a.x0, b.x0)
+                    && near(a.x1, b.x1)
+                    && near(a.top, b.top)
+                    && near(a.bottom, b.bottom)
+            })
+    }
 }
 
 /// Contadores de trabalho do layout (`RUSH_LAYOUT_STATS=1` imprime no stderr).
@@ -2568,7 +2608,6 @@ impl<'a> Lay<'a> {
             && (node.0 as usize) < self.orig_nodes
             && !self.counted.contains(&node)
             && s.position == Position::Static
-            && (bfc || !self.floats_below(y))
             && !s.has_transform()
             && !s.will_animate
             && !s.grid_cols.as_ref().is_some_and(|g| g.subgrid)
@@ -2587,9 +2626,20 @@ impl<'a> Lay<'a> {
         if !bfc {
             self.ask_floats(y);
         }
+        // Um parágrafo ao lado de uma figura só muda se a figura andar em
+        // relação a ele: numa página longa da Wikipédia, quase todo o texto
+        // está ao lado de alguma.
+        let beside: Vec<FloatBox> = match cacheable && !bfc {
+            true => self
+                .floats
+                .iter()
+                .filter_map(|f| f.seen_from(x, y))
+                .collect(),
+            false => Vec::new(),
+        };
         if cacheable {
             if let Some(cb) = self.block_cache.get(&node) {
-                if cb.key == bkey {
+                if cb.key == bkey && FloatBox::alike(&cb.beside, &beside) {
                     Stats::bump(&self.stats.cache_hits);
                     let dx = x - cb.x;
                     let dy = y - cb.y;
@@ -2617,6 +2667,8 @@ impl<'a> Lay<'a> {
                     if let Some(log) = &mut self.break_log {
                         log.extend(cb.breaks.iter().map(|b| (b.0 + dy, b.1 + dy)));
                     }
+                    self.floats
+                        .extend(cb.added.iter().map(|f| f.translate(x, y)));
                     self.kept += cb.items.len();
                     self.out = BoxOut {
                         rect: cb.out.rect.translate(dx, dy),
@@ -3219,7 +3271,6 @@ impl<'a> Lay<'a> {
             // Guardar um bloco repete os itens dos que ele contém: os grandes
             // só valem a pena quando quase nada deles já está guardado.
             && (item_count <= 96 || (self.kept - entry_kept) * 2 < item_count)
-            && self.floats.len() == entry_floats
             && asked >= y
             && self.volatile == entry_volatile
             && self.pend.len() == start.pend
@@ -3237,6 +3288,11 @@ impl<'a> Lay<'a> {
                     x,
                     y,
                     height: bh,
+                    beside,
+                    added: self.floats[entry_floats..]
+                        .iter()
+                        .map(|f| f.translate(-x, -y))
+                        .collect(),
                     items: self.items[start.items..].to_vec(),
                     links: self.links[start.links..].to_vec(),
                     breaks: match &self.break_log {
