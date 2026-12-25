@@ -918,3 +918,32 @@ fn the_page_chooses_the_pointer() {
     ];
     assert_eq!(seen, want, "{out}");
 }
+
+#[test]
+fn a_click_reaches_what_slid_into_place() {
+    let (host, _) = serve(&[(
+        "/",
+        "",
+        concat!(
+            "<!doctype html><style>body{margin:0}#m{width:50px;height:20px;overflow:hidden;\
+             transition:transform .2s linear}#m.x{transform:translateX(300px)}\
+             #b{height:20px}</style><div id=m><div id=b>b</div></div>",
+            title_log!(),
+            "<script>onclick=e=>L('em:'+(e.target.id||'fora'));\
+             ontransitionend=()=>L('parou');setTimeout(()=>m.className='x',100)</script>"
+        ),
+    )]);
+    let out = drive(
+        "deslizou",
+        &format!("http://{host}/"),
+        "until parou
+wait 200
+click 320 10
+until em:b
+click 20 10
+until em:fora
+title
+",
+    );
+    has(&out, &["parou em:b em:fora"]);
+}

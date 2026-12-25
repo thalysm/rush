@@ -163,6 +163,49 @@ pub struct LiveStats {
     pub colors: usize,
 }
 
+/// As caixas de [`Live`] com as transformações que estão na tela
+/// ([`Live::seen`]).
+pub struct Seen<'a> {
+    live: &'a Live,
+    doc: &'a Document,
+    moves: rush_dom::NodeMap<Affine>,
+}
+
+impl Seen<'_> {
+    fn put(&self, n: NodeId, mut a: Anchor) -> Anchor {
+        let mut up = (!self.moves.is_empty() && n.index() < self.doc.len()).then_some(n);
+        while let Some(n) = up {
+            if let Some(t) = self.moves.get(&n) {
+                a.rect = t.map_rect(&a.rect);
+            }
+            up = self.doc.flat_parent(n);
+        }
+        a
+    }
+
+    /// A caixa de `n`.
+    pub fn anchor(&self, n: NodeId) -> Option<Anchor> {
+        Some(self.put(n, self.live.anchor(n)?))
+    }
+
+    /// O retângulo de `n` que tem o ponto `(x, y)` (na página ou, se a caixa
+    /// é fixa, na janela), ou a caixa toda. Um texto quebrado em linhas tem
+    /// um retângulo por linha, e o canto entre elas não é dele.
+    pub fn part_at(&self, n: NodeId, (x, y): (f32, f32)) -> Option<Anchor> {
+        let a = self.live.anchor(n)?;
+        let Some(ps) = self.live.parts.get(&n) else {
+            return Some(self.put(n, a));
+        };
+        let [dx, dy] = self.live.stuck.shift(n, a.fixed);
+        ps.iter()
+            .map(|r| {
+                let rect = r.translate(dx, dy);
+                self.put(n, Anchor { rect, ..a })
+            })
+            .find(|a| a.rect.contains(x, y))
+    }
+}
+
 /// Documento com estado dinâmico e o layout corrente.
 pub struct Live {
     pub tree: LayoutTree,
@@ -1110,21 +1153,14 @@ impl Live {
         })
     }
 
-    /// O retângulo de `n` que tem o ponto `(x, y)` (na página ou, se a caixa
-    /// é fixa, na janela), ou a caixa toda. Um texto quebrado em linhas tem
-    /// um retângulo por linha, e o canto entre elas não é dele.
-    pub fn part_at(&self, n: NodeId, (x, y): (f32, f32)) -> Option<Anchor> {
-        let a = self.anchor(n)?;
-        match self.parts.get(&n) {
-            Some(ps) => {
-                let [dx, dy] = self.stuck.shift(n, a.fixed);
-                let rect = *ps.iter().find(|r| r.contains(x - dx, y - dy))?;
-                Some(Anchor {
-                    rect: rect.translate(dx, dy),
-                    ..a
-                })
-            }
-            None => Some(a),
+    /// As caixas onde a pessoa as vê em `now`, para achar o que está sob o
+    /// ponteiro: um menu que deslizou por `transform` recebe o clique onde
+    /// ele parou, e não onde o layout o pôs.
+    pub fn seen<'a>(&'a self, doc: &'a Document, now: f64) -> Seen<'a> {
+        Seen {
+            live: self,
+            doc,
+            moves: self.moves(now),
         }
     }
 
@@ -1209,19 +1245,18 @@ impl Live {
         now: f64,
     ) -> Option<Update> {
         let mut set: Vec<NodeId> = match point {
-            None => Vec::new(),
-            Some((doc, view)) => self
-                .sensitive
-                .iter()
-                .copied()
-                .filter(|n| {
-                    self.anchor(*n).is_some_and(|a| {
+            Some((doc, view)) if !self.sensitive.is_empty() => {
+                let seen = self.seen(&page.doc, now);
+                let under = |n: &NodeId| {
+                    self.anchors.get(n).is_some_and(|a| {
                         let at = if a.fixed { view } else { doc };
-                        self.part_at(*n, at)
+                        seen.part_at(*n, at)
                             .is_some_and(|a| a.rect.contains(at.0, at.1))
                     })
-                })
-                .collect(),
+                };
+                self.sensitive.iter().copied().filter(under).collect()
+            }
+            _ => Vec::new(),
         };
         set.sort_unstable();
         if set == self.hover {
@@ -3962,6 +3997,27 @@ mod tests {
         assert_eq!(bg(&l).r, 0);
         assert_eq!(l.next_frame(1200.0, view), None, "ocioso");
         assert_eq!(l.stats.layouts, 1);
+    }
+
+    #[test]
+    fn the_pointer_finds_what_slid() {
+        let p = page(
+            "<style>body { margin: 0 } #m { width: 100px; height: 20px; overflow: hidden;\
+             animation: s 1s linear both } #a { display: block; height: 20px }\
+             #a:hover { color: red } @keyframes s { to { transform: translateX(200px) } }</style>\
+             <div id=m><a id=a>menu</a></div>",
+        );
+        let a = el(&p, "a");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        l.frame(&p, 0.0, Rect::new(0.0, 0.0, 400.0, 300.0), &Mono);
+        let x = |l: &Live, now| l.seen(&p.doc, now).anchor(a).unwrap().rect.x;
+        assert_eq!(x(&l, 0.0), 0.0);
+        assert!((x(&l, 500.0) - 100.0).abs() < 1e-3, "no meio do caminho");
+        assert_eq!(x(&l, 1500.0), 200.0);
+        // Onde ele estava não há mais nada; o `:hover` é de onde ele parou.
+        let (was, is) = ((50.0, 10.0), (250.0, 10.0));
+        assert!(l.hover_at(&p, Some((was, was)), &Mono, 1500.0).is_none());
+        assert!(l.hover_at(&p, Some((is, is)), &Mono, 1500.0).is_some());
     }
 
     #[test]
