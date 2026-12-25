@@ -185,54 +185,31 @@ fn spawn(tx: Sender<Event>) -> Option<Sender<Cmd>> {
     Some(cmd)
 }
 
-/// Caixa em volta de `r` depois da transformação.
-fn map(m: &Affine, r: &Rect) -> Rect {
-    let c = [
-        m.apply(r.x, r.y),
-        m.apply(r.x + r.w, r.y),
-        m.apply(r.x, r.y + r.h),
-        m.apply(r.x + r.w, r.y + r.h),
-    ];
-    let min = |f: fn(&(f32, f32)) -> f32| c.iter().map(f).fold(f32::MAX, f32::min);
-    let max = |f: fn(&(f32, f32)) -> f32| c.iter().map(f).fold(f32::MIN, f32::max);
-    let (x, y) = (min(|p| p.0), min(|p| p.1));
-    Rect {
-        x,
-        y,
-        w: max(|p| p.0) - x,
-        h: max(|p| p.1) - y,
-    }
-}
-
 /// Troca nas listas de desenho as imagens de `new` (pelo endereço da atual).
-/// `area(clip, espalha)` recebe a área de cada troca nas coordenadas da lista
-/// e diz se ela está à vista; `espalha`: há filtro por cima (borrão, sombra).
-fn swap(
+/// `area` recebe onde cada troca aparece, nas coordenadas da lista: contam as
+/// transformações e os filtros das camadas em volta.
+pub(super) fn swap(
     items: &mut [DisplayItem],
     new: &HashMap<*const Image, Arc<Image>>,
-    mut area: impl FnMut(*const Image, Rect, bool),
+    mut area: impl FnMut(*const Image, Rect),
 ) {
-    // Do espaço de cada grupo aberto para o da lista, e se algum tem filtro.
-    let mut stack: Vec<(Option<Affine>, bool)> = Vec::new();
+    // Folga dos filtros e transformação de cada camada aberta.
+    let mut open: Vec<(f32, Option<Affine>)> = Vec::new();
     for item in items {
-        match item.picture_mut() {
-            DisplayItem::PushLayer(l) => {
-                let (outer, spread) = stack.last().copied().unwrap_or((None, false));
-                let m = match (l.transform, outer) {
-                    (Some(a), Some(b)) => Some(a.then(&b)),
-                    (a, b) => a.or(b),
-                };
-                stack.push((m, spread || !l.filters.is_empty()));
-            }
+        match item.picture() {
+            DisplayItem::PushLayer(l) => open.push((l.filter_margin(), l.transform)),
             DisplayItem::PopLayer => {
-                stack.pop();
+                open.pop();
             }
-            DisplayItem::Image { image, clip, .. } => {
+            DisplayItem::Image { image, .. } => {
                 let old = Arc::as_ptr(image);
-                if let Some(img) = new.get(&old) {
-                    let (m, spread) = stack.last().copied().unwrap_or((None, false));
-                    let r = m.map_or(*clip, |m| map(&m, clip));
-                    area(old, r, spread);
+                let Some(img) = new.get(&old) else { continue };
+                let r = open.iter().rev().fold(item.bounds(), |r, (margin, m)| {
+                    let r = r.outset(*margin);
+                    m.map_or(r, |m| m.map_rect(&r))
+                });
+                area(old, r);
+                if let DisplayItem::Image { image, .. } = item.picture_mut() {
                     *image = img.clone();
                 }
             }
@@ -280,32 +257,14 @@ impl Renderer {
         let tree = &mut live.tree;
         let mut seen: Vec<*const Image> = Vec::new();
         let (damage, fixed) = (&mut self.damage, &mut self.fixed_damage);
-        let full = &mut self.full;
-        let sticky = &tree.sticky;
-        swap(&mut tree.items, &new, |old, r, spread| {
-            // Preso na rolagem: aparece longe do lugar dele na página.
-            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            let stuck = sticky.iter().any(|s| {
-                x >= s.rect.x
-                    && x <= s.rect.x + s.rect.w
-                    && y >= s.rect.y
-                    && y <= s.rect.y + s.rect.h
-            });
-            if stuck || (spread && r.y < bottom + 200.0 && r.y + r.h > top - 200.0) {
-                *full = true;
-            } else if r.y < bottom && r.y + r.h > top && r.w > 0.0 && r.h > 0.0 {
+        swap(&mut tree.items, &new, |old, r| {
+            if r.y < bottom && r.y + r.h > top && r.w > 0.0 && r.h > 0.0 {
                 damage.push(r);
-            } else {
-                return;
+                seen.push(old);
             }
-            seen.push(old);
         });
-        swap(&mut tree.fixed, &new, |old, r, spread| {
-            if spread {
-                *full = true;
-            } else {
-                fixed.push(r);
-            }
+        swap(&mut tree.fixed, &new, |old, r| {
+            fixed.push(r);
             seen.push(old);
         });
         for (old, key) in owner {
@@ -368,7 +327,7 @@ mod tests {
         ];
         let new = HashMap::from([(Arc::as_ptr(&a), c.clone())]);
         let mut areas = Vec::new();
-        swap(&mut items, &new, |_, r, _| areas.push(r.x));
+        swap(&mut items, &new, |_, r| areas.push(r.x));
         assert_eq!(areas, [10.0, 110.0]);
         let shown: Vec<u32> = items
             .iter()

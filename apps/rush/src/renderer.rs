@@ -608,6 +608,7 @@ pub(crate) mod share;
 mod shot;
 mod spell;
 mod sprites;
+mod video;
 mod wheel;
 
 struct PageState {
@@ -788,7 +789,7 @@ struct Renderer {
     frame_seq: u64,
     /// Vídeos que a janela compõe (id → recorte e destino do último quadro):
     /// os quadros novos deles não repintam a página.
-    composited: HashMap<u32, (IRect, [f32; 4])>,
+    composited: video::Shown,
     /// `RUSH_VIDEO_STATS`: último quadro de vídeo recebido, se ainda não
     /// pintado, e quando o último quadro da página foi enviado.
     vstat_rx: Option<Instant>,
@@ -1965,28 +1966,17 @@ impl Renderer {
                 let composited = self.composited.contains_key(&id);
                 let swapped = match (old, p.live.as_mut()) {
                     (Some(old), Some(l)) if (old.width, old.height) == (w, h) => {
+                        let new = HashMap::from([(Arc::as_ptr(&old), img)]);
                         let mut hit = false;
-                        for item in l.tree.items.iter_mut() {
-                            if let rush_gfx::DisplayItem::Image { image, clip, .. } = item {
-                                if std::sync::Arc::ptr_eq(image, &old) {
-                                    *image = img.clone();
-                                    if !composited {
-                                        self.damage.push(*clip);
-                                    }
-                                    hit = true;
+                        let (page, fixed) = (&mut self.damage, &mut self.fixed_damage);
+                        let lists = [(&mut l.tree.items, page), (&mut l.tree.fixed, fixed)];
+                        for (items, damage) in lists {
+                            anim::swap(items, &new, |_, r| {
+                                hit = true;
+                                if !composited {
+                                    damage.push(r);
                                 }
-                            }
-                        }
-                        for item in l.tree.fixed.iter_mut() {
-                            if let rush_gfx::DisplayItem::Image { image, clip, .. } = item {
-                                if std::sync::Arc::ptr_eq(image, &old) {
-                                    *image = img.clone();
-                                    if !composited {
-                                        self.fixed_damage.push(*clip);
-                                    }
-                                    hit = true;
-                                }
-                            }
+                            });
                         }
                         hit
                     }
@@ -4481,6 +4471,24 @@ impl Renderer {
             }
         };
         self.frame_seq += 1;
+        let (videos, stale) = video::layers(
+            &live.tree,
+            &p.page.images,
+            s,
+            scroll,
+            (pw, ph),
+            &video_damage,
+            &self.fonts,
+            &mut self.composited,
+            clear,
+        );
+        let boxes = self.composited.values();
+        self.raster
+            .cover(boxes.map(|(r, _)| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)));
+        // Vídeos que a janela deixou de compor: o próximo quadro os pinta.
+        let [page, pinned] = stale;
+        self.damage.extend(page);
+        self.fixed_damage.extend(pinned);
         let paint_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
         self.clock.frame(now);
         self.clock.cost(paint_us as f64 / 1000.0);
@@ -4496,16 +4504,7 @@ impl Renderer {
             page_width: live.tree.scroll_width.clamp(0.0, MAX_PAGE),
             scroll_x: p.scroll_x.clamp(0.0, MAX_PAGE),
             paint_us,
-            videos: video_layers(
-                &live.tree,
-                &p.page.images,
-                s,
-                scroll,
-                (pw, ph),
-                &video_damage,
-                &self.fonts,
-                &mut self.composited,
-            ),
+            videos,
         };
         if crate::vstats::on() {
             if std::mem::take(&mut self.vstat_pending) {
@@ -4938,114 +4937,6 @@ fn apply_page_selection(p: &mut PageState, a: TextPos, b: TextPos, fonts: &Fonts
         let at = spot(a).zip(spot(b)).filter(|_| a != b);
         js.select_text(&mut p.page, p.sel_text.clone(), at);
     }
-}
-
-/// Os `<video>` visíveis, para a janela compor por cima da página (os
-/// quadros vão direto do decodificador à janela, sem esperar o renderer).
-/// Cada um leva, quando muda (`damage` o toca ou a posição mudou), a camada
-/// do que a página pinta por cima dele: os itens seguintes da display list
-/// (com os recortes e camadas abertos antes) e os `fixed`.
-#[allow(clippy::too_many_arguments)]
-fn video_layers(
-    tree: &rush_engine::LayoutTree,
-    images: &rush_engine::Images,
-    s: f32,
-    scroll: (i32, i32),
-    (pw, ph): (u32, u32),
-    damage: &[Rect],
-    fonts: &Fonts,
-    prev: &mut HashMap<u32, (IRect, [f32; 4])>,
-) -> Vec<rush_ipc::VideoLayer> {
-    let vids: Vec<(u32, &Arc<rush_gfx::Image>)> = images
-        .iter()
-        .filter_map(|(k, pic)| {
-            let id = k.strip_prefix("__video:")?.parse().ok()?;
-            Some((id, &pic.image))
-        })
-        .collect();
-    let mut out: Vec<rush_ipc::VideoLayer> = Vec::new();
-    if vids.is_empty() {
-        prev.clear();
-        return out;
-    }
-    let whole = Rect::new(0.0, 0.0, pw as f32, ph as f32);
-    for (fixed, list) in [(false, &tree.items), (true, &tree.fixed)] {
-        for (i, item) in list.iter().enumerate() {
-            let DisplayItem::Image {
-                rect, clip, image, ..
-            } = item
-            else {
-                continue;
-            };
-            let Some(&(id, _)) = vids.iter().find(|(_, img)| Arc::ptr_eq(*img, image)) else {
-                continue;
-            };
-            if out.len() >= rush_ipc::MAX_VIDEO_LAYERS || out.iter().any(|l| l.id == id) {
-                continue;
-            }
-            let (dx, dy) = if fixed {
-                (0.0, 0.0)
-            } else {
-                (-(scroll.0 as f32), -(scroll.1 as f32))
-            };
-            let dest = Rect::new(rect.x * s + dx, rect.y * s + dy, rect.w * s, rect.h * s);
-            let vis = raster::snap(
-                Rect::new(clip.x * s + dx, clip.y * s + dy, clip.w * s, clip.h * s)
-                    .intersect(&dest),
-            )
-            .intersect(&whole);
-            if vis.w < 1.0 || vis.h < 1.0 {
-                continue;
-            }
-            let ic = IRect {
-                x: vis.x as u32,
-                y: vis.y as u32,
-                w: vis.w as u32,
-                h: vis.h as u32,
-            };
-            let d = [dest.x, dest.y, dest.w, dest.h];
-            let moved = prev.get(&id) != Some(&(ic, d));
-            let touched = damage.iter().any(|r| {
-                let x = r.intersect(&vis);
-                x.w > 0.0 && x.h > 0.0
-            });
-            let overlay = (moved || touched).then(|| {
-                // Só o que vem depois do vídeo pinta por cima dele; antes,
-                // só recortes e camadas (para fechar os pares certos).
-                let above: Vec<DisplayItem> = list
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, it)| {
-                        *j > i
-                            || (*j < i
-                                && matches!(
-                                    it,
-                                    DisplayItem::Clip(_)
-                                        | DisplayItem::PushLayer(_)
-                                        | DisplayItem::PopLayer
-                                ))
-                    })
-                    .map(|(_, it)| it.clone())
-                    .collect();
-                let mut px = vec![0u32; ic.w as usize * ic.h as usize];
-                let mut c = Canvas::new_transparent(&mut px, ic.w, ic.h);
-                c.draw_list(&above, -vis.x, dy - vis.y, s, fonts);
-                if !fixed {
-                    c.draw_list(&tree.fixed, -vis.x, -vis.y, s, fonts);
-                }
-                px
-            });
-            prev.insert(id, (ic, d));
-            out.push(rush_ipc::VideoLayer {
-                id,
-                dest: d.map(|v| v.clamp(-1.0e6, 1.0e6)),
-                clip: ic,
-                overlay,
-            });
-        }
-    }
-    prev.retain(|id, _| out.iter().any(|l| l.id == *id));
-    out
 }
 
 #[cfg(test)]

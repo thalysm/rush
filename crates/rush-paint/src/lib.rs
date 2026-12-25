@@ -475,9 +475,9 @@ impl<'a> Canvas<'a> {
     }
 
     /// Semente de hash de um bitmap guardado: pinturas com buracos de outra
-    /// cor não dividem o cache com a da página.
-    fn seed(&self, base: u64) -> u64 {
-        base | (self.hole as u64) << 32
+    /// cor, ou com outras fontes, não dividem o cache com a da página.
+    fn seed(&self, base: u64, glyphs: &dyn GlyphSource) -> u64 {
+        (base | (self.hole as u64) << 32) ^ glyphs.version().rotate_left(40)
     }
 
     /// Escolhe como os quadros vivos são pintados.
@@ -1915,7 +1915,7 @@ impl<'a> Canvas<'a> {
         let vis_top = (whole.y0 as f32 - oy) / scale;
         let vis_bottom = (whole.y1 as f32 - oy) / scale;
         // Hash do que pode aparecer, área pintada e recorte no fim.
-        let mut h = Fx::new(self.seed(0x6772));
+        let mut h = Fx::new(self.seed(0x6772, glyphs));
         let mut area: Option<Rect> = None;
         let mut end_clip = start_clip;
         let mut j = 0;
@@ -1974,7 +1974,7 @@ impl<'a> Canvas<'a> {
         }
         let key = h.finish();
         let slot = {
-            let mut f = Fx::new(self.seed(0x736c));
+            let mut f = Fx::new(self.seed(0x736c, glyphs));
             f.u64(run.as_ptr() as usize as u64);
             f.u64(run.len() as u64);
             if !shared {
@@ -2372,7 +2372,7 @@ impl<'a> Canvas<'a> {
             && (!l.filters.is_empty() || l.mask.is_some() || inner.len() >= 24);
         let mut cached = None;
         if cacheable {
-            let mut h = Fx::new(self.seed(0x6e6c));
+            let mut h = Fx::new(self.seed(0x6e6c, glyphs));
             h.items(inner);
             h.filters(&l.filters);
             h.mask(l.mask.as_deref());
@@ -2383,7 +2383,7 @@ impl<'a> Canvas<'a> {
             }
             let key = h.finish();
             let slot = {
-                let mut f = Fx::new(self.seed(0x6e73));
+                let mut f = Fx::new(self.seed(0x6e73, glyphs));
                 f.u64(l.owner as u64);
                 // A caixa, e não o endereço da lista: um layout novo refaz
                 // a lista, e a camada segue a mesma.
@@ -2536,7 +2536,7 @@ impl<'a> Canvas<'a> {
         if lw == 0 || lh == 0 || lw * lh > LIVE_MAX_PX {
             return false;
         }
-        let mut h = Fx::new(self.seed(0x6c69));
+        let mut h = Fx::new(self.seed(0x6c69, glyphs));
         h.items(inner);
         h.filters(&l.filters);
         h.mask(l.mask.as_deref());
@@ -2545,7 +2545,7 @@ impl<'a> Canvas<'a> {
         h.u64(((lw as u64) << 32) | lh as u64);
         let key = h.finish();
         let slot = {
-            let mut f = Fx::new(self.seed(0x6c73));
+            let mut f = Fx::new(self.seed(0x6c73, glyphs));
             f.u64(l.owner as u64);
             f.f(scale);
             f.finish()
@@ -2664,14 +2664,14 @@ impl<'a> Canvas<'a> {
         let (x0, y0) = ((r.x * s).floor() as i32, (r.y * s).floor() as i32);
         let w = ((r.right() * s).ceil() as i32 - x0).max(0) as usize;
         let h = ((r.bottom() * s).ceil() as i32 - y0).max(0) as usize;
-        let mut k = Fx::new(self.seed(0x636e));
+        let mut k = Fx::new(self.seed(0x636e, glyphs));
         k.items(inner);
         k.f(s);
         k.u64(((x0 as u32 as u64) << 32) | y0 as u32 as u64);
         k.u64(((w as u64) << 32) | h as u64);
         let key = k.finish();
         let slot = {
-            let mut f = Fx::new(self.seed(0x6373));
+            let mut f = Fx::new(self.seed(0x6373, glyphs));
             f.u64(l.owner as u64);
             f.f(s);
             f.finish()
@@ -3514,6 +3514,7 @@ type GlyphRun = Vec<(f32, f32, GlyphBitmap)>;
 /// Pré-resolve os glifos dos itens de texto visíveis na thread principal para
 /// que as faixas paralelas rasterizem sem depender de `GlyphSource: Sync`.
 struct TextSnapshot {
+    version: u64,
     entries: std::collections::HashMap<(String, u64), GlyphRun>,
 }
 
@@ -3561,11 +3562,18 @@ impl TextSnapshot {
             });
             entries.insert(k, list);
         }
-        Self { entries }
+        Self {
+            version: glyphs.version(),
+            entries,
+        }
     }
 }
 
 impl GlyphSource for TextSnapshot {
+    fn version(&self) -> u64 {
+        self.version
+    }
+
     fn for_each_glyph(&self, text: &str, font: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap)) {
         self.for_each_glyph_xy(text, font, &mut |x, _, g| f(x, g));
     }
@@ -4045,6 +4053,94 @@ mod tests {
             assert_eq!(bitmaps(), 0, "escala {k}");
             release_cache();
             assert_eq!(warm, draw(48, 40, &list(k)), "escala {k}");
+        }
+        release_cache();
+    }
+
+    /// A fonte da página chega: o texto guardado com a substituta não vale,
+    /// embora o pedido seja o mesmo.
+    #[test]
+    fn a_new_font_repaints_cached_text() {
+        struct Font(u32);
+        impl GlyphSource for Font {
+            fn for_each_glyph(&self, _: &str, _: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap)) {
+                let g = GlyphBitmap {
+                    width: self.0,
+                    height: 4,
+                    coverage: vec![255; self.0 as usize * 4],
+                    ..GlyphBitmap::default()
+                };
+                f(0.0, &g);
+            }
+            fn version(&self) -> u64 {
+                self.0 as u64
+            }
+        }
+        let mut still = Layer::new(Rect::new(0.0, 0.0, 40.0, 20.0));
+        still.filters = vec![Filter::Opacity(0.9)];
+        let mut live = Layer::new(Rect::new(0.0, 0.0, 4.0, 4.0));
+        live.live = true;
+        live.owner = 9;
+        let text = |x: f32| DisplayItem::Text {
+            x,
+            baseline: 8.0,
+            text: "a".into(),
+            font: FontSpec::new(12.0),
+            color: Color::BLACK,
+        };
+        let items = [
+            DisplayItem::PushLayer(Box::new(still)),
+            text(2.0),
+            DisplayItem::PopLayer,
+            DisplayItem::PushLayer(Box::new(live)),
+            DisplayItem::PopLayer,
+            text(20.0),
+        ];
+        let ink = |w: u32| {
+            next_frame();
+            let px = canvas_px(40, 20, |c| {
+                c.clear(Color::WHITE);
+                c.draw_list(&items, 0.0, 0.0, 1.0, &Font(w));
+            });
+            px.iter().filter(|p| **p & 0xff < 128).count()
+        };
+        release_cache();
+        assert_eq!([ink(3), ink(3), ink(7), ink(7)], [24, 24, 56, 56]);
+        release_cache();
+    }
+
+    /// Quadros de uma animação, um de cada vez na memória: iguais nas bordas
+    /// e no fundo, diferentes no meio.
+    #[test]
+    fn frames_that_reuse_the_same_memory_are_different_images() {
+        release_cache();
+        for n in 0..12usize {
+            next_frame();
+            let mut frame = Image {
+                width: 40,
+                height: 20,
+                px: vec![0xffff_ffff; 800],
+            };
+            frame.px[401 + n] = 0xff00_0000;
+            let r = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let mut still = Layer::new(r);
+            still.live = true;
+            still.owner = 11;
+            still.opacity = 0.9;
+            let items = [
+                DisplayItem::PushLayer(Box::new(still)),
+                DisplayItem::Image {
+                    rect: r,
+                    clip: r,
+                    radii: Radii::default(),
+                    image: std::sync::Arc::new(frame),
+                    alpha: 1.0,
+                },
+                DisplayItem::PopLayer,
+            ];
+            let px = draw(40, 20, &items);
+            let ink = px.iter().position(|p| *p & 0xff < 128);
+            assert_eq!(ink, Some(401 + n), "quadro {n}");
         }
         release_cache();
     }

@@ -1040,6 +1040,11 @@ pub trait GlyphSource {
     ) {
         self.for_each_glyph(text, font, &mut |x, g| f(x, 0.0, g));
     }
+    /// Muda quando o mesmo pedido pode dar outros glifos (a fonte da página
+    /// acabou de chegar): um desenho guardado com outra versão não vale.
+    fn version(&self) -> u64 {
+        0
+    }
 }
 
 /// Um glifo de um trecho de texto já moldado, com a face e o id reais (para

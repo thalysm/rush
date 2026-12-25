@@ -14,8 +14,10 @@
 //! tempo sem uso) e esquece entradas paradas há mais de [`IDLE`].
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use rush_gfx::{
@@ -151,7 +153,11 @@ fn frame() -> u64 {
 
 thread_local! {
     static STORE: RefCell<Store> = RefCell::new(Store::default());
+    static IMAGES: RefCell<(u64, Images)> = RefCell::default();
 }
+
+/// As imagens já vistas e o número de cada uma ([`image_id`]).
+type Images = HashMap<*const Image, (Weak<Image>, u64)>;
 
 /// Retira a entrada de `slot` (devolva com [`put`]). Tirar em vez de
 /// emprestar deixa a pintura recursiva usar o cache enquanto isso.
@@ -193,6 +199,7 @@ pub(crate) fn put(mut e: Entry) {
 
 /// Solta entradas paradas há muito tempo (chamado a cada pintura).
 pub(crate) fn expire() {
+    IMAGES.with(|m| m.borrow_mut().1.retain(|_, e| e.0.strong_count() > 0));
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         if s.entries.is_empty() {
@@ -221,6 +228,20 @@ pub fn without_cache<T>(f: impl FnOnce() -> T) -> T {
 /// Bytes ocupados pelo cache de bitmaps desta thread.
 pub fn cache_bytes() -> usize {
     STORE.with(|s| s.borrow().entries.iter().map(Entry::bytes).sum())
+}
+
+/// Um número só para cada imagem. O endereço não serve: o quadro seguinte de
+/// uma animação costuma nascer onde o anterior morreu. Enquanto há um `Weak`
+/// para ela, ninguém reusa o endereço nem muda os pixels no lugar.
+fn image_id(img: &Arc<Image>) -> u64 {
+    IMAGES.with(|m| {
+        let (next, seen) = &mut *m.borrow_mut();
+        let e = seen.entry(Arc::as_ptr(img)).or_insert_with(|| {
+            *next += 1;
+            (Arc::downgrade(img), *next)
+        });
+        e.1
+    })
 }
 
 // ------------------------------------------------------------------ hash
@@ -287,17 +308,8 @@ impl Fx {
         }
     }
 
-    /// Imagem: endereço, tamanho e uma amostra dos pixels (um `Arc` solto
-    /// pode ter o endereço reusado por outra imagem).
-    fn image(&mut self, img: &Image) {
-        self.add(img as *const Image as usize as u64);
-        self.add(((img.width as u64) << 32) | img.height as u64);
-        let n = img.px.len();
-        if n > 0 {
-            for k in 0..16 {
-                self.add(img.px[k * (n - 1) / 15] as u64);
-            }
-        }
+    fn image(&mut self, img: &Arc<Image>) {
+        self.add(image_id(img));
     }
 
     pub fn filters(&mut self, fs: &[Filter]) {

@@ -360,6 +360,8 @@ struct Resolved {
 
 #[derive(Default)]
 struct Registry {
+    /// Quantas vezes a escolha das fontes mudou.
+    version: u64,
     sources: Vec<Source>,
     faces: Vec<Option<Face>>,
     /// Fontes da web por família.
@@ -508,6 +510,7 @@ fn segments(text: &str) -> impl Iterator<Item = (&str, bool)> {
 
 impl Registry {
     fn invalidate(&mut self) {
+        self.version += 1;
         self.chain_ids.clear();
         self.last_chain = None;
         self.chains.clear();
@@ -1887,6 +1890,11 @@ fn premul_over(dst: u32, src: u32) -> u32 {
 }
 
 impl GlyphSource for Fonts {
+    fn version(&self) -> u64 {
+        let owner = self.scope.get().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        owner.wrapping_add(self.reg.borrow().version)
+    }
+
     fn for_each_glyph(&self, text: &str, font: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap)) {
         self.for_each_glyph_xy(text, font, &mut |x, _, g| f(x, g));
     }

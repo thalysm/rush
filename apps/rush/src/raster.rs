@@ -35,9 +35,14 @@ pub struct PageRaster {
     scroll: Option<(i32, i32)>,
     /// Identidade do conteúdo pintado (aba, geração do layout, escala).
     key: u64,
+    /// Com que fontes ele foi pintado ([`GlyphSource::version`]).
+    fonts: u64,
     /// Documento de um quadro sem fundo próprio: o buffer é pré-multiplicado
     /// e o que ele não pinta fica transparente.
     clear: bool,
+    /// Áreas (px do buffer) que outro compõe por cima, como os vídeos: o que
+    /// está pintado nelas pode ser velho ([`check_repaint`]).
+    covered: Vec<Rect>,
 }
 
 impl Default for PageRaster {
@@ -54,7 +59,9 @@ impl PageRaster {
             h: 0,
             scroll: None,
             key: 0,
+            fonts: 0,
             clear: false,
+            covered: Vec::new(),
         }
     }
 
@@ -84,6 +91,13 @@ impl PageRaster {
             self.key = new;
         }
         known
+    }
+
+    /// O que a janela cobriu no quadro que acabou de sair.
+    pub fn cover(&mut self, rects: impl Iterator<Item = Rect>) {
+        if check_repaint() {
+            self.covered = rects.collect();
+        }
     }
 
     /// Esquece o conteúdo (a próxima atualização pinta tudo).
@@ -126,8 +140,10 @@ impl PageRaster {
             self.h = h;
             self.scroll = None;
         }
-        if key != self.key {
-            self.key = key;
+        // Chegou uma fonte: o texto que ficou no mesmo lugar não vem no dano.
+        let fonts = glyphs.version();
+        if (key, fonts) != (self.key, self.fonts) {
+            (self.key, self.fonts) = (key, fonts);
             self.scroll = None;
         }
         rush_paint::next_frame();
@@ -148,6 +164,11 @@ impl PageRaster {
             return (work, Some(whole));
         };
         let mut changed: Option<Rect> = None;
+        // Rola junto com a página, menos o que está preso na janela.
+        let (dx, dy) = ((old.0 - scroll.0) as f32, (old.1 - scroll.1) as f32);
+        for i in 0..self.covered.len() {
+            self.covered.push(self.covered[i].translate(dx, dy));
+        }
         let mut strips = Vec::new();
         let (dx, d) = (scroll.0 - old.0, scroll.1 - old.1);
         if (dx, d) != (0, 0) {
@@ -231,8 +252,12 @@ impl PageRaster {
         let w = self.w as usize;
         let (mut n, mut b) = (0, (w, usize::MAX, 0, 0));
         for (i, (x, y)) in had.iter().zip(&self.px).enumerate() {
-            if far(*x, *y) {
-                let (cx, cy) = (i % w, i / w);
+            let (cx, cy) = (i % w, i / w);
+            let under = |r: &Rect| {
+                let (x, y) = (cx as f32, cy as f32);
+                x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+            };
+            if far(*x, *y) && !self.covered.iter().any(under) {
                 b = (b.0.min(cx), b.1.min(cy), b.2.max(cx), b.3.max(cy));
                 n += 1;
             }
@@ -543,6 +568,28 @@ mod tests {
         assert!(two
             .iter()
             .all(|r| r.union(&Rect::new(2.0, 2.0, 6.0, 8.0)) == *r));
+    }
+
+    #[test]
+    fn a_new_font_repaints_text_that_did_not_move() {
+        struct Font(u64);
+        impl GlyphSource for Font {
+            fn for_each_glyph(&self, _: &str, _: &FontSpec, _: &mut dyn FnMut(f32, &GlyphBitmap)) {}
+            fn version(&self) -> u64 {
+                self.0
+            }
+        }
+        let tree = page();
+        let mut r = PageRaster::new();
+        let mut full = |v| {
+            r.update(&tree, 1, (40, 60), 1.0, (0, 0), &[], &Font(v))
+                .0
+                .full
+        };
+        assert_eq!(
+            [full(1), full(1), full(2), full(2)],
+            [true, false, true, false]
+        );
     }
 
     #[test]
