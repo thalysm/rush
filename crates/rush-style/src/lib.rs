@@ -1517,6 +1517,16 @@ const SVG_VAR_ATTRS: &[&str] = &[
     "stroke-width",
     "fill-opacity",
     "stroke-opacity",
+    "stop-opacity",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "fill-rule",
+    "clip-rule",
+    "clip-path",
+    "display",
+    "visibility",
 ];
 
 /// `dir=auto`: a primeira letra com direção própria manda.
@@ -1746,7 +1756,13 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
         }
     }
     for a in &el.attrs {
-        if a.value.contains("var(") && SVG_VAR_ATTRS.contains(&&*a.name) {
+        // Uma forma (`circle()`, `path()`) no atributo é CSS; `url(#id)` o
+        // desenho lê direto.
+        let shape = &*a.name == "clip-path"
+            && el.ns == rush_dom::Ns::Svg
+            && a.value.contains('(')
+            && !a.value.trim_start().starts_with("url(");
+        if shape || a.value.contains("var(") && SVG_VAR_ATTRS.contains(&&*a.name) {
             css.push_str(&format!("{}: {};", a.name, a.value));
         }
     }

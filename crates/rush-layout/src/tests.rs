@@ -1772,6 +1772,47 @@ fn page_css_paints_inline_svg() {
     assert_eq!((at(4), at(15)), (0x00ff00, 0x0000ff));
 }
 
+/// Recorte com as formas do CSS dentro do desenho, no estilo e no atributo, e
+/// atributos com `var()`.
+#[test]
+fn css_shapes_clip_inside_inline_svg() {
+    let shot = |body: &str| {
+        let t = std_lay(
+            &format!("<svg width=20 height=20 viewBox='0 0 20 20'>{body}</svg>"),
+            ":root{--on:inline;--off:none} svg{display:block}",
+            100.0,
+        );
+        let img = picture(&t).1.clone();
+        let k = img.width as f32 / 20.0;
+        move |x: f32, y: f32| img.px[((y * k) as u32 * img.width + (x * k) as u32) as usize]
+    };
+    let (green, none) = (0xff00_ff00, 0);
+    let rect = "<rect width=20 height=20 fill='#0f0'></rect>";
+    let p = shot(&format!(
+        "<g style='clip-path:path(\"M10 0L20 20H0z\")'>{rect}</g>"
+    ));
+    assert_eq!(
+        (p(10.0, 15.0), p(2.0, 2.0)),
+        (green, none),
+        "path no estilo"
+    );
+    let p = shot(&format!("<g clip-path='inset(5px)'>{rect}</g>"));
+    assert_eq!((p(10.0, 10.0), p(2.0, 10.0)), (green, none), "inset");
+    let p = shot(&format!("<g clip-path='inset(0 round 10px)'>{rect}</g>"));
+    assert_eq!((p(10.0, 0.5), p(1.0, 1.0)), (green, none), "inset redondo");
+    let p = shot(
+        "<rect x=10 width=10 height=10 fill='#0f0' style='clip-path:circle(50%)'></rect>\
+         <rect y=10 width=10 height=10 fill='#0f0' clip-path='polygon(0 0,100% 0,0 100%)'></rect>",
+    );
+    assert_eq!((p(15.0, 5.0), p(10.5, 0.5)), (green, none), "circle");
+    assert_eq!((p(2.0, 12.0), p(9.0, 19.0)), (green, none), "polygon");
+    let p = shot(
+        "<path fill='#0f0' d='M0 0h20v20H0z' display='var(--on)'></path>\
+         <path fill='red' d='M0 0h20v20H0z' display='var(--off)'></path>",
+    );
+    assert_eq!(p(10.0, 10.0), green, "display com var()");
+}
+
 /// Matriz da primeira camada com transformação.
 fn matrices(t: &LayoutTree) -> Vec<rush_gfx::Affine> {
     t.items

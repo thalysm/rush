@@ -3147,6 +3147,16 @@ fn apply_clip_path(buf: &mut [u32], w: usize, h: usize, shape: &ClipShape, u: (f
         let b = (p & 0xff) * k / 255;
         (a << 24) | (r << 16) | (g << 8) | b
     };
+    if let ClipShape::Path { polys, evenodd } = shape {
+        let mut cover = vec![0.0f32; w];
+        for (py, row) in buf.chunks_exact_mut(w.max(1)).take(h).enumerate() {
+            row_cover(&mut cover, py, polys, *evenodd, u, s);
+            for (p, c) in row.iter_mut().zip(&cover) {
+                *p = mul_px(*p, *c);
+            }
+        }
+        return;
+    }
     for py in 0..h {
         let row = py * w;
         let cy = (py as f32 + 0.5 - u.1) * inv_s;
@@ -3196,17 +3206,7 @@ fn apply_clip_path(buf: &mut [u32], w: usize, h: usize, shape: &ClipShape, u: (f
                         }
                     }
                 }
-                ClipShape::Polygon(pts) => {
-                    // 2x2 supersampling para bordas diagonais suaves.
-                    let q = 0.25 * inv_s;
-                    let mut hits = 0u32;
-                    for &(ox, oy) in &[(-q, -q), (q, -q), (-q, q), (q, q)] {
-                        if point_in_polygon(cx + ox, cy + oy, pts) {
-                            hits += 1;
-                        }
-                    }
-                    hits as f32 * 0.25
-                }
+                ClipShape::Path { .. } => return,
             };
             buf[row + px] = mul_px(p, cov);
         }
@@ -3258,22 +3258,55 @@ fn clip_rrect_cov(x: f32, y: f32, r: &Rect, rad: &Radii, inv_s: f32) -> f32 {
     1.0
 }
 
-fn point_in_polygon(x: f32, y: f32, pts: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let n = pts.len();
-    if n < 3 {
-        return false;
-    }
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = pts[i];
-        let (xj, yj) = pts[j];
-        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
-            inside = !inside;
+/// Quanto de cada px da linha `py` fica dentro dos contornos: exato na
+/// horizontal, em quatro alturas na vertical.
+fn row_cover(
+    cover: &mut [f32],
+    py: usize,
+    polys: &[Vec<(f32, f32)>],
+    evenodd: bool,
+    u: (f32, f32),
+    s: f32,
+) {
+    const ROWS: usize = 4;
+    cover.fill(0.0);
+    let end = cover.len() as f32;
+    let mut cross: Vec<(f32, i32)> = Vec::new();
+    for k in 0..ROWS {
+        let y = py as f32 + (k as f32 + 0.5) / ROWS as f32;
+        cross.clear();
+        for p in polys {
+            let Some(last) = p.last() else { continue };
+            let mut a = (last.0 * s + u.0, last.1 * s + u.1);
+            for b in p {
+                let b = (b.0 * s + u.0, b.1 * s + u.1);
+                if (a.1 > y) != (b.1 > y) {
+                    let x = a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1);
+                    cross.push((x, if b.1 > a.1 { 1 } else { -1 }));
+                }
+                a = b;
+            }
         }
-        j = i;
+        cross.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut wind = 0;
+        for i in 0..cross.len().saturating_sub(1) {
+            wind += cross[i].1;
+            let inside = if evenodd { i % 2 == 0 } else { wind != 0 };
+            let (x0, x1) = (cross[i].0.clamp(0.0, end), cross[i + 1].0.clamp(0.0, end));
+            if !inside || x1 <= x0 {
+                continue;
+            }
+            for (px, c) in cover
+                .iter_mut()
+                .enumerate()
+                .take(x1.ceil() as usize)
+                .skip(x0 as usize)
+            {
+                let part = x1.min(px as f32 + 1.0) - x0.max(px as f32);
+                *c += part.max(0.0) / ROWS as f32;
+            }
+        }
     }
-    inside
 }
 
 /// `mask-image`: multiplica o buffer da camada (pré-multiplicado, espaço

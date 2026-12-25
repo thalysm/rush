@@ -1476,11 +1476,23 @@ fn resolve_clip_path(cp: &ClipPath, rect: Rect) -> ClipShape {
                 ry: ery,
             }
         }
-        ClipPath::Polygon(pts) => ClipShape::Polygon(
-            pts.iter()
-                .map(|(lx, ly)| (rect.x + lx.or_zero(rect.w), rect.y + ly.or_zero(rect.h)))
-                .collect(),
-        ),
+        ClipPath::Polygon { pts, evenodd } => {
+            let at = |p: &(Len, Len)| (rect.x + p.0.or_zero(rect.w), rect.y + p.1.or_zero(rect.h));
+            ClipShape::Path {
+                polys: vec![pts.iter().map(at).collect()],
+                evenodd: *evenodd,
+            }
+        }
+        ClipPath::Path { d, evenodd, zoom } => {
+            let mut polys = rush_svg::flatten(d, 0.05);
+            for p in polys.iter_mut().flatten() {
+                *p = (rect.x + p.0 * zoom, rect.y + p.1 * zoom);
+            }
+            ClipShape::Path {
+                polys,
+                evenodd: *evenodd,
+            }
+        }
     }
 }
 
@@ -5030,6 +5042,16 @@ pub fn raster_svg(
                 }
             }),
             clip: e.clip_path_url.as_deref(),
+            clip_shape: e.clip_path.as_deref().map(|cp| {
+                // O desenho mede em px sem o `zoom`; as medidas do CSS vêm
+                // com ele.
+                let z = s.zoom();
+                let place = move |r: Rect| {
+                    let r = Rect::new(r.x * z, r.y * z, r.w * z, r.h * z);
+                    (resolve_clip_path(cp, r), 1.0 / z)
+                };
+                Box::new(place) as rush_svg::Place
+            }),
         })
     };
     rush_svg::rasterize_with(doc, root, w, h, size, color, Some(&css), m)
@@ -5062,6 +5084,9 @@ fn svg_hash(doc: &Document, styles: &Styles, root: NodeId, m: &dyn TextMeasurer)
         }
         if let Some(c) = &e.clip_path_url {
             css.push_str(c);
+        }
+        if let Some(c) = &e.clip_path {
+            let _ = write!(css, "{c:?}");
         }
         if s.opacity < 1.0 || s.display == Display::None || !s.visible {
             let _ = write!(css, "{} {:?} {}", s.opacity, s.display, s.visible);

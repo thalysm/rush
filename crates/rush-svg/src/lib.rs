@@ -25,7 +25,7 @@ use path::{ellipse_pts, nums, parse_path, parse_transform, Mat};
 use raster::{dash, stroke, Cap, Join, Kind, Pen, Poly, Pt, Shader, Spread, Surface};
 use rush_css::{parse_color, parse_value, Value};
 use rush_dom::{Document, ElementData, NodeData, NodeId};
-use rush_gfx::{Affine, Color, FontSpec, Image, TextMeasurer};
+use rush_gfx::{Affine, ClipShape, Color, FontSpec, Image, Rect, TextMeasurer};
 
 pub use text::{set_system_text, SystemText};
 
@@ -41,7 +41,6 @@ pub fn set_image_opener(open: OpenImage) {
 }
 
 /// Estilo CSS de um elemento do desenho.
-#[derive(Clone, Debug)]
 pub struct NodeCss<'a> {
     /// Propriedades do SVG declaradas (`fill`, `stroke-width`...).
     pub props: &'a [(Box<str>, Box<[Value]>)],
@@ -55,6 +54,17 @@ pub struct NodeCss<'a> {
     pub transform: Option<Affine>,
     /// `clip-path: url(#id)`.
     pub clip: Option<&'a str>,
+    /// `clip-path` com uma forma do CSS.
+    pub clip_shape: Option<Place<'a>>,
+}
+
+/// Dada a caixa do elemento, a forma que o recorta e por quanto multiplicar
+/// as medidas dela.
+pub type Place<'a> = Box<dyn Fn(Rect) -> (ClipShape, f32) + 'a>;
+
+/// Contornos de um caminho (`d`), em linhas retas a até `tol` da curva.
+pub fn flatten(d: &str, tol: f32) -> Vec<Vec<(f32, f32)>> {
+    parse_path(d, tol).into_iter().map(|p| p.0).collect()
 }
 
 /// Estilos CSS por elemento.
@@ -94,6 +104,8 @@ struct Pres {
 struct Own {
     opacity: f32,
     clip: Option<NodeId>,
+    /// Há uma forma em [`NodeCss::clip_shape`].
+    shaped: bool,
     mask: Option<NodeId>,
     transform: Mat,
     hidden: bool,
@@ -318,6 +330,7 @@ impl<'a> Ctx<'a> {
         let mut own = Own {
             opacity: 1.0,
             clip: None,
+            shaped: false,
             mask: None,
             transform: Mat::ID,
             hidden: false,
@@ -348,6 +361,7 @@ impl<'a> Ctx<'a> {
                 if let Some(id) = c.clip {
                     own.clip = self.by_id(id);
                 }
+                own.shaped = c.clip_shape.is_some();
             }
             None => {
                 for d in e.attr("style").unwrap_or("").split(';') {
@@ -687,6 +701,7 @@ impl<'a> Ctx<'a> {
         let m = m.mul(own.transform);
         let both = p.fill != Paint::None && p.stroke != Paint::None;
         let isolate = own.clip.is_some()
+            || own.shaped
             || own.mask.is_some()
             || (own.opacity < 1.0 && (group || text || both));
         self.depth += 1;
@@ -696,6 +711,18 @@ impl<'a> Ctx<'a> {
             if let Some(c) = own.clip {
                 let mut k = Surface::new(surf.w, surf.h);
                 self.clip_shapes(&mut k, c, m, n, e);
+                top.mask(&k, false);
+            }
+            let css = self.css.filter(|_| own.shaped).and_then(|f| f(n));
+            if let Some(place) = css.and_then(|c| c.clip_shape) {
+                let b = self.area(n, 0).unwrap_or_default();
+                let (shape, scale) = place(Rect::new(b[0], b[1], b[2], b[3]));
+                let mut k = Surface::new(surf.w, surf.h);
+                clip_with(
+                    &mut k,
+                    &shape,
+                    m.mul(Mat([scale, 0.0, 0.0, scale, 0.0, 0.0])),
+                );
                 top.mask(&k, false);
             }
             if let Some(c) = own.mask {
@@ -945,6 +972,45 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// A caixa do que `n` desenha, nas coordenadas dele: [x, y, largura,
+    /// altura].
+    fn area(&self, n: NodeId, depth: u32) -> Option<[f32; 4]> {
+        let e = self.doc.element(n).filter(|_| depth < 24)?;
+        let (vw, vh) = self.view;
+        let size = |k: &str, base: f32| at(e, k).and_then(|v| len(v, base)).unwrap_or(0.0);
+        let (x, y) = (size("x", vw), size("y", vh));
+        let mut all: Vec<Poly> = Vec::new();
+        let mut join = |c: NodeId, dx: f32, dy: f32| {
+            let Some((b, ce)) = self.area(c, depth + 1).zip(self.doc.element(c)) else {
+                return;
+            };
+            let t = self.pres(c, ce, &initial(Color::BLACK)).1.transform;
+            let (r, d) = (b[0] + b[2], b[1] + b[3]);
+            let corner = |(x, y)| {
+                let p = t.apply(x, y);
+                (p.0 + dx, p.1 + dy)
+            };
+            let pts = [(b[0], b[1]), (r, b[1]), (r, d), (b[0], d)].map(corner);
+            all.push((pts.to_vec(), true));
+        };
+        match &*e.tag {
+            "g" | "a" | "switch" => {
+                for c in self.doc.element_children(n) {
+                    join(c, 0.0, 0.0);
+                }
+            }
+            "use" => join(href(e).and_then(|id| self.by_id(id))?, x, y),
+            "image" | "svg" => return Some([x, y, size("width", vw), size("height", vh)]),
+            "text" => {
+                let p = self.pres(n, e, &initial(Color::BLACK)).0;
+                let runs = self.text_shapes(n, e, &p, 1.0).into_iter();
+                all = runs.flat_map(|r| r.1).collect();
+            }
+            _ => all = self.shape(n, e, 0.5),
+        }
+        (!all.is_empty()).then(|| bounds(&all))
+    }
+
     /// Pinta em `surf` a área de um `<clipPath>` aplicado a `target`.
     fn clip_shapes(
         &mut self,
@@ -1008,6 +1074,67 @@ impl<'a> Ctx<'a> {
             }
         }
     }
+}
+
+/// Pinta em `surf` a área de uma forma de `clip-path` do CSS.
+fn clip_with(surf: &mut Surface, shape: &ClipShape, m: Mat) {
+    let tol = 0.25 / m.scale().max(1e-3);
+    let mut rule = false;
+    let polys = match shape {
+        ClipShape::Inset(r, k) => {
+            let (x, y, w, h) = (r.x, r.y, r.w, r.h);
+            // Cantos que não cabem encolhem juntos.
+            let fit = [
+                w / (k.x[0] + k.x[1]),
+                w / (k.x[2] + k.x[3]),
+                h / (k.y[0] + k.y[3]),
+                h / (k.y[1] + k.y[2]),
+            ];
+            let f = fit
+                .into_iter()
+                .filter(|v| v.is_finite())
+                .fold(1.0, f32::min);
+            let (a, b) = (k.x.map(|v| v * f), k.y.map(|v| v * f));
+            let d = format!(
+                "M{},{y}L{},{y}A{},{} 0 0 1 {},{}L{},{}A{},{} 0 0 1 {},{}\
+                 L{},{}A{},{} 0 0 1 {x},{}L{x},{}A{},{} 0 0 1 {},{y}z",
+                x + a[0],
+                x + w - a[1],
+                a[1],
+                b[1],
+                x + w,
+                y + b[1],
+                x + w,
+                y + h - b[2],
+                a[2],
+                b[2],
+                x + w - a[2],
+                y + h,
+                x + a[3],
+                y + h,
+                a[3],
+                b[3],
+                y + h - b[3],
+                y + b[0],
+                a[0],
+                b[0],
+                x + a[0],
+            );
+            flatten(&d, tol)
+        }
+        ClipShape::Circle { cx, cy, r } => vec![ellipse_pts(*cx, *cy, *r, *r, tol)],
+        ClipShape::Ellipse { cx, cy, rx, ry } => vec![ellipse_pts(*cx, *cy, *rx, *ry, tol)],
+        ClipShape::Path { polys, evenodd } => {
+            rule = *evenodd;
+            polys.clone()
+        }
+    };
+    let dev: Vec<Vec<Pt>> = polys
+        .into_iter()
+        .map(|v| v.into_iter().map(|(x, y)| m.apply(x, y)).collect())
+        .collect();
+    let white = Shader::Solid([1.0; 4]);
+    surf.fill(dev.iter().map(|v| &v[..]), rule, &white, 1.0);
 }
 
 /// Encaixa a caixa `v` (x, y, largura, altura) em `w` × `h`, como manda o
@@ -1148,6 +1275,7 @@ pub fn rasterize_with<'a>(
                 let mut own = Own {
                     opacity: 1.0,
                     clip: None,
+                    shaped: false,
                     mask: None,
                     transform: Mat::ID,
                     hidden: false,
@@ -1509,6 +1637,7 @@ mod tests {
                 opacity: 1.0,
                 transform: None,
                 clip: None,
+                clip_shape: None,
             })
         };
         let img = rasterize_with(&doc, root, 10, 10, None, Color::BLACK, Some(&css), None);

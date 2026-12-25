@@ -489,8 +489,11 @@ pub enum ClipShape {
     Circle { cx: f32, cy: f32, r: f32 },
     /// `ellipse(rx ry at cx cy)`.
     Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 },
-    /// `polygon(x1 y1, x2 y2, ...)` em px CSS.
-    Polygon(Vec<(f32, f32)>),
+    /// `polygon(...)` e `path(...)`: contornos fechados.
+    Path {
+        polys: Vec<Vec<(f32, f32)>>,
+        evenodd: bool,
+    },
 }
 
 impl ClipShape {
@@ -501,8 +504,8 @@ impl ClipShape {
                 *cx += dx;
                 *cy += dy;
             }
-            ClipShape::Polygon(pts) => {
-                for (x, y) in pts {
+            ClipShape::Path { polys, .. } => {
+                for (x, y) in polys.iter_mut().flatten() {
                     *x += dx;
                     *y += dy;
                 }

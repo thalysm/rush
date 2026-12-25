@@ -328,7 +328,16 @@ pub enum ClipPath {
         cx: BgPos,
         cy: BgPos,
     },
-    Polygon(Vec<(Len, Len)>),
+    Polygon {
+        pts: Vec<(Len, Len)>,
+        evenodd: bool,
+    },
+    /// `path("M0 0…")`: em px, a partir do canto da caixa e sem o `zoom`.
+    Path {
+        d: Box<str>,
+        evenodd: bool,
+        zoom: f32,
+    },
 }
 
 /// Colunas de texto (`columns`, `column-*`).
@@ -1804,6 +1813,7 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             let Some(cp) = parse_clip_path(v0, c) else {
                 return Some(false);
             };
+            s.ext_mut().clip_path_url = None;
             s.ext_mut().clip_path = Some(Arc::new(cp));
             true
         }
@@ -2066,7 +2076,20 @@ fn parse_clip_path(v: &Value, c: &LenCtx) -> Option<ClipPath> {
             if pts.len() < 3 {
                 return None;
             }
-            Some(ClipPath::Polygon(pts))
+            let evenodd = args[0].is_ident("evenodd");
+            Some(ClipPath::Polygon { pts, evenodd })
+        }
+        "path" => {
+            let (evenodd, d) = match args.as_slice() {
+                [Value::Str(d)] => (false, d),
+                [rule, Value::Comma, Value::Str(d)] => (rule.is_ident("evenodd"), d),
+                _ => return None,
+            };
+            Some(ClipPath::Path {
+                d: d.clone(),
+                evenodd,
+                zoom: c.zoom,
+            })
         }
         _ => None,
     }

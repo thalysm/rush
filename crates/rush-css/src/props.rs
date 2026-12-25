@@ -316,7 +316,8 @@ pub(crate) static TERMS: [Entry; 66] = [
         "inset(<length-percentage>{1,4} <shape-round>) | \
          circle(<shape-radius>? [ at <position> ]?) | \
          ellipse([ <shape-radius>{2} ]? [ at <position> ]?) | \
-         polygon([ <fill-rule-word> , ]? [ <length-percentage>{2} ]#)",
+         polygon([ <fill-rule-word> , ]? [ <length-percentage>{2} ]#) | \
+         path([ <fill-rule-word> , ]? <string>)",
     ),
     // ---- tempo
     e(

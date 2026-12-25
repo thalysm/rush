@@ -124,12 +124,20 @@ fn mix_clip(a: &ClipPath, b: &ClipPath, t: f32) -> Option<ClipPath> {
             cx: mix_pos(*cx, *cx2, t),
             cy: mix_pos(*cy, *cy2, t),
         },
-        (ClipPath::Polygon(p), ClipPath::Polygon(q)) if p.len() == q.len() => ClipPath::Polygon(
-            p.iter()
+        (
+            ClipPath::Polygon { pts: p, evenodd },
+            ClipPath::Polygon {
+                pts: q,
+                evenodd: rule,
+            },
+        ) if p.len() == q.len() && evenodd == rule => ClipPath::Polygon {
+            pts: p
+                .iter()
                 .zip(q)
                 .map(|(a, b)| Some((mix_len(a.0, b.0, t)?, mix_len(a.1, b.1, t)?)))
                 .collect::<Option<_>>()?,
-        ),
+            evenodd: *evenodd,
+        },
         _ => return None,
     })
 }

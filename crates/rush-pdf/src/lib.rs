@@ -300,13 +300,16 @@ impl<'a, 'e> Ctx<'a, 'e> {
         }
     }
 
-    fn clip_shape_path(&mut self, c: &ClipShape) {
+    fn clip_shape(&mut self, c: &ClipShape) {
         match c {
             ClipShape::Inset(r, radii) => self.rrect_path(*r, radii),
             ClipShape::Circle { cx, cy, r } => self.ellipse_path(*cx, *cy, *r, *r),
             ClipShape::Ellipse { cx, cy, rx, ry } => self.ellipse_path(*cx, *cy, *rx, *ry),
-            ClipShape::Polygon(p) => self.polygon_path(p),
+            ClipShape::Path { polys, .. } => polys.iter().for_each(|p| self.polygon_path(p)),
         }
+        // A regra que diz o que é dentro.
+        let evenodd = matches!(c, ClipShape::Path { evenodd: true, .. });
+        self.op(if evenodd { "W* n" } else { "W n" });
     }
 
     /// `ExtGState` com alfa `a`, mistura `bm` e máscara suave `smask`.
@@ -1195,8 +1198,7 @@ impl<'a, 'e> Ctx<'a, 'e> {
             }
         }
         if let Some(cp) = &l.clip_path {
-            self.clip_shape_path(cp);
-            self.op("W n");
+            self.clip_shape(cp);
         }
         // Como no `rush-paint`, o conteúdo fica dentro de `bounds` (o
         // buffer da camada).
