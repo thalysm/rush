@@ -3857,8 +3857,8 @@ impl Renderer {
                     if self.shown_gen == old {
                         self.shown_gen = g;
                     }
-                    self.damage.extend(page);
-                    self.fixed_damage.extend(fixed);
+                    self.damage.extend(page.into_iter().chain(up.page));
+                    self.fixed_damage.extend(fixed.into_iter().chain(up.fixed));
                 }
                 _ => {
                     self.damage.clear();

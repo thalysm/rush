@@ -127,7 +127,9 @@ struct BgOrigin {
 /// O que mudou num quadro.
 #[derive(Clone, Debug, Default)]
 pub struct Update {
-    /// Layout refeito: tudo mudou (inclusive a altura da página).
+    /// Layout refeito: tudo mudou (inclusive a altura da página). As áreas
+    /// são então as remendadas antes dele no mesmo quadro, que
+    /// [`Live::take_changes`] não vê.
     pub full: bool,
     /// Áreas mudadas no conteúdo que rola (px CSS do documento).
     pub page: Vec<Rect>,
@@ -1951,27 +1953,32 @@ impl Live {
         }
     }
 
+    /// Fim de um quadro com layout, depois de remendar `before`.
+    fn relaid(&mut self, view: Rect, before: Update) -> Update {
+        // O layout novo nasce sem os deslocamentos dos `sticky`. As áreas
+        // deles saem da comparação das duas árvores.
+        self.last_view = view;
+        let _ = self.sync_sticky(view, &mut Update::default());
+        Update {
+            full: true,
+            ..before
+        }
+    }
+
     /// Calcula um quadro em `now`. `view` é a parte visível do documento
     /// (px CSS); elementos fora dela não são atualizados.
     pub fn frame(&mut self, page: &Page, now: f64, view: Rect, m: &dyn TextMeasurer) -> Update {
         let dom = if !self.pending.is_empty() || self.sheets_changed || self.sheets_due {
-            let mut up = self.flush_dom(page, m, now);
+            let up = self.flush_dom(page, m, now);
             if up.full {
-                // O layout novo nasce sem os deslocamentos dos `sticky`.
-                self.last_view = view;
-                let _ = self.sync_sticky(view, &mut up);
-                return up;
+                return self.relaid(view, up);
             }
             up
         } else {
             Update::default()
         };
         let dom = match self.tick_vars(page, now, view, m) {
-            Some(mut up) if up.full => {
-                self.last_view = view;
-                let _ = self.sync_sticky(view, &mut up);
-                return up;
-            }
+            Some(up) if up.full => return self.relaid(view, dom),
             Some(up) => {
                 let mut all = dom;
                 all.merge(up);
@@ -1986,13 +1993,7 @@ impl Live {
                 eprintln!("[live] layout: documento marcado (stale)");
             }
             self.layout(page, m, now);
-            let mut up = Update {
-                full: true,
-                ..Default::default()
-            };
-            self.last_view = view;
-            let _ = self.sync_sticky(view, &mut up);
-            return up;
+            return self.relaid(view, dom);
         }
         let nodes: Vec<NodeId> = self.state.keys().copied().collect();
         // Caminho lento: alguma faixa visível que só o layout aplica.
@@ -2017,13 +2018,7 @@ impl Live {
             }
             self.layout(page, m, now);
             self.drop_finished(now);
-            let mut up = Update {
-                full: true,
-                ..Default::default()
-            };
-            self.last_view = view;
-            let _ = self.sync_sticky(view, &mut up);
-            return up;
+            return self.relaid(view, dom);
         }
         let mut up = dom;
         let t_anim = std::time::Instant::now();
@@ -3998,6 +3993,34 @@ mod tests {
             _ => None,
         };
         l.tree.items.iter().filter_map(red).collect()
+    }
+
+    /// atlastreino.com: o script move uma etiqueta e, no mesmo quadro, outra
+    /// animação pede layout. A etiqueta também tem de ser repintada.
+    #[test]
+    fn a_patch_before_the_layout_of_the_same_frame_is_repainted() {
+        let mut p = page(
+            "<style>body{margin:0} div{height:20px}
+             #m{width:50px;background:red} #m:hover{opacity:.9}
+             #o{width:10px;transition:width 1s linear} #o.on{width:200px}</style>
+             <div id=m style='transform:translateX(1px)'></div><div id=o></div>",
+        );
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let (m, o) = (el(&p, "m"), el(&p, "o"));
+        p.doc.set_attr(o, "class", "on");
+        l.invalidate_subtree(&p, o);
+        l.frame(&p, 10.0, view, &Mono);
+        l.frame(&p, 100.0, view, &Mono);
+        l.take_changes();
+        p.doc.set_attr(m, "style", "transform:translateX(100px)");
+        l.invalidate_attr(&p, m, "style");
+        let up = l.frame(&p, 500.0, view, &Mono);
+        assert!(up.full, "a largura pede layout");
+        let (mut seen, _) = l.take_changes().expect("comparável");
+        seen.extend(up.page);
+        let hit = |x: f32| seen.iter().any(|r| r.contains(x, 10.0));
+        assert!(hit(10.0) && hit(140.0), "{seen:?}");
     }
 
     /// react.dev: a lupa posicionada antes do campo sumia atrás dele, só
