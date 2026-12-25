@@ -454,6 +454,8 @@ pub enum ToRenderer {
     },
     /// Estado atualizado de um `<audio>`/`<video>` no processo do navegador.
     MediaState(MediaStateMsg),
+    /// `play()` recusado: reprodução automática bloqueada e sem gesto.
+    MediaRefused(u32),
     /// Quadro RGBA8 decodificado de um `<video>` (adaptador de borda).
     MediaFrame {
         id: u32,
@@ -1387,6 +1389,11 @@ impl ToRenderer {
                 e.bool(st.waiting_for_key);
                 e.finish()
             }
+            ToRenderer::MediaRefused(id) => {
+                let mut e = Enc::new(180);
+                e.u32(*id);
+                e.finish()
+            }
             ToRenderer::MediaFrame { id, w, h, rgba } => {
                 let mut e = Enc::new(24);
                 e.u32(*id);
@@ -1771,6 +1778,7 @@ impl ToRenderer {
                     waiting_for_key,
                 })
             }
+            180 => ToRenderer::MediaRefused(d.u32()?),
             24 => {
                 let id = d.u32()?;
                 let w = d.u32()?;

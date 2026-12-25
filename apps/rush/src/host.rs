@@ -1107,7 +1107,9 @@ fn spawn_reader(
                         }
                     }
                     ToBrowser::MediaCommand { id, cmd } => {
+                        let asked = matches!(cmd, rush_ipc::MediaCommandKind::Play);
                         let mut cmd = autoplay.filter(shared.id, id, cmd);
+                        let kept = matches!(cmd, rush_ipc::MediaCommandKind::Play);
                         crate::pip::note(shared.id, id, &cmd);
                         if let rush_ipc::MediaCommandKind::Load { url } = &mut cmd {
                             let lock = shared.lock.lock().ok().and_then(|l| l.clone());
@@ -1129,8 +1131,7 @@ fn spawn_reader(
                         let dispose = matches!(cmd, rush_ipc::MediaCommandKind::Dispose);
                         // Reprodução automática bloqueada para o site: sem
                         // gesto recente da pessoa, o `play()` volta a pausar.
-                        let refuse = matches!(cmd, rush_ipc::MediaCommandKind::Play)
-                            && !shared.audio.may_start();
+                        let refuse = kept && !shared.audio.may_start();
                         let send = move |msg| match msg {
                             ToRenderer::MediaFrame { id, w, h, rgba } => {
                                 forward_video_frame(&sh, &fwd, id, w, h, rgba);
@@ -1148,6 +1149,11 @@ fn spawn_reader(
                         media.handle_command(id, cmd, &l, &send);
                         if refuse {
                             media.handle_command(id, rush_ipc::MediaCommandKind::Pause, &l, &send);
+                        }
+                        // O estado do motor não conta isto à página: durante
+                        // a carga, ele está pausado de qualquer jeito.
+                        if refuse || asked && !kept {
+                            shared.send(&ToRenderer::MediaRefused(id));
                         }
                         if dispose && shared.audio.update(id, false).is_some() {
                             (shared.sink)(shared.id, HostEvent::Audio);

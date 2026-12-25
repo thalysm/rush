@@ -339,6 +339,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
                 last_modified: 1_700_000_000_000,
             }],
         },
+        ToRenderer::MediaRefused(7),
         ToRenderer::MediaState(MediaStateMsg {
             id: 7,
             ready_state: 4,

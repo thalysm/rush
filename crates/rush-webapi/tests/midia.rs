@@ -696,6 +696,10 @@ fn play_answers_when_there_is_something_to_play() {
     );
     assert_eq!(step(&mut t, "go(); v.src = '/d.mp4'; 0"), "AbortError");
     assert_eq!(step(&mut t, "go(); 0"), "");
+    // Reprodução automática bloqueada, ainda durante a carga.
+    t.web.refuse_play(id);
+    assert_eq!(step(&mut t, "0"), "NotAllowedError,pause");
+    assert_eq!(step(&mut t, "go(); 0"), "");
     say(&mut t, 0, f64::NAN, true, true);
     assert!(step(&mut t, "0").ends_with("NotSupportedError"));
 }

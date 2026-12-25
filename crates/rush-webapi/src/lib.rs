@@ -2068,6 +2068,11 @@ impl WebRuntime {
         self.inside(page, |_| with(|s| media_ui::refresh(s, node)));
     }
 
+    /// `play()` recusado pelo navegador (reprodução automática bloqueada).
+    pub fn refuse_play(&mut self, id: u32) {
+        play::refuse(self.st_mut(), NodeId(id));
+    }
+
     /// Aplica os arquivos selecionados no seletor nativo para o `<input type="file">` correspondente.
     pub fn apply_picked_files(&mut self, page: &mut Page, id: u32, files: Vec<PickedFileData>) {
         self.inside(page, |rt| {

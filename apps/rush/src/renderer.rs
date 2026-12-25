@@ -1825,6 +1825,12 @@ impl Renderer {
                     }
                 }
             }
+            ToRenderer::MediaRefused(id) => {
+                if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
+                    js.refuse_play(id);
+                    let _ = self.tx.send(Event::Js);
+                }
+            }
             ToRenderer::Cdm(reply) => {
                 if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
                     js.apply_cdm_reply(reply);

@@ -12,6 +12,7 @@ pub enum Outcome {
     Started,
     Aborted,
     Failed,
+    Refused,
 }
 
 /// O estado de `id` mudou: a espera acabou?
@@ -38,6 +39,14 @@ pub(crate) fn finish(s: &mut State, id: NodeId, outcome: Outcome) {
     }
 }
 
+/// O navegador não deixou tocar: a mídia volta a ficar pausada.
+pub(crate) fn refuse(s: &mut State, id: NodeId) {
+    if s.media.get(&id).is_some_and(|m| !m.paused) {
+        finish(s, id, Outcome::Refused);
+        dom::media_pause_node(s, id);
+    }
+}
+
 /// A tarefa [`Task::Played`].
 pub(crate) fn run(rt: &mut Runtime, id: NodeId, outcome: Outcome) {
     let el = crate::wrap::wrap(rt, id);
@@ -45,6 +54,7 @@ pub(crate) fn run(rt: &mut Runtime, id: NodeId, outcome: Outcome) {
         Outcome::Started => 0.0,
         Outcome::Aborted => 1.0,
         Outcome::Failed => 2.0,
+        Outcome::Refused => 3.0,
     };
     dom::call_hook(rt, "mediaPlayed", &[el, Value::Number(n)]);
 }

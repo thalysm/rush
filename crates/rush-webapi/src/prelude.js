@@ -2696,6 +2696,7 @@
     (el.__plays || []).splice(0).forEach(function (w) {
       if (how === 0) w[0]();
       else if (how === 1) w[1](new DOMException('The play() request was interrupted by a call to pause() or by a new load request.', 'AbortError'));
+      else if (how === 3) w[1](new DOMException("play() failed because the user didn't interact with the document first.", 'NotAllowedError'));
       else w[1](new DOMException('Failed to load because no supported source was found.', 'NotSupportedError'));
     });
   }

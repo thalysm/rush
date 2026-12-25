@@ -716,6 +716,11 @@ impl PageJs {
         );
     }
 
+    /// O navegador não deixou `play()` começar.
+    pub fn refuse_play(&mut self, id: u32) {
+        self.web.refuse_play(id);
+    }
+
     /// O player parou (ou voltou) esperando chave da EME.
     pub fn apply_waiting_for_key(&mut self, id: u32, waiting: bool) {
         self.web.apply_waiting_for_key(id, waiting);
