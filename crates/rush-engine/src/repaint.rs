@@ -10,6 +10,8 @@ use rush_layout::LayoutTree;
 
 /// Quanto se procura adiante por um item que volte a bater.
 const LOOK: usize = 48;
+/// Quantos pares seguem sem procura, no máximo, depois de procuras em vão.
+const SKIP: usize = 64;
 
 /// Áreas diferentes entre `old` e `new`: as do conteúdo que rola (px do
 /// documento) e as dos `fixed` (px da janela). `None`: muda tudo.
@@ -44,6 +46,8 @@ struct Entry<'a> {
 
 impl Entry<'_> {
     fn same(&self, o: &Entry) -> bool {
+        #[cfg(test)]
+        tests::COMPARED.with(|c| c.set(c.get() + 1));
         self.clip == o.clip && self.items == o.items
     }
 
@@ -102,28 +106,45 @@ fn entries(list: &[DisplayItem]) -> Vec<Entry<'_>> {
 fn diff(old: &[DisplayItem], new: &[DisplayItem], out: &mut Vec<Rect>) {
     let (a, b) = (entries(old), entries(new));
     let (mut i, mut j) = (0, 0);
+    // Um item que cresce empurra todos os de baixo: nada mais volta a bater,
+    // e procurar em cada um custava mil comparações por item da lista. A
+    // cada procura em vão, a próxima demora o dobro; quem é pareado sem
+    // procura conta como mudado, que nunca esconde nada.
+    let (mut wait, mut skip) = (0, 1);
     while i < a.len() && j < b.len() {
-        if a[i].same(&b[j]) {
+        let same = a[i].same(&b[j]);
+        if same || inside(&a[i], &b[j], out) {
             i += 1;
             j += 1;
+            if same {
+                (wait, skip) = (0, 1);
+            }
             continue;
         }
-        if inside(&a[i], &b[j], out) {
+        if wait > 0 {
+            wait -= 1;
+            out.extend([a[i].area(), b[j].area()]);
             i += 1;
             j += 1;
             continue;
         }
         // O par mais perto que volta a bater; sem nenhum, os dois mudaram.
         let (mut di, mut dj) = (1, 1);
+        let mut found = false;
         'near: for d in 1..=LOOK {
             for x in 0..=d {
                 let (p, q) = (i + x, j + d - x);
                 if p < a.len() && q < b.len() && a[p].same(&b[q]) {
                     (di, dj) = (x, d - x);
+                    found = true;
                     break 'near;
                 }
             }
         }
+        (wait, skip) = match found {
+            true => (0, 1),
+            false => (skip, (skip * 2).min(SKIP)),
+        };
         out.extend(a[i..i + di].iter().map(Entry::area));
         out.extend(b[j..j + dj].iter().map(Entry::area));
         i += di;
@@ -240,6 +261,10 @@ mod tests {
     use super::*;
     use rush_gfx::{Affine, Color, Filter};
 
+    thread_local! {
+        pub static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn rect(x: f32, y: f32) -> DisplayItem {
         DisplayItem::Rect {
             rect: Rect::new(x, y, 10.0, 10.0),
@@ -281,6 +306,34 @@ mod tests {
         let mut swapped = old.clone();
         swapped.swap(3, 4);
         assert!(!page(old, swapped).is_empty());
+    }
+
+    /// Um item cresce no alto de uma lista longa e empurra os outros: a conta
+    /// segue o tamanho da lista, e nada do que mudou fica de fora.
+    #[test]
+    fn a_list_pushed_down_is_compared_in_linear_time() {
+        const N: usize = 2000;
+        let list = |push: f32| -> Vec<_> {
+            (0..N)
+                .map(|i| rect(0.0, i as f32 * 20.0 + if i > 0 { push } else { 0.0 }))
+                .collect()
+        };
+        COMPARED.with(|c| c.set(0));
+        let got = page(list(0.0), list(7.0));
+        let n = COMPARED.with(|c| c.get());
+        assert!(n < N * 30, "{n} comparações");
+        for r in list(0.0)[1..].iter().chain(&list(7.0)[1..]) {
+            assert!(got.contains(&r.bounds()));
+        }
+        // Depois de muitos mudados, um item a mais volta a ser achado.
+        let old: Vec<_> = (0..400).map(|i| rect(0.0, i as f32 * 20.0)).collect();
+        let mut new = old.clone();
+        for it in &mut new[..200] {
+            it.translate(3.0, 0.0);
+        }
+        new.insert(200, rect(50.0, 0.0));
+        let got = page(old.clone(), new);
+        assert!(!got.contains(&old[399].bounds()), "{}", got.len());
     }
 
     #[test]

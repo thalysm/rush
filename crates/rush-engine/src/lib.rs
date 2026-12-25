@@ -1054,12 +1054,31 @@ impl Page {
         }
     }
 
-    /// Chaves de imagens cujos nós estão próximos da faixa vertical
-    /// `[y_min, y_max]` do documento (para LRU e re-decodificação), das mais
-    /// perto de `view` para as mais longe. `place` diz onde cada caixa
+    /// Os elementos que podem mostrar uma figura com estes estilos, em ordem
+    /// de documento.
+    pub(crate) fn image_nodes(&self, styles: &Styles) -> Vec<NodeId> {
+        let shows = |n: &NodeId| {
+            let Some(e) = self.doc.element(*n) else {
+                return false;
+            };
+            let mut any = matches!(&*e.tag, "img" | "object" | "embed" | "video");
+            if let Some(s) = styles.get(*n).filter(|_| !any) {
+                each_style_image(s, &mut |_, _| any = true);
+            }
+            any
+        };
+        let mut all = self.doc.deep_nodes();
+        all.retain(shows);
+        all
+    }
+
+    /// Chaves de imagens dos `nodes` ([`Live::image_nodes`]) que estão
+    /// próximos da faixa vertical `[y_min, y_max]` do documento (para LRU e
+    /// re-decodificação), das mais perto de `view` para as mais longe. `place` diz onde cada caixa
     /// aparece (um carrossel anda por transformação).
     pub fn viewport_image_keys(
         &self,
+        nodes: &[NodeId],
         styles: &Styles,
         anchors: &rush_dom::NodeMap<Anchor>,
         place: &dyn Fn(NodeId, rush_gfx::Rect) -> rush_gfx::Rect,
@@ -1069,7 +1088,7 @@ impl Page {
         // Distância até a vista e ordem no documento. Uma imagem usada em
         // vários lugares vale pelo mais perto.
         let mut near: std::collections::HashMap<String, (f32, usize)> = Default::default();
-        for n in self.doc.deep_nodes() {
+        for &n in nodes {
             let Some(a) = anchors.get(&n) else { continue };
             let Some(e) = self.doc.element(n) else {
                 continue;
@@ -1115,16 +1134,16 @@ impl Page {
     /// entraram na faixa `[y_min, y_max]`.
     pub fn viewport_image_requests(
         &self,
+        nodes: &[NodeId],
         styles: &Styles,
         anchors: &rush_dom::NodeMap<Anchor>,
         loader: &dyn ResourceLoader,
         exclude: &HashSet<String>,
-        y_min: f32,
-        y_max: f32,
+        (y_min, y_max): (f32, f32),
     ) -> Vec<ImageRequest> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for n in self.doc.deep_nodes() {
+        for &n in nodes {
             let Some(a) = anchors.get(&n) else { continue };
             if !a.fixed && (a.rect.y + a.rect.h < y_min || a.rect.y > y_max) {
                 continue;

@@ -1256,6 +1256,76 @@ fn incremental_layout_cache_reuses_unchanged_subtrees() {
     assert_eq!(t1.items.len(), t2.items.len());
 }
 
+/// Um artigo com figura flutuante, tabela, selo posicionado e nota opaca: um
+/// texto trocado no fim não rediagrama nada do que veio antes, e o desenho é o
+/// de um layout do zero, mesmo com o artigo empurrado para baixo.
+#[test]
+fn cache_holds_positioned_and_beside_floats() {
+    let sheets = vec![parse_stylesheet(
+        ".f{float:right;width:90px;height:400px}.r{position:relative;z-index:1}\
+         .a{position:absolute;top:2px;right:0}.o{opacity:.5}.t{transform:rotate(3deg)}\
+         td{vertical-align:middle}",
+    )];
+    let mut html = String::from("<body><p id=top>topo</p><div class=f>figura</div>");
+    for i in 0..20 {
+        html.push_str(&format!(
+            "<p>texto {i} ao lado <span class=r>da<b class=a>{i}</b></span></p>\
+             <div class=r>caixa <i class=a>x</i></div><div class=o>a<p class=t>b</p></div>\
+             <table><tr><td>um<td>dois<br>tres</table>"
+        ));
+    }
+    html.push_str("<p id=end>fim</p>");
+    let mut doc = rush_html::parse(&html);
+    let (images, scrolls) = (Images::new(), rush_dom::NodeMap::default());
+    let mut cache = LayoutCache::new();
+    let run = |doc: &Document, cache: Option<&mut LayoutCache>| {
+        let ctx = StyleContext {
+            viewport_w: 400.0,
+            viewport_h: 300.0,
+            dark: false,
+        };
+        let styles = compute_styles(doc, &sheets, &ctx);
+        let zero = [0.0, 0.0];
+        layout_with_cache(
+            doc, &styles, 400.0, 300.0, &Fixed, &images, None, zero, &scrolls, cache,
+        )
+    };
+    run(&doc, Some(&mut cache));
+    // Levar uma camada girada de um lugar a outro arredonda diferente de já
+    // nascer lá, e a área sem `backdrop-filter` não quer dizer nada.
+    let seen = |t: &LayoutTree| -> Vec<DisplayItem> {
+        let mut items = t.items.clone();
+        for i in &mut items {
+            let DisplayItem::PushLayer(l) = i else {
+                continue;
+            };
+            (l.bounds, l.backdrop_rect) = Default::default();
+            if let Some(t) = &mut l.transform {
+                (t.e, t.f) = (t.e.round(), t.f.round());
+            }
+        }
+        items
+    };
+    let id = |doc: &Document, id: &str| {
+        let mut all = doc.descendants(NodeId::ROOT);
+        all.find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some(id))
+    };
+    for who in ["end", "top"] {
+        let n = id(&doc, who).unwrap();
+        let br = doc.create_element("br");
+        doc.append(n, br);
+        doc.append_text(n, "mais");
+        cache.invalidate_children(&doc, n);
+        BLOCKS.with(|b| b.set(0));
+        let part = run(&doc, Some(&mut cache));
+        let done = BLOCKS.with(|b| b.get());
+        assert!(done < 12, "{who}: {done} blocos rediagramados");
+        let full = run(&doc, None);
+        assert_eq!(seen(&part), seen(&full), "{who}");
+        assert_eq!(part.height, full.height, "{who}");
+    }
+}
+
 /// Retângulo do primeiro fundo da cor dada.
 fn fill(t: &LayoutTree, hex: u32) -> Rect {
     let c = Color::rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);

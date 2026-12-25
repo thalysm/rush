@@ -112,11 +112,37 @@ impl Shader {
     }
 }
 
-/// Pixels RGBA pré-multiplicados em f32.
+/// Pixels RGBA pré-multiplicados em f32. Só a janela que algum desenho
+/// alcançou existe na memória (16 bytes por pixel): fora dela é tudo
+/// transparente. Um ponteiro que gira num quadro grande custa o ponteiro.
 pub(crate) struct Surface {
     pub w: usize,
     pub h: usize,
-    pub px: Vec<[f32; 4]>,
+    /// A janela guardada em `px`.
+    win: Win,
+    px: Vec<[f32; 4]>,
+}
+
+/// Retângulo de pixels: de (`x0`, `y0`) até antes de (`x1`, `y1`).
+#[derive(Clone, Copy, Default)]
+struct Win {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl Win {
+    fn w(&self) -> usize {
+        self.x1 - self.x0
+    }
+
+    fn rows(&self) -> usize {
+        match self.w() {
+            0 => 0,
+            _ => self.y1 - self.y0,
+        }
+    }
 }
 
 impl Surface {
@@ -124,8 +150,99 @@ impl Surface {
         Surface {
             w,
             h,
-            px: vec![[0.0; 4]; w * h],
+            win: Win::default(),
+            px: Vec::new(),
         }
+    }
+
+    /// Uma superfície cheia com `px` (`w`×`h`).
+    pub fn full(w: usize, h: usize, px: Vec<[f32; 4]>) -> Surface {
+        let win = Win {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+        Surface { w, h, win, px }
+    }
+
+    /// Faz a janela conter `need`.
+    fn reserve(&mut self, need: Win) {
+        let old = self.win;
+        if need.rows() == 0 {
+            return;
+        }
+        let empty = old.rows() == 0;
+        if !empty
+            && need.x0 >= old.x0
+            && need.y0 >= old.y0
+            && need.x1 <= old.x1
+            && need.y1 <= old.y1
+        {
+            return;
+        }
+        let win = match empty {
+            true => need,
+            // Cresce com folga: muitas formas, cada uma um pouco além da
+            // anterior, não copiam tudo a cada vez.
+            false => {
+                let (dx, dy) = (old.w() / 2, old.rows() / 2);
+                let low = |a: usize, b: usize, d: usize| match b < a {
+                    true => b.min(a.saturating_sub(d)),
+                    false => a,
+                };
+                let high = |a: usize, b: usize, d: usize, max: usize| match b > a {
+                    true => b.max(a + d).min(max),
+                    false => a,
+                };
+                Win {
+                    x0: low(old.x0, need.x0, dx),
+                    y0: low(old.y0, need.y0, dy),
+                    x1: high(old.x1, need.x1, dx, self.w),
+                    y1: high(old.y1, need.y1, dy, self.h),
+                }
+            }
+        };
+        let mut px = vec![[0.0; 4]; win.w() * win.rows()];
+        if !empty {
+            for (i, row) in self.px.chunks_exact(old.w()).enumerate() {
+                let to = (old.y0 + i - win.y0) * win.w() + old.x0 - win.x0;
+                px[to..to + row.len()].copy_from_slice(row);
+            }
+        }
+        (self.win, self.px) = (win, px);
+    }
+
+    fn get(&self, x: usize, y: usize) -> [f32; 4] {
+        let w = &self.win;
+        if x < w.x0 || x >= w.x1 || y < w.y0 || y >= w.y1 {
+            return [0.0; 4];
+        }
+        self.px[(y - w.y0) * w.w() + x - w.x0]
+    }
+
+    /// Os pixels em 0xAARRGGBB pré-multiplicado.
+    pub fn pack(&self) -> Vec<u32> {
+        let mut out = vec![0u32; self.w * self.h];
+        if self.win.rows() == 0 {
+            return out;
+        }
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        for (i, row) in self.px.chunks_exact(self.win.w()).enumerate() {
+            let to = (self.win.y0 + i) * self.w + self.win.x0;
+            for (d, p) in out[to..to + row.len()].iter_mut().zip(row) {
+                if p[3] > 0.0 {
+                    *d = (q(p[3]) << 24) | (q(p[0]) << 16) | (q(p[1]) << 8) | q(p[2]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Pixels guardados.
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.px.len()
     }
 
     /// Cor (não pré-multiplicada) em (x, y), com a superfície repetida (ou a
@@ -141,7 +258,7 @@ impl Surface {
             }
             // A conversão satura: negativo vira 0.
             let (i, j) = (i as usize, j as usize);
-            self.px[j.min(self.h - 1) * self.w + i.min(self.w - 1)]
+            self.get(i.min(self.w - 1), j.min(self.h - 1))
         };
         let mut out = [0.0f32; 4];
         for (dx, dy, k) in [
@@ -176,6 +293,7 @@ impl Surface {
         // x0, y0, x1, y1, direção.
         let mut edges: Vec<(f32, f32, f32, f32, f32)> = Vec::new();
         let mut ymax = f32::MIN;
+        let (mut xmin, mut xmax) = (f32::MAX, f32::MIN);
         for poly in polys {
             for k in 0..poly.len() {
                 let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
@@ -187,6 +305,8 @@ impl Surface {
                     continue;
                 }
                 ymax = ymax.max(b.1);
+                xmin = xmin.min(a.0).min(b.0);
+                xmax = xmax.max(a.0).max(b.0);
                 edges.push((a.0, a.1, b.0, b.1, dir));
             }
         }
@@ -197,6 +317,12 @@ impl Surface {
         const SUB: usize = 4;
         let y0 = edges[0].1.floor().max(0.0) as usize;
         let y1 = ymax.ceil().min(self.h as f32) as usize;
+        let x0 = xmin.floor().max(0.0) as usize;
+        let x1 = xmax.ceil().min(self.w as f32).max(0.0) as usize;
+        if y0 >= y1 || x0 >= x1 {
+            return;
+        }
+        self.reserve(Win { x0, y0, x1, y1 });
         let mut cov = vec![0.0f32; self.w + 2];
         let mut xs: Vec<(f32, f32)> = Vec::new();
         // Arestas que alcançam a linha atual.
@@ -243,13 +369,16 @@ impl Surface {
             if touched.0 == usize::MAX {
                 continue;
             }
-            let row = py * self.w;
-            let end = touched.1.min(self.w);
-            for x in touched.0..end {
+            let row = (py - self.win.y0) * self.win.w();
+            let left = self.win.x0;
+            // O arredondamento de uma aresta pode encostar num pixel vizinho
+            // da janela, com cobertura zero.
+            let end = touched.1.min(self.win.x1);
+            for x in touched.0.max(left)..end {
                 let k = cov[x].min(1.0) * alpha;
                 if k > 0.0 {
                     let [r, g, b, a] = shader.at(x as f32 + 0.5, py as f32 + 0.5);
-                    over(&mut self.px[row + x], [r, g, b], k * a);
+                    over(&mut self.px[row + x - left], [r, g, b], k * a);
                 }
             }
             cov[touched.0..(touched.1 + 1).min(self.w + 2)].fill(0.0);
@@ -258,11 +387,19 @@ impl Surface {
 
     /// Compõe `top` por cima, com opacidade.
     pub fn compose(&mut self, top: &Surface, alpha: f32) {
-        for (d, s) in self.px.iter_mut().zip(&top.px) {
-            if s[3] > 0.0 {
-                let inv = 1.0 - s[3] * alpha;
-                for i in 0..4 {
-                    d[i] = s[i] * alpha + d[i] * inv;
+        let t = top.win;
+        if t.rows() == 0 {
+            return;
+        }
+        self.reserve(t);
+        for (y, row) in (t.y0..t.y1).zip(top.px.chunks_exact(t.w())) {
+            let from = (y - self.win.y0) * self.win.w() + t.x0 - self.win.x0;
+            for (d, s) in self.px[from..from + row.len()].iter_mut().zip(row) {
+                if s[3] > 0.0 {
+                    let inv = 1.0 - s[3] * alpha;
+                    for i in 0..4 {
+                        d[i] = s[i] * alpha + d[i] * inv;
+                    }
                 }
             }
         }
@@ -270,7 +407,9 @@ impl Surface {
 
     /// Multiplica pela máscara: alfa (recorte) ou luminância.
     pub fn mask(&mut self, m: &Surface, luminance: bool) {
-        for (d, s) in self.px.iter_mut().zip(&m.px) {
+        let w = self.win;
+        for (i, d) in self.px.iter_mut().enumerate() {
+            let s = m.get(w.x0 + i % w.w(), w.y0 + i / w.w());
             let k = if luminance {
                 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2]
             } else {

@@ -294,6 +294,9 @@ pub struct Live {
     match_dirty: Vec<NodeId>,
     /// Recalcular esses conjuntos no documento inteiro.
     match_all: bool,
+    /// Durante [`Live::apply_changes`], os nós cujos irmãos anteriores e
+    /// ancestrais já entraram por causa de `:has()`.
+    has_walked: Option<rush_dom::NodeSet>,
     /// Mudanças desde o último quadro, se há `:has()` fora do sujeito.
     touched: Vec<Touch>,
     /// Alvos de hover que mudam camada (transformação/opacidade/filtro) e
@@ -316,6 +319,8 @@ pub struct Live {
     slow_at: f64,
     /// Cache incremental de larguras intrínsecas e subárvores limpas.
     layout_cache: rush_layout::LayoutCache,
+    /// Quem pode mostrar uma figura ([`Live::image_nodes`]).
+    image_nodes: std::cell::OnceCell<Vec<NodeId>>,
     /// O que o motor pediu ao layout em cada elemento na última vez (marcas
     /// de cor, camada, caixa): o cache só vale para os mesmos pedidos.
     asks: rush_dom::NodeMap<(u8, u32, u8)>,
@@ -584,6 +589,7 @@ impl Live {
             Change::Attr { detail, .. } => detail.as_deref(),
             _ => None,
         }));
+        self.has_walked = Some(Default::default());
         for c in changes {
             match c {
                 Change::Attr { node, detail, .. } => {
@@ -594,6 +600,7 @@ impl Live {
                 Change::Full => {}
             }
         }
+        self.has_walked = None;
     }
 
     fn unlaid(p: Prepared, track_boxes: bool) -> Live {
@@ -656,6 +663,7 @@ impl Live {
             match_dirty: Vec::new(),
             match_all: false,
             touched: Vec::new(),
+            has_walked: None,
             hover_layers,
             hover_colors,
             invalidation,
@@ -668,6 +676,7 @@ impl Live {
             track_boxes,
             slow_at: 0.0,
             layout_cache: rush_layout::LayoutCache::new(),
+            image_nodes: Default::default(),
             asks: rush_dom::NodeMap::default(),
             after_placed: rush_dom::NodeMap::default(),
             wrote: rush_dom::NodeSet::default(),
@@ -836,7 +845,8 @@ impl Live {
                 sib = doc.next_element_sibling(s);
             }
         }
-        if self.invalidation.attr_reaches_ancestors(detail) {
+        let has = self.invalidation.attr_reaches_ancestors(detail);
+        if has {
             self.push_has_context(doc, node);
         }
         if damage_debug() && scope > rush_style::Scope::Node {
@@ -852,19 +862,26 @@ impl Live {
                 self.pending.len() - start
             );
         }
-        if !style_only {
+        if !style_only || has {
             self.match_dirty.extend_from_slice(&self.pending[start..]);
         }
     }
 
     /// `:has()` no sujeito de alguma regra: os ancestrais de `node` e os
-    /// irmãos anteriores (dele e deles) podem passar a casar.
+    /// irmãos anteriores (dele e deles) podem passar a casar. Quem já teve os
+    /// seus percorridos encerra a subida: numa lista que chega inteira, cada
+    /// item refaria o caminho do anterior.
     fn push_has_context(&mut self, doc: &rush_dom::Document, node: NodeId) {
+        let mut one = rush_dom::NodeSet::default();
+        let seen = self.has_walked.as_mut().unwrap_or(&mut one);
         let mut cur = Some(node);
-        while let Some(c) = cur {
+        while let Some(c) = cur.filter(|c| seen.insert(*c)) {
             let mut sib = doc.prev_element_sibling(c);
             while let Some(x) = sib {
                 self.pending.push(x);
+                if !seen.insert(x) {
+                    break;
+                }
                 sib = doc.prev_element_sibling(x);
             }
             cur = doc.parent(c);
@@ -881,11 +898,17 @@ impl Live {
         }
     }
 
+    /// Refaz a memória dos `:has()` com quem está em hover agora.
+    fn learn(&self, doc: &rush_dom::Document) {
+        anim::hovering(&self.hover, || self.invalidation.learn(doc));
+    }
+
     /// Os elementos com `:has()` fora do sujeito que viraram entram em
     /// `pending` com a subárvore. `false`: melhor a cascata inteira.
     fn push_flips(&mut self, doc: &rush_dom::Document) -> bool {
         let touched = std::mem::take(&mut self.touched);
-        let Some(flips) = self.invalidation.flips(doc, &touched) else {
+        let inv = &self.invalidation;
+        let Some(flips) = anim::hovering(&self.hover, || inv.flips(doc, &touched)) else {
             return false;
         };
         if damage_debug() && !flips.is_empty() {
@@ -1002,6 +1025,14 @@ impl Live {
         self.stale = true;
     }
 
+    /// Os elementos que podem mostrar uma figura, pela marcação ou pelo
+    /// estilo. A rolagem procura as que se aproximam o tempo todo, e uma
+    /// página longa tem dezenas de milhares de nós e poucas figuras.
+    pub fn image_nodes(&self, page: &Page) -> &[NodeId] {
+        self.image_nodes
+            .get_or_init(|| page.image_nodes(&self.base))
+    }
+
     /// Estilos base mais recentes da árvore.
     pub fn styles(&self) -> &Styles {
         &self.base
@@ -1042,7 +1073,7 @@ impl Live {
                 eprintln!("[live] cascata inteira (folhas ou documento inteiro mudaram)");
             }
             self.pending.clear();
-            self.invalidation.learn(&page.doc);
+            self.learn(&page.doc);
             return self.restyle(page, m, now, Restyle::Full, false);
         }
         let mut forced = std::mem::take(&mut self.pending);
@@ -1070,12 +1101,12 @@ impl Live {
         self.pending.extend(change.forced);
         if change.removed {
             self.invalidation = rush_style::Invalidation::new(&page.sheets);
-            self.invalidation.learn(doc);
+            self.learn(doc);
             self.hover_index = anim::HoverIndex::new(&page.sheets);
             self.match_all = true;
         } else {
             if self.invalidation.extend(&change.added) {
-                self.invalidation.learn(doc);
+                self.learn(doc);
             }
             self.hover_index.extend(&change.added);
         }
@@ -1316,6 +1347,7 @@ impl Live {
         let t0 = std::time::Instant::now();
         let c = ctx(self.width, self.height);
         let (doc, sheets) = (&page.doc, &page.sheets);
+        self.image_nodes.take();
         // Elementos que mudaram, com o estilo antigo (em ordem de documento).
         let mut changed: Vec<(NodeId, Arc<ComputedStyle>)> = match what {
             Restyle::Full => {
@@ -1937,7 +1969,9 @@ impl Live {
 
     fn visible(&self, n: NodeId, view: Rect) -> bool {
         match self.extent(n) {
-            None => !self.boxless.contains(&n),
+            // Sem estilo: a página já viu o `::before` nascer, e o motor
+            // ainda não. Layout nenhum o mostraria.
+            None => !self.boxless.contains(&n) && self.base.get(n).is_some(),
             Some((r, fixed)) => {
                 let v = if fixed {
                     Rect::new(0.0, 0.0, self.width, self.height)
@@ -2434,6 +2468,7 @@ impl Live {
     fn layout_once(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) {
         let t0 = std::time::Instant::now();
         let doc = &page.doc;
+        self.image_nodes.take();
         let mut ls = self.base.clone();
         ls.all_boxes = self.track_boxes;
         self.hot.retain(|n, _| self.base.get(*n).is_some());
@@ -3930,6 +3965,29 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_looks_only_at_who_can_show_a_picture() {
+        let mut html =
+            String::from("<style>.on{background:url(b)}</style><img src=a id=i width=9 height=9>");
+        html.push_str(&"<p>texto</p>".repeat(500));
+        let mut p = page(&(html + "<p id=f>fundo</p>"));
+        let mut l = Live::new_with_boxes(&p, 400.0, 300.0, &Mono, 0.0, true);
+        let (i, f) = (el(&p, "i"), el(&p, "f"));
+        assert_eq!(l.image_nodes(&p), [i]);
+        // Uma classe que traz uma figura, sem layout nenhum no meio.
+        let from = p.doc.journal_pos();
+        p.doc.set_attr(f, "class", "on");
+        let ch = p.doc.changes_since(from).unwrap().to_vec();
+        l.apply_changes(&p, &ch);
+        l.frame(&p, 1.0, Rect::new(0.0, 0.0, 400.0, 300.0), &Mono);
+        let nodes = l.image_nodes(&p);
+        assert_eq!(nodes, [i, f]);
+        let all = Rect::new(0.0, 0.0, 400.0, 1e6);
+        let place = |_: NodeId, r: Rect| r;
+        let keys = p.viewport_image_keys(nodes, l.styles(), l.anchors(), &place, all, (0.0, 1e6));
+        assert_eq!(keys, ["a", "b"]);
+    }
+
+    #[test]
     fn page_background_animates() {
         // O degradê que passeia pela tela: só os ladrilhos se movem.
         let p = page(
@@ -4240,6 +4298,40 @@ mod tests {
         l.frame(&p, 6300.0, view, &Mono);
         l.frame(&p, 6400.0, view, &Mono);
         assert!(!names(&l).contains("opacity"), "terminou");
+    }
+
+    /// Wikipédia: a página entrega a animação do `::before` antes de o motor
+    /// saber dele. Pedir layout a cada quadro até lá adiava a própria mudança
+    /// que o traria.
+    #[test]
+    fn a_pseudo_the_engine_has_not_seen_asks_for_no_layout() {
+        let css = "<style>@keyframes k{from{opacity:0;transform:scale(0)}}\
+            .d::before{content:'';display:block;width:9px;height:9px;background:red;animation:k 3s infinite}";
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let known = page(&format!("{css}</style><p id=t class=d>a</p>"));
+        let tracks = Live::new(&known, 400.0, 300.0, &Mono, 0.0).tracks();
+        assert_eq!(tracks.len(), 1);
+        let mut p = page(&format!("{css}</style><p id=t>a</p>"));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let t = el(&p, "t");
+        let (_, tracks) = tracks.into_iter().next().unwrap();
+        let touched = Touched {
+            node: part::of(t, 0),
+            tracks,
+            seen: None,
+            entered: false,
+        };
+        l.adopt(vec![touched], 0.0);
+        let before = l.stats.layouts;
+        for i in 1..20 {
+            l.frame(&p, i as f64 * 100.0, view, &Mono);
+        }
+        assert_eq!(l.stats.layouts, before);
+        // Quando a classe chega, ele anima.
+        p.doc.set_attr(t, "class", "d");
+        l.invalidate_attr(&p, t, "class");
+        assert!(l.frame(&p, 2000.0, view, &Mono).full);
+        assert!(!l.frame(&p, 2100.0, view, &Mono).page.is_empty());
     }
 
     /// Link de texto (inline): ganha caixa por fragmento e `:hover` troca a
@@ -4555,11 +4647,22 @@ mod tests {
             .q{float:right;width:90px;height:50px} .r{margin-top:-25px} .s{clear:both}\
             .t{overflow:hidden} .u{text-wrap:balance} i:hover{color:red} .v:hover{background:tan}\
             .w{transition:color 1s;color:navy}\
+            .a>:not(:last-child) i{color:olive} .b :first-child>p{width:50px}\
             .x{column-count:2;column-gap:8px} .y{position:sticky;top:0} .z{display:grid;grid-template-columns:1fr 1fr}\
-            .k{display:table} .j{overflow:auto;height:40px} .l{break-inside:avoid}</style><body>";
+            .k{display:table} .j{overflow:auto;height:40px} .l{break-inside:avoid}\
+            .A{position:absolute;top:5px;right:3px} .B{position:absolute;opacity:.9}\
+            .C{opacity:.5} .D{position:relative;z-index:-1} .E{transform:rotate(9deg)}\
+            .F{position:fixed;bottom:0} .G{transform:translate(5px,3px)}\
+            .H{filter:blur(2px)} .I{position:relative;z-index:2;overflow:hidden}\
+            .J{mix-blend-mode:multiply;border-radius:4px;overflow:hidden}\
+            .K{transform-style:preserve-3d;transform:rotateY(9deg)}</style><body>";
         const WORDS: &str =
             "um texto comprido que quebra em mais de uma linha ao lado do flutuante";
-        for round in 0..300 {
+        for round in 0..450 {
+            // Metade das rodadas tem posicionados, camadas e efeitos; nelas, a
+            // comparação é com a mesma página sem o cache (a camada que o motor
+            // já preparou para animar não existe numa página nova).
+            let effects = round >= 300;
             let mut p = page(CSS);
             let mut all = vec![p.doc.find_element("body").unwrap()];
             let add = |p: &mut Page, all: &mut Vec<NodeId>, rnd: &mut dyn FnMut(usize) -> usize| {
@@ -4568,7 +4671,8 @@ mod tests {
                 let class = [
                     "", "a", "b", "c", "d", "c d", "e", "f", "g", "h", "m", "n", "o", "q", "r",
                     "s", "t", "u", "v", "w", "f r", "q s", "x", "y", "z", "k", "j", "l", "x t",
-                ][rnd(29)];
+                    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "A g", "I a",
+                ][rnd(if effects { 42 } else { 29 })];
                 p.doc.set_attr(n, "class", class);
                 if tag == "img" {
                     p.doc.set_attr(n, "src", ["f1", "f2", "f3"][rnd(3)]);
@@ -4600,8 +4704,10 @@ mod tests {
                     }
                     4 => {
                         let n = all[1 + rnd(all.len() - 1)];
-                        let class =
-                            ["", "q", "f", "r", "s", "v", "w", "a", "t", "x", "y", "j"][rnd(12)];
+                        let class = [
+                            "", "q", "f", "r", "s", "v", "w", "a", "t", "x", "y", "j", "A", "B",
+                            "C", "D", "E", "I",
+                        ][rnd(if effects { 18 } else { 12 })];
                         p.doc.set_attr(n, "class", class);
                     }
                     5 => {
@@ -4635,8 +4741,6 @@ mod tests {
                 let view = Rect::new(-1e5, -1e5, 2e5, 2e5);
                 l.frame(&p, now, view, &Mono);
                 l.frame(&p, now + 5_000.0, view, &Mono);
-                let mut full = Live::new(&p, w, h, &Mono, 0.0);
-                full.frame(&p, 0.0, view, &Mono);
                 // Quem já mudou de cor ganha um fundo transparente de reserva.
                 let seen = |l: &Live| -> Vec<rush_gfx::DisplayItem> {
                     use rush_gfx::DisplayItem as Item;
@@ -4671,14 +4775,30 @@ mod tests {
                         // A camada cresce com o fundo de reserva.
                         if let Item::PushLayer(l) = &mut i {
                             l.bounds = Rect::default();
+                            // Nada para desfocar atrás: o lugar não conta.
+                            if l.backdrop.is_empty() {
+                                l.backdrop_rect = Rect::default();
+                            }
+                            // Mudar de lugar arredonda diferente de já
+                            // nascer lá.
+                            if let Some(t) = &mut l.transform {
+                                (t.e, t.f) = (t.e.round(), t.f.round());
+                            }
                         }
                         out.push(i);
                     }
                     out
                 };
-                let (got, want) = (seen(&l), seen(&full));
+                let (got, height) = (seen(&l), l.tree.height);
+                let mut fresh = Live::new(&p, w, h, &Mono, 0.0);
+                let full = if effects { &mut l } else { &mut fresh };
+                full.layout_cache.clear();
+                full.stale = true;
+                let at = if effects { now + 5_000.0 } else { 0.0 };
+                full.frame(&p, at, view, &Mono);
+                let want = seen(full);
                 let bad = (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i));
-                let tall = (l.tree.height != full.tree.height).then_some(got.len());
+                let tall = (height != full.tree.height).then_some(got.len());
                 if let Some(i) = bad.or(tall) {
                     let mut html = String::new();
                     for &n in &all[1..] {
@@ -4696,7 +4816,6 @@ mod tests {
                         want.get(i)
                     );
                 }
-                assert_eq!(l.tree.height, full.tree.height);
             }
         }
     }
@@ -4760,6 +4879,37 @@ mod tests {
         let prep = Prepared::new(&p, w, h);
         p.sheets.push(rush_css::parse_stylesheet("p{color:red}"));
         assert!(!prep.fits(&p, w, h));
+    }
+
+    /// Uma lista que chega inteira: o que fica marcado cresce com ela, e não
+    /// com o quadrado, mesmo quando um `:has()` olha os irmãos anteriores.
+    #[test]
+    fn a_long_list_marks_each_item_a_few_times() {
+        for css in [
+            "li{color:red}",
+            "li:has(+ .fim){color:red} ul:has(li){top:1px}",
+        ] {
+            let mut p = page(&format!("<style>{css}</style><ul id=u></ul><p>a</p>"));
+            let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+            let u = el(&p, "u");
+            let pos = p.doc.journal_pos();
+            const N: usize = 500;
+            for i in 0..N {
+                let li = p.doc.create_element("li");
+                if i == N - 1 {
+                    p.doc.set_attr(li, "class", "fim");
+                }
+                p.doc.append(u, li);
+            }
+            let ch = p.doc.changes_since(pos).unwrap().to_vec();
+            l.apply_changes(&p, &ch);
+            assert!(l.pending.len() < N * 5, "{css}: {}", l.pending.len());
+            l.frame(&p, 5.0, Rect::new(0.0, 0.0, 400.0, 300.0), &Mono);
+            let full = rush_style::compute_styles(&p.doc, &p.sheets, &ctx(400.0, 300.0));
+            for n in p.doc.descendants(NodeId::ROOT) {
+                assert_eq!(l.base.get(n), full.get(n), "{css}");
+            }
+        }
     }
 
     #[test]
@@ -4866,7 +5016,8 @@ mod tests {
             .b:has(+ .c) ~ .a{height:3px} body:has(.d.c) .b{margin-left:4px}\
             .c:has(~ .a .b) .d{padding-left:5px} .d:has(.a .b){margin-top:6px}\
             .a:not(:has(.c)) .b{padding-top:7px} .b:has([title]) + .c .a{margin-right:8px}\
-            .d:has(> :first-child.a) .c{top:1px} .b:has(.c:only-child) + .b{left:2px}";
+            .d:has(> :first-child.a) .c{top:1px} .b:has(.c:only-child) + .b{left:2px}\
+            :has(:active) .d{bottom:3px} .c:has(.a:hover) .b{bottom:4px}";
         let more = if nested {
             ".c:has(.a:has(.b) .d) .b{padding-right:9px}"
         } else {
@@ -4890,7 +5041,17 @@ mod tests {
                 } else {
                     all[rnd(all.len())]
                 };
-                match rnd(6) {
+                match rnd(8) {
+                    // O ponteiro anda e aperta, com e sem mudança no meio.
+                    6 => {
+                        let on = (at != root).then_some(at);
+                        let hit = rush_style::state::set_pressed(&p.doc, &p.sheets, on);
+                        l.states_changed(&p, &hit, &Mono, step as f64);
+                    }
+                    7 => {
+                        let to = (rnd(20) as f32, rnd(60) as f32);
+                        l.hover_at(&p, Some((to, to)), &Mono, step as f64);
+                    }
                     0..=2 if all.len() < 60 => {
                         let n = p.doc.create_element("div");
                         let k = ["a", "b", "c", "d"][rnd(4)];
@@ -4926,12 +5087,14 @@ mod tests {
                 }
             }
             l.frame(&p, step as f64, view, &Mono);
-            let want = rush_style::compute_styles(&p.doc, &p.sheets, &ctx(400.0, 300.0));
+            let c = ctx(400.0, 300.0);
+            let want = anim::compute_styles_hover(&p.doc, &p.sheets, &c, &l.hover);
             for n in p.doc.descendants(root) {
                 assert_eq!(l.styles().get(n), want.get(n), "passo {step}, {n:?}");
             }
         }
         assert!(l.stats.restyles > 100);
+        rush_style::state::set_pressed(&p.doc, &p.sheets, None);
     }
 
     /// Estados de campos, idioma, direção e `::part()`: refazer só o que

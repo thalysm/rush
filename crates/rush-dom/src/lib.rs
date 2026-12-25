@@ -320,6 +320,9 @@ pub struct Document {
     /// Até onde alguém já leu ([`Document::journal_pos`]): só o que veio
     /// depois pode ser juntado com a última entrada.
     journal_read: Mark,
+    /// Onde está a última entrada `Children` (`false`) ou `Subtree` (`true`)
+    /// de cada nó.
+    journal_noted: fx::FxMap<(NodeId, bool), u64>,
     /// Identidade do documento (as posições do diário só valem nele).
     serial: u64,
 }
@@ -527,6 +530,7 @@ impl Document {
             resources: Default::default(),
             journal_base: 0,
             journal_read: Mark::default(),
+            journal_noted: Default::default(),
             serial: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -563,6 +567,7 @@ impl Document {
             resources: self.resources.clone(),
             journal_base: self.journal_base + self.journal.len() as u64,
             journal_read: self.journal_read.clone(),
+            journal_noted: Default::default(),
             serial: self.serial,
         }
     }
@@ -780,13 +785,31 @@ impl Document {
         // Repetida e ainda não lida: uma vez basta. Se já foi lida, a nova
         // conta (um relógio troca sempre o mesmo texto).
         let end = self.journal_base + self.journal.len() as u64;
-        if end > self.journal_read.get() && self.journal.last() == Some(&c) {
+        let read = self.journal_read.get();
+        if end > read && self.journal.last() == Some(&c) {
             return;
+        }
+        // O pai de uma lista entra de novo a cada filho: quem lê percorre os
+        // filhos dele, e com uma entrada por filho o custo seria o quadrado.
+        let key = match c {
+            Change::Children(n) => Some((n, false)),
+            Change::Subtree(n) => Some((n, true)),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if self.journal_noted.get(&key).is_some_and(|&at| at >= read) {
+                return;
+            }
         }
         if self.journal.len() >= JOURNAL_MAX {
             let drop = JOURNAL_MAX / 2;
             self.journal.drain(..drop);
             self.journal_base += drop as u64;
+            self.journal_noted.clear();
+        }
+        if let Some(key) = key {
+            let at = self.journal_base + self.journal.len() as u64;
+            self.journal_noted.insert(key, at);
         }
         self.journal.push(c);
     }
@@ -1654,6 +1677,36 @@ mod tests {
         let pos = d.journal_pos();
         d.set_attr(body, "class", "");
         assert_eq!(d.changes_since(pos).unwrap().len(), 1);
+    }
+
+    /// Uma lista de `n` itens entra no diário com `n` itens e uma vez o pai:
+    /// quem lê percorre os filhos do pai a cada entrada dele.
+    #[test]
+    fn a_long_list_notes_its_parent_once() {
+        let mut d = Document::new();
+        let ul = d.create_element("ul");
+        d.append(NodeId::ROOT, ul);
+        let pos = d.journal_pos();
+        let mut items = Vec::new();
+        for _ in 0..50 {
+            let li = d.create_element("li");
+            d.append(ul, li);
+            items.push(li);
+        }
+        let parents = |d: &Document, pos| {
+            let all = d.changes_since(pos).unwrap();
+            let p = all.iter().filter(|c| **c == Change::Children(ul)).count();
+            (p, all.len())
+        };
+        assert_eq!(parents(&d, pos), (1, 51));
+        // Mudar de lugar um item já anotado não muda quem é refeito.
+        d.insert_before(ul, items[9], Some(items[0]));
+        assert_eq!(parents(&d, pos), (1, 51));
+        // Quem já leu precisa saber da mudança nova.
+        let pos = d.journal_pos();
+        d.insert_before(ul, items[9], None);
+        d.insert_before(ul, items[8], None);
+        assert_eq!(parents(&d, pos), (1, 3));
     }
 
     #[test]
