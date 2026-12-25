@@ -1829,6 +1829,7 @@ impl App {
             | ToBrowser::Fetch { .. }
             | ToBrowser::FetchStream { .. }
             | ToBrowser::StreamCancel(_)
+            | ToBrowser::StreamAck { .. }
             | ToBrowser::WsOpen { .. }
             | ToBrowser::WsSend { .. }
             | ToBrowser::WsClose { .. }

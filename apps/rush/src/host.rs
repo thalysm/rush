@@ -16,12 +16,13 @@
 //! Uma thread por renderer lê o cano; um grupo de threads atende a rede; um
 //! vigia manda batimentos (`Ping`) e encerra quem não responde.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use rush_engine::crew::Crew;
 use rush_engine::{
     origin_of, BodySink, Destination, Request, RequestMode, Resource, ResourceLoader, Response,
     SocketEvent, SocketHandle, SocketRequest,
@@ -37,8 +38,10 @@ use crate::internal::AppLoader;
 use crate::platform::{self, Route};
 
 mod disposition;
+mod flow;
 mod page_fetch;
 pub use disposition::percent;
+use flow::Flow;
 pub use page_fetch::police;
 use page_fetch::{document_origin, same_document, token, MediaLoader};
 
@@ -172,7 +175,8 @@ struct Shared {
     login: AtomicU64,
     login_open: AtomicBool,
     in_flight: AtomicUsize,
-    streams: Mutex<HashMap<u32, Arc<AtomicBool>>>,
+    /// Pedidos de rede em curso.
+    flows: Mutex<HashMap<u32, Arc<Flow>>>,
     sockets: Mutex<HashMap<u32, Arc<dyn SocketHandle>>>,
     sink: Sink,
     gone_sent: AtomicBool,
@@ -226,12 +230,33 @@ impl Shared {
         }
     }
 
-    fn kill(&self) {
-        if let Ok(mut st) = self.streams.lock() {
-            for (_, flag) in st.drain() {
-                flag.store(true, Ordering::Relaxed);
+    /// O documento saiu: os pedidos dele não seguram mais a rede.
+    fn drop_flows(&self) {
+        let gone: Vec<_> = match self.flows.lock() {
+            Ok(mut f) => f.drain().collect(),
+            Err(_) => return,
+        };
+        for (_, f) in gone {
+            f.leave();
+        }
+    }
+
+    fn flow(&self, id: u32) -> Option<Arc<Flow>> {
+        self.flows.lock().ok()?.get(&id).cloned()
+    }
+
+    /// Um pedido acabou (ou nem começou).
+    fn flow_done(&self, id: u32, flow: &Arc<Flow>) {
+        if let Ok(mut f) = self.flows.lock() {
+            if f.get(&id).is_some_and(|x| Arc::ptr_eq(x, flow)) {
+                f.remove(&id);
             }
         }
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn kill(&self) {
+        self.drop_flows();
         if let Ok(mut ws) = self.sockets.lock() {
             for (_, h) in ws.drain() {
                 h.close(1001, "renderer encerrado");
@@ -245,6 +270,7 @@ impl Shared {
     /// Avisa o fim uma vez só.
     fn gone(&self, reason: String) {
         self.dead.store(true, Ordering::Relaxed);
+        self.drop_flows();
         if !self.gone_sent.swap(true, Ordering::Relaxed) {
             (self.sink)(self.id, HostEvent::Gone(reason));
         }
@@ -488,7 +514,7 @@ impl Host {
             login: AtomicU64::new(u64::MAX),
             login_open: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
-            streams: Mutex::new(HashMap::new()),
+            flows: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
             sink,
             gone_sent: AtomicBool::new(false),
@@ -679,11 +705,7 @@ impl Host {
             ),
         };
         self.shared.nav_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut st) = self.shared.streams.lock() {
-            for (_, flag) in st.drain() {
-                flag.store(true, Ordering::Relaxed);
-            }
-        }
+        self.shared.drop_flows();
         // Um diálogo da página anterior seguraria o script dela, e com ele o
         // documento novo.
         self.shared.dialog_done(None, None);
@@ -1024,10 +1046,14 @@ fn spawn_reader(
                     ToBrowser::Fetch { id, req } => submit(&shared, &loader, id, req, false),
                     ToBrowser::FetchStream { id, req } => submit(&shared, &loader, id, req, true),
                     ToBrowser::StreamCancel(id) => {
-                        if let Ok(st) = shared.streams.lock() {
-                            if let Some(flag) = st.get(&id) {
-                                flag.store(true, Ordering::Relaxed);
-                            }
+                        if let Some(f) = shared.flow(id) {
+                            f.abort();
+                            drop_waiting(&shared, id);
+                        }
+                    }
+                    ToBrowser::StreamAck { id, bytes } => {
+                        if let Some(f) = shared.flow(id) {
+                            f.ack(bytes as usize);
                         }
                     }
                     ToBrowser::WsOpen { id, url, protocols } => {
@@ -1369,30 +1395,28 @@ struct Job {
     loader: Arc<AppLoader>,
     id: u32,
     nav_gen: u64,
-    req: FetchRequest,
+    req: Request,
     streaming: bool,
+    flow: Arc<Flow>,
 }
 
-struct Pool {
-    queue: Mutex<VecDeque<Job>>,
-    cv: Condvar,
+/// Pedidos em curso ao mesmo tempo, de todas as abas. O limite que vale para
+/// um servidor é o de conexões, no `rush-net`; este só existe para uma página
+/// não criar threads sem fim. Nenhum processo de página fica com todas
+/// ([`Crew`]).
+const NET_WORKERS: usize = 256;
+
+/// O grupo é o processo da página.
+fn pool() -> &'static Arc<Crew<u64, Job>> {
+    static POOL: OnceLock<Arc<Crew<u64, Job>>> = OnceLock::new();
+    POOL.get_or_init(|| Crew::new("rush-net", NET_WORKERS, |_| usize::MAX, |_, j| net_job(j)))
 }
 
-const NET_WORKERS: usize = 24;
-
-fn pool() -> &'static Pool {
-    static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        for i in 0..NET_WORKERS {
-            let _ = std::thread::Builder::new()
-                .name(format!("rush-net-{i}"))
-                .spawn(net_worker);
-        }
-        Pool {
-            queue: Mutex::new(VecDeque::new()),
-            cv: Condvar::new(),
-        }
-    })
+/// Tira da fila o que ainda não saiu.
+fn drop_waiting(shared: &Arc<Shared>, id: u32) {
+    for j in pool().take_waiting(|j| j.id == id && Arc::ptr_eq(&j.shared, shared)) {
+        shared.flow_done(id, &j.flow);
+    }
 }
 
 fn submit(
@@ -1419,33 +1443,34 @@ fn submit(
         }
         return;
     }
-    let p = pool();
-    if let Ok(mut q) = p.queue.lock() {
-        q.push_back(Job {
-            shared: shared.clone(),
-            loader: loader.clone(),
-            id,
-            nav_gen,
-            req,
-            streaming,
-        });
+    let req = convert::request_from_ipc(req);
+    let flow = Flow::new(&req.method);
+    if let Ok(mut f) = shared.flows.lock() {
+        f.insert(id, flow.clone());
     }
-    p.cv.notify_one();
+    let prio = req.destination.priority();
+    let job = Job {
+        shared: shared.clone(),
+        loader: loader.clone(),
+        id,
+        nav_gen,
+        req,
+        streaming,
+        flow,
+    };
+    pool().push(shared.id, prio, job);
 }
 
-/// Maior corpo entregue em pedaços a um processo de página.
-const MAX_STREAM: usize = 512 << 20;
+/// Um corpo guardado chega de uma vez: segue em pedaços deste tamanho.
+const PIECE: usize = 256 << 10;
 
 struct IpcStreamSink<'a> {
     shared: &'a Shared,
     id: u32,
     nav_gen: u64,
     req: &'a Request,
-    cancel: Arc<AtomicBool>,
+    flow: &'a Flow,
     orb_blocked: bool,
-    sent_bytes: usize,
-    /// Passou de [`MAX_STREAM`]: o pedido termina com erro, não cortado.
-    too_big: bool,
     /// Número do pedido no registro de rede.
     log: u64,
     /// Para perguntar o login de um 401 (`None`: não pergunta).
@@ -1458,7 +1483,7 @@ impl BodySink for IpcStreamSink<'_> {
     fn head(&mut self, resp: &Response) -> bool {
         let retry = self.login.take() == Some(true);
         if self.shared.dead.load(Ordering::Relaxed)
-            || self.cancel.load(Ordering::Relaxed)
+            || !self.flow.wanted()
             || self.shared.nav_gen.load(Ordering::Relaxed) != self.nav_gen
         {
             return false;
@@ -1486,21 +1511,21 @@ impl BodySink for IpcStreamSink<'_> {
     fn data(&mut self, chunk: &[u8]) -> bool {
         if self.orb_blocked
             || self.shared.dead.load(Ordering::Relaxed)
-            || self.cancel.load(Ordering::Relaxed)
+            || !self.flow.wanted()
             || self.shared.nav_gen.load(Ordering::Relaxed) != self.nav_gen
         {
             return false;
         }
-        self.sent_bytes += chunk.len();
-        if self.sent_bytes > MAX_STREAM {
-            self.too_big = true;
-            return false;
-        }
         self.shared.netlog.data(self.log, chunk);
-        self.shared.send(&ToRenderer::StreamChunk {
-            id: self.id,
-            data: chunk.to_vec(),
-        });
+        for piece in chunk.chunks(PIECE) {
+            if !self.flow.room(piece.len()) {
+                return false;
+            }
+            self.shared.send(&ToRenderer::StreamChunk {
+                id: self.id,
+                data: piece.to_vec(),
+            });
+        }
         true
     }
 }
@@ -1612,179 +1637,151 @@ fn open_ws(
     }
 }
 
-fn net_worker() {
-    let p = pool();
-    loop {
-        let job = {
-            let mut q = match p.queue.lock() {
-                Ok(q) => q,
-                Err(_) => return,
-            };
-            loop {
-                if let Some(j) = q.pop_front() {
-                    break j;
-                }
-                q = match p.cv.wait(q) {
-                    Ok(q) => q,
-                    Err(_) => return,
-                };
-            }
-        };
-        let shared = job.shared;
-        if shared.dead.load(Ordering::Relaxed) {
-            shared.in_flight.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        }
-        if shared.nav_gen.load(Ordering::Acquire) != job.nav_gen {
-            if job.streaming {
-                shared.send(&ToRenderer::StreamEnd {
-                    id: job.id,
-                    error: Some("navegação cancelada".into()),
-                });
-            } else {
-                shared.send(&ToRenderer::FetchDone {
-                    id: job.id,
-                    result: Err("navegação cancelada".into()),
-                });
-            }
-            shared.in_flight.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        }
-        let lock = shared.lock.lock().ok().and_then(|l| l.clone());
-        let fresh = shared.fresh.load(Ordering::Relaxed);
-        let req = convert::request_from_ipc(job.req);
-        let req = shared
-            .police(req)
-            .and_then(|r| {
-                crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
-                    // Aparece na aba Rede das ferramentas, como bloqueado.
-                    let id = shared.netlog.begin(&r, lock.as_deref());
-                    shared.netlog.finish(id, Some(&e));
-                    e
-                })
-            })
-            .map(|mut r| {
-                // "Desativar cache" das ferramentas de desenvolvedor.
-                if shared.netlog.no_cache.load(Ordering::Relaxed) {
-                    r.cache = rush_engine::CacheMode::NoStore;
-                } else if fresh && r.cache == rush_engine::CacheMode::Default {
-                    r.cache = rush_engine::CacheMode::Reload;
-                }
-                r
-            });
-        let log = match &req {
-            Ok(r) => shared.netlog.begin(r, lock.as_deref()),
-            Err(_) => 0,
-        };
-        // Dormir no meio cortaria o envio.
-        let _upload = req
-            .as_ref()
-            .ok()
-            .filter(|r| !matches!(r.method.as_str(), "GET" | "HEAD"))
-            .map(|_| shared.busy.upload());
-        // Documento controlado por Service Worker: o worker responde primeiro.
-        if let Ok(r) = &req {
-            let controller = platform::client(shared.id).and_then(|c| c.controller);
-            if let Some(reg) = controller.filter(|_| !fresh) {
-                let out = match crate::sw::intercept(reg, Some(shared.id), r) {
-                    crate::sw::Intercept::Response(resp) => Some(Ok(orb_filter(r, resp))),
-                    crate::sw::Intercept::Error(e) => Some(Err(e)),
-                    crate::sw::Intercept::Network => None,
-                };
-                if let Some(out) = out {
-                    match &out {
-                        Ok(resp) => {
-                            shared.netlog.head(log, resp, true);
-                            shared.netlog.data(log, &resp.body);
-                            shared.netlog.finish(log, None);
-                        }
-                        Err(e) => shared.netlog.finish(log, Some(e)),
-                    }
-                    deliver(&shared, job.id, job.nav_gen, job.streaming, r, out);
-                    shared.in_flight.fetch_sub(1, Ordering::Relaxed);
-                    continue;
-                }
-            }
-        }
-        if job.streaming {
-            let cancel = Arc::new(AtomicBool::new(false));
-            if let Ok(mut st) = shared.streams.lock() {
-                st.insert(job.id, cancel.clone());
-            }
-            let error: Option<String> = match req {
-                Ok(req) => {
-                    let mut sink = IpcStreamSink {
-                        shared: &shared,
-                        id: job.id,
-                        nav_gen: job.nav_gen,
-                        req: &req,
-                        cancel,
-                        orb_blocked: false,
-                        sent_bytes: 0,
-                        too_big: false,
-                        log,
-                        loader: Some(&job.loader),
-                        login: None,
-                    };
-                    let res = loop {
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            job.loader.request_streaming(&req, &mut sink)
-                        }))
-                        .unwrap_or_else(|_| Err("falha interna da rede".into()));
-                        if res.is_err() || sink.login.is_none() {
-                            break res;
-                        }
-                    };
-                    if let Err(e) = &res {
-                        count_redirect(&shared, &req.url, e);
-                    }
-                    let big = sink.too_big.then(|| "resposta grande demais".to_string());
-                    res.err().map(|e| e.chars().take(4000).collect()).or(big)
-                }
-                Err(e) => Some(e.chars().take(4000).collect()),
-            };
-            if let Ok(mut st) = shared.streams.lock() {
-                st.remove(&job.id);
-            }
-            if log != 0 {
-                shared.netlog.finish(log, error.as_deref());
-            }
-            shared.send(&ToRenderer::StreamEnd { id: job.id, error });
-            shared.in_flight.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        }
-        let result = req.and_then(|req| {
-            let mut login = None;
-            let res = loop {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    job.loader.request(&req)
-                }))
-                .unwrap_or_else(|_| Err("falha interna da rede".into()))
-                .inspect_err(|e| count_redirect(&shared, &req.url, e))?;
-                login = shared.login(&job.loader, &req, &res, login == Some(true));
-                if login.is_none() {
-                    break res;
-                }
-            };
-            let mut res = orb_filter(&req, res);
-            if res.body.len() > rush_ipc::MAX_BODY {
-                res.body.truncate(rush_ipc::MAX_BODY);
-            }
-            shared.netlog.head(log, &res, false);
-            shared.netlog.data(log, &res.body);
-            Ok(convert::response_to_ipc(res))
+/// Faz um pedido de página, do começo ao fim, numa thread da rede.
+fn net_job(job: Job) {
+    let (shared, id, flow) = (job.shared.clone(), job.id, job.flow.clone());
+    let gone = shared.dead.load(Ordering::Relaxed)
+        || !flow.wanted()
+        || shared.nav_gen.load(Ordering::Acquire) != job.nav_gen;
+    if gone {
+        let error = "navegação cancelada".to_string();
+        shared.send(&match job.streaming {
+            true => ToRenderer::StreamEnd {
+                id,
+                error: Some(error),
+            },
+            false => ToRenderer::FetchDone {
+                id,
+                result: Err(error),
+            },
         });
-        if log != 0 {
-            shared
-                .netlog
-                .finish(log, result.as_ref().err().map(String::as_str));
-        }
-        shared.send(&ToRenderer::FetchDone {
-            id: job.id,
-            result: result.map_err(|e| e.chars().take(4000).collect()),
-        });
-        shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+    } else {
+        flow.cancel.scope(|| serve(job));
     }
+    shared.flow_done(id, &flow);
+}
+
+fn serve(mut job: Job) {
+    let shared = job.shared.clone();
+    let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+    let fresh = shared.fresh.load(Ordering::Relaxed);
+    let req = shared
+        .police(std::mem::take(&mut job.req))
+        .and_then(|r| {
+            crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
+                // Aparece na aba Rede das ferramentas, como bloqueado.
+                let id = shared.netlog.begin(&r, lock.as_deref());
+                shared.netlog.finish(id, Some(&e));
+                e
+            })
+        })
+        .map(|mut r| {
+            // "Desativar cache" das ferramentas de desenvolvedor.
+            if shared.netlog.no_cache.load(Ordering::Relaxed) {
+                r.cache = rush_engine::CacheMode::NoStore;
+            } else if fresh && r.cache == rush_engine::CacheMode::Default {
+                r.cache = rush_engine::CacheMode::Reload;
+            }
+            r
+        });
+    let log = match &req {
+        Ok(r) => shared.netlog.begin(r, lock.as_deref()),
+        Err(_) => 0,
+    };
+    // Dormir no meio cortaria o envio.
+    let _upload = req
+        .as_ref()
+        .ok()
+        .filter(|r| !matches!(r.method.as_str(), "GET" | "HEAD"))
+        .map(|_| shared.busy.upload());
+    // Documento controlado por Service Worker: o worker responde primeiro.
+    if let Ok(r) = &req {
+        let controller = platform::client(shared.id).and_then(|c| c.controller);
+        if let Some(reg) = controller.filter(|_| !fresh) {
+            let out = match crate::sw::intercept(reg, Some(shared.id), r) {
+                crate::sw::Intercept::Response(resp) => Some(Ok(orb_filter(r, resp))),
+                crate::sw::Intercept::Error(e) => Some(Err(e)),
+                crate::sw::Intercept::Network => None,
+            };
+            if let Some(out) = out {
+                match &out {
+                    Ok(resp) => {
+                        shared.netlog.head(log, resp, true);
+                        shared.netlog.data(log, &resp.body);
+                        shared.netlog.finish(log, None);
+                    }
+                    Err(e) => shared.netlog.finish(log, Some(e)),
+                }
+                deliver(&shared, &job, r, out);
+                return;
+            }
+        }
+    }
+    if job.streaming {
+        let error: Option<String> = match req {
+            Ok(req) => {
+                let mut sink = IpcStreamSink {
+                    shared: &shared,
+                    id: job.id,
+                    nav_gen: job.nav_gen,
+                    req: &req,
+                    flow: &job.flow,
+                    orb_blocked: false,
+                    log,
+                    loader: Some(&job.loader),
+                    login: None,
+                };
+                let res = loop {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.loader.request_streaming(&req, &mut sink)
+                    }))
+                    .unwrap_or_else(|_| Err("falha interna da rede".into()));
+                    if res.is_err() || sink.login.is_none() {
+                        break res;
+                    }
+                };
+                if let Err(e) = &res {
+                    count_redirect(&shared, &req.url, e);
+                }
+                res.err().map(|e| e.chars().take(4000).collect())
+            }
+            Err(e) => Some(e.chars().take(4000).collect()),
+        };
+        if log != 0 {
+            shared.netlog.finish(log, error.as_deref());
+        }
+        shared.send(&ToRenderer::StreamEnd { id: job.id, error });
+        return;
+    }
+    let result = req.and_then(|req| {
+        let mut login = None;
+        let res = loop {
+            let res =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.loader.request(&req)))
+                    .unwrap_or_else(|_| Err("falha interna da rede".into()))
+                    .inspect_err(|e| count_redirect(&shared, &req.url, e))?;
+            login = shared.login(&job.loader, &req, &res, login == Some(true));
+            if login.is_none() {
+                break res;
+            }
+        };
+        let mut res = orb_filter(&req, res);
+        if res.body.len() > rush_ipc::MAX_BODY {
+            res.body.truncate(rush_ipc::MAX_BODY);
+        }
+        shared.netlog.head(log, &res, false);
+        shared.netlog.data(log, &res.body);
+        Ok(convert::response_to_ipc(res))
+    });
+    if log != 0 {
+        shared
+            .netlog
+            .finish(log, result.as_ref().err().map(String::as_str));
+    }
+    shared.send(&ToRenderer::FetchDone {
+        id: job.id,
+        result: result.map_err(|e| e.chars().take(4000).collect()),
+    });
 }
 
 /// Conta na aba um redirecionamento que o bloqueador recusou no meio.
@@ -1795,15 +1792,9 @@ fn count_redirect(shared: &Shared, url: &str, error: &str) {
 }
 
 /// Entrega uma resposta pronta (do Service Worker) pelo caminho do pedido.
-fn deliver(
-    shared: &Arc<Shared>,
-    id: u32,
-    nav_gen: u64,
-    streaming: bool,
-    req: &Request,
-    out: Result<Response, String>,
-) {
-    if !streaming {
+fn deliver(shared: &Arc<Shared>, job: &Job, req: &Request, out: Result<Response, String>) {
+    let id = job.id;
+    if !job.streaming {
         let result = out.map(|mut res| {
             res.body.truncate(rush_ipc::MAX_BODY);
             convert::response_to_ipc(res)
@@ -1816,23 +1807,17 @@ fn deliver(
             let mut sink = IpcStreamSink {
                 shared,
                 id,
-                nav_gen,
+                nav_gen: job.nav_gen,
                 req,
-                cancel: Arc::new(AtomicBool::new(false)),
+                flow: &job.flow,
                 orb_blocked: false,
-                sent_bytes: 0,
-                too_big: false,
                 // Já registrado pelo chamador.
                 log: 0,
                 loader: None,
                 login: None,
             };
             if sink.head(&res) && !res.body.is_empty() {
-                for chunk in res.body.chunks(256 << 10) {
-                    if !sink.data(chunk) {
-                        break;
-                    }
-                }
+                sink.data(&res.body);
             }
             None
         }
@@ -2250,7 +2235,7 @@ mod tests {
                 login: AtomicU64::new(u64::MAX),
                 login_open: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
-                streams: Mutex::new(HashMap::new()),
+                flows: Mutex::new(HashMap::new()),
                 sockets: Mutex::new(HashMap::new()),
                 sink: Arc::new(move |_, ev| {
                     let _ = tx.lock().unwrap().send(ev);
@@ -2459,6 +2444,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Um servidor que aceita e nunca responde (`/preso`) ou manda 64 MB.
+    fn slow_server() -> u16 {
+        use std::io::Read;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in server.incoming() {
+                let mut c = c.unwrap();
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 4096];
+                    let n = c.read(&mut b).unwrap_or(0);
+                    if b[..n].starts_with(b"GET /preso") {
+                        // Só acaba quando o navegador fecha a conexão.
+                        while c.read(&mut b).is_ok_and(|n| n > 0) {}
+                        return;
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 67108864\r\n\r\n";
+                    let _ = c.write_all(head.as_bytes());
+                    let _ = c.write_all(&vec![7; 64 << 20]);
+                });
+            }
+        });
+        port
+    }
+
+    fn stream(id: u32, url: String) -> ToBrowser {
+        let mut req = Request::get(&url);
+        req.destination = Destination::Fetch;
+        let req = convert::request_to_ipc(&req);
+        ToBrowser::FetchStream { id, req }
+    }
+
+    fn heard(h: &mut Hostile) -> ToRenderer {
+        let m = read_message(&mut h.from_host).unwrap().unwrap();
+        ToRenderer::decode(&m).unwrap()
+    }
+
+    /// Uma aba com centenas de pedidos presos não deixa outra sem rede, e
+    /// cancelar um pedido o encerra sem esperar pelo servidor.
+    #[test]
+    fn stuck_requests_stay_in_their_tab() {
+        let port = slow_server();
+        let page = format!("http://127.0.0.1:{port}/");
+        let net = AppLoader {
+            net: rush_net::NetLoader::new(),
+        };
+        let mut stuck = Hostile::with(&page, 1, net.clone());
+        for i in 0..400 {
+            // Cada nome é um servidor: o limite por servidor não segura nada.
+            let url = format!("http://127.0.{}.{}:{port}/preso", i / 200, i % 200 + 1);
+            stuck.say(&stream(i, url));
+        }
+        let mut other = Hostile::with(&page, 1, net);
+        other.say(&stream(1, format!("{page}corpo")));
+        assert!(matches!(heard(&mut other), ToRenderer::StreamHead { .. }));
+        stuck.say(&ToBrowser::StreamCancel(0));
+        match heard(&mut stuck) {
+            ToRenderer::StreamEnd { id: 0, error } => assert!(error.is_some()),
+            _ => panic!("esperava o fim do pedido 0"),
+        }
+        // O processo da página acaba: ninguém fica esperando por ele.
+        stuck.shared.kill();
+        let t0 = Instant::now();
+        while stuck.shared.in_flight.load(Ordering::Relaxed) > 0 {
+            assert!(t0.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Um corpo que a página não consome para na janela; consumido, chega
+    /// inteiro.
+    #[test]
+    fn an_unread_body_stops_at_the_window() {
+        let page = format!("http://127.0.0.1:{}/", slow_server());
+        let mut h = Hostile::at(&page, 1);
+        h.say(&stream(1, format!("{page}corpo")));
+        assert!(matches!(heard(&mut h), ToRenderer::StreamHead { .. }));
+        let (tx, chunks) = std::sync::mpsc::channel();
+        let mut from = h.from_host;
+        std::thread::spawn(move || loop {
+            let m = read_message(&mut from).unwrap().unwrap();
+            let _ = tx.send(match ToRenderer::decode(&m).unwrap() {
+                ToRenderer::StreamChunk { data, .. } => Some(data.len()),
+                ToRenderer::StreamEnd { error: None, .. } => None,
+                _ => panic!("esperava o corpo"),
+            });
+        });
+        let quiet = Duration::from_millis(500);
+        let mut got = 0;
+        while let Ok(n) = chunks.recv_timeout(quiet) {
+            got += n.unwrap();
+        }
+        assert!(got > 0 && got <= flow::WINDOW, "{got}");
+        let mut ack = got;
+        loop {
+            let bytes = ack as u32;
+            let m = ToBrowser::StreamAck { id: 1, bytes }.encode();
+            write_message(&mut h.to_host, &m).unwrap();
+            match chunks.recv_timeout(Duration::from_secs(20)).unwrap() {
+                Some(n) => ack = n,
+                None => break,
+            }
+            got += ack;
+        }
+        assert_eq!(got, 64 << 20);
     }
 
     /// O arquivo de um `<audio>`/`<video>` é um pedido da página: não lê o

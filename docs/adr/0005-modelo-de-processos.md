@@ -124,7 +124,8 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   `Dialog`, `UnloadGuard`, `BeforeUnload` (diálogos e aviso ao sair) nos dois
   sentidos; `ToBrowser` 155
   `Form` (o que foi preenchido, que volta na `Entry` ao navegar no histórico;
-  senhas e `autocomplete="off"` não saem do renderer). Dentro de
+  senhas e `autocomplete="off"` não saem do renderer), 215 `StreamAck` (bytes de
+  um corpo em fluxo que a página já consumiu). Dentro de
   `MediaCommand`, 14–21 são o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
 - Ferramentas de desenvolvedor: o painel é a página interna privilegiada
   `about:devtools`, num segundo renderer encaixado no cartão da aba. Ela fala
