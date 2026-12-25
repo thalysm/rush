@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "rush"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libmimalloc-sys",
  "mimalloc",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "rush-canvas"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-css",
  "rush-gfx",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "rush-cdm"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-ipc",
  "rush-media",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "rush-codec"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "symphonia",
  "windows",
@@ -1679,29 +1679,29 @@ dependencies = [
 
 [[package]]
 name = "rush-core"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-csp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rush-css"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-gfx",
 ]
 
 [[package]]
 name = "rush-dom"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-engine"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-csp",
  "rush-css",
@@ -1718,33 +1718,33 @@ dependencies = [
 
 [[package]]
 name = "rush-filter"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-font"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-unicode",
 ]
 
 [[package]]
 name = "rush-forms"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-gfx"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-html"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-dom",
 ]
 
 [[package]]
 name = "rush-image"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "image",
  "rush-engine",
@@ -1753,18 +1753,18 @@ dependencies = [
 
 [[package]]
 name = "rush-ipc"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-js"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mimalloc",
 ]
 
 [[package]]
 name = "rush-layout"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-css",
  "rush-dom",
@@ -1778,11 +1778,11 @@ dependencies = [
 
 [[package]]
 name = "rush-media"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-mfplayer"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-engine",
  "rush-net",
@@ -1793,7 +1793,7 @@ dependencies = [
 
 [[package]]
 name = "rush-net"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "brotli-decompressor",
  "flate2",
@@ -1805,14 +1805,14 @@ dependencies = [
 
 [[package]]
 name = "rush-paint"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-gfx",
 ]
 
 [[package]]
 name = "rush-pdf"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "flate2",
  "rush-font",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "rush-pdfview"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-canvas",
  "rush-font",
@@ -1833,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "rush-reader"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-dom",
  "rush-html",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "rush-setup"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "flate2",
  "rush-sys",
@@ -1850,14 +1850,14 @@ dependencies = [
 
 [[package]]
 name = "rush-storage"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-ipc",
 ]
 
 [[package]]
 name = "rush-style"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-css",
  "rush-dom",
@@ -1869,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "rush-svg"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-css",
  "rush-dom",
@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "rush-sys"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "windows",
  "windows-core",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "rush-text"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "fontdue",
  "rush-font",
@@ -1899,29 +1899,29 @@ dependencies = [
 
 [[package]]
 name = "rush-unicode"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-vault"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-sys",
 ]
 
 [[package]]
 name = "rush-wasm"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rush-wat",
 ]
 
 [[package]]
 name = "rush-wat"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rush-webapi"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "flate2",
  "rush-canvas",
@@ -1949,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "rush-webgl"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "rustc_version"
