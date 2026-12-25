@@ -29,6 +29,7 @@ use cache::{Entry, Fx};
 use rush_gfx::{
     Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, GlyphBitmap, GlyphSource,
     Gradient, GradientKind, Image, Layer, Mask, MaskComposite, MaskImage, Radii, Rect, Shadow,
+    Tiles,
 };
 
 /// Teto de pixels de um buffer de camada (≈ 16 MiB). Camadas maiores são
@@ -1256,49 +1257,36 @@ impl<'a> Canvas<'a> {
         let (iw, ih) = (img.width as i32, img.height as i32);
         let sx = img.width as f32 / dst.w;
         let sy = img.height as f32 / dst.h;
-        let nearest = sx > 2.0 || sy > 2.0;
+        if sx > 2.0 || sy > 2.0 {
+            return self.shrink_image(img, dst, &clip, radii, alpha, b);
+        }
         let ka = (alpha.min(1.0) * 256.0) as u32;
         let corners = Corners::new(&clip, radii);
         // Por coluna de destino: coluna de origem (e a vizinha) e peso 0..=256.
         let cols: Vec<(usize, usize, u32)> = (b.x0..b.x1)
             .map(|x| {
                 let fx = (x as f32 + 0.5 - dst.x) * sx - 0.5;
-                if nearest {
-                    let c = (grid(fx) as i32).clamp(0, iw - 1) as usize;
-                    (c, c, 0)
-                } else {
-                    let f = fx.floor();
-                    let tx = ((fx - f) * 256.0) as u32;
-                    let x0 = f as i32;
-                    (
-                        x0.clamp(0, iw - 1) as usize,
-                        (x0 + 1).clamp(0, iw - 1) as usize,
-                        tx,
-                    )
-                }
+                let f = fx.floor();
+                let tx = ((fx - f) * 256.0) as u32;
+                let x0 = f as i32;
+                (
+                    x0.clamp(0, iw - 1) as usize,
+                    (x0 + 1).clamp(0, iw - 1) as usize,
+                    tx,
+                )
             })
             .collect();
         let iw = iw as usize;
         for y in b.y0..b.y1 {
             let py = y as f32 + 0.5;
             let fy = (py - dst.y) * sy - 0.5;
-            let (r0, r1, ty) = if nearest {
-                let r = (grid(fy) as i32).clamp(0, ih - 1) as usize;
-                (r, r, 0)
-            } else {
-                let f = fy.floor();
-                let y0 = f as i32;
-                (
-                    y0.clamp(0, ih - 1) as usize * iw,
-                    (y0 + 1).clamp(0, ih - 1) as usize * iw,
-                    ((fy - f) * 256.0) as u32,
-                )
-            };
-            let (r0, r1) = if nearest {
-                (r0 * iw, r1 * iw)
-            } else {
-                (r0, r1)
-            };
+            let f = fy.floor();
+            let y0 = f as i32;
+            let (r0, r1, ty) = (
+                y0.clamp(0, ih - 1) as usize * iw,
+                (y0 + 1).clamp(0, ih - 1) as usize * iw,
+                ((fy - f) * 256.0) as u32,
+            );
             let corner_row = corners.row(py);
             let row = y as usize * w;
             for (x, &(c0, c1, tx)) in (b.x0..b.x1).zip(&cols) {
@@ -1310,18 +1298,186 @@ impl<'a> Canvas<'a> {
                 if k == 0 {
                     continue;
                 }
-                let src = if nearest {
-                    img.px[r0 + c0]
-                } else {
-                    let top = lerp_px(img.px[r0 + c0], img.px[r0 + c1], tx);
-                    let bot = lerp_px(img.px[r1 + c0], img.px[r1 + c1], tx);
-                    lerp_px(top, bot, ty)
-                };
+                let top = lerp_px(img.px[r0 + c0], img.px[r0 + c1], tx);
+                let bot = lerp_px(img.px[r1 + c0], img.px[r1 + c1], tx);
+                let src = lerp_px(top, bot, ty);
                 if src != 0 {
                     self.put_pm(row + x as usize, src, k);
                 }
             }
         }
+    }
+
+    /// Imagem bem menor do que os pixels que tem: cada pixel da tela é a
+    /// média dos que caem nele (pegar só um deixaria a imagem serrilhada).
+    fn shrink_image(
+        &mut self,
+        img: &Image,
+        dst: Rect,
+        clip: &Rect,
+        radii: &Radii,
+        alpha: f32,
+        b: IRect,
+    ) {
+        /// Quantos pixels da imagem contam em cada direção, no máximo.
+        const TAPS: usize = 64;
+        let spots = |at: f32, step: f32, side: u32| {
+            let lo = grid(at * step).max(0.0) as usize;
+            let hi = grid((at + 1.0) * step).max(0.0) as usize;
+            let lo = lo.min(side as usize - 1);
+            let n = hi.min(side as usize).max(lo + 1) - lo;
+            let taps = n.min(TAPS);
+            (0..taps).map(move |i| lo + (2 * i + 1) * n / (2 * taps))
+        };
+        let sx = img.width as f32 / dst.w;
+        let sy = img.height as f32 / dst.h;
+        let ka = (alpha.min(1.0) * 256.0) as u32;
+        let corners = Corners::new(clip, radii);
+        let cols: Vec<Vec<usize>> = (b.x0..b.x1)
+            .map(|x| spots(x as f32 - dst.x, sx, img.width).collect())
+            .collect();
+        for y in b.y0..b.y1 {
+            let rows: Vec<&[u32]> = spots(y as f32 - dst.y, sy, img.height)
+                .map(|r| &img.px[r * img.width as usize..][..img.width as usize])
+                .collect();
+            let py = y as f32 + 0.5;
+            let corner_row = corners.row(py);
+            let line = y as usize * self.w as usize;
+            for (x, cols) in (b.x0..b.x1).zip(&cols) {
+                let k = if corner_row {
+                    (corners.cov(x as f32 + 0.5, py) * ka as f32) as u32
+                } else {
+                    ka
+                };
+                if k == 0 {
+                    continue;
+                }
+                // Dois canais por soma, com 32 bits para cada um.
+                let two = |p: u32| u64::from(p & 0x00ff_0000) << 16 | u64::from(p & 0xff);
+                let (mut ag, mut rb) = (0u64, 0u64);
+                for row in &rows {
+                    for &c in cols {
+                        ag += two(row[c] >> 8);
+                        rb += two(row[c]);
+                    }
+                }
+                let n = (rows.len() * cols.len()) as u32;
+                let avg = |v: u32| (v + n / 2) / n;
+                let both = |v: u64| avg((v >> 32) as u32) << 16 | avg(v as u32);
+                let src = both(ag) << 8 | both(rb);
+                if src != 0 {
+                    self.put_pm(line + x as usize, src, k);
+                }
+            }
+        }
+    }
+
+    /// Um fundo em ladrilhos. O que se repete em pixels inteiros é pintado uma
+    /// vez e copiado; o resto, ladrilho por ladrilho, só os que aparecem.
+    fn draw_tiles(&mut self, t: &Tiles, ox: f32, oy: f32, scale: f32, glyphs: &dyn GlyphSource) {
+        let map =
+            |r: &Rect| Rect::new(ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale);
+        let (all, clip) = t.area();
+        let (all, clip) = (map(&all), map(&clip));
+        let seen = self.bounds(all.intersect(&clip));
+        let (nx, ny) = (t.count.0 as f32, t.count.1 as f32);
+        if seen.is_empty() || nx < 1.0 || ny < 1.0 {
+            return;
+        }
+        let (w, h) = (all.w / nx, all.h / ny);
+        let span = |lo: i32, hi: i32, o: f32, t: f32, n: f32| {
+            let first = ((lo as f32 - o) / t).floor().clamp(0.0, n - 1.0);
+            (
+                first as i32,
+                ((hi as f32 - o) / t).ceil().clamp(1.0, n) as i32,
+            )
+        };
+        let (i0, i1) = span(seen.x0, seen.x1, all.x, w, nx);
+        let (j0, j1) = span(seen.y0, seen.y1, all.y, h, ny);
+        let many = (i1 - i0) as i64 * (j1 - j0) as i64;
+        // Menores que um pixel, não há como ver um por um.
+        let crowd = many > 1 << 16;
+        let whole = |t: f32, n: f32| crowd || (t - t.round()).abs() * n < 0.02;
+        let (tw, th) = (w.round().max(1.0) as i32, h.round().max(1.0) as i32);
+        if many > 4 && whole(w, nx) && whole(h, ny) && tw as i64 * th as i64 <= 1 << 20 {
+            if let Some((x0, y0, img)) = self.pattern(t, (all.x, all.y), (tw, th), scale, glyphs) {
+                let (DisplayItem::Gradient { radii, .. } | DisplayItem::Image { radii, .. }) =
+                    &t.first
+                else {
+                    return;
+                };
+                let radii = radii.scale(scale);
+                let (bw, bh) = (img.width as i32, img.height as i32);
+                let saved = self.clip;
+                self.clip = seen;
+                let start = |lo: i32, o: i32, b: i32| o + (lo - o).div_euclid(b) * b;
+                for y in (start(seen.y0, y0, bh)..seen.y1).step_by(bh as usize) {
+                    for x in (start(seen.x0, x0, bw)..seen.x1).step_by(bw as usize) {
+                        let dst = Rect::new(x as f32, y as f32, bw as f32, bh as f32);
+                        self.draw_image(&img, dst, clip, &radii, 1.0);
+                    }
+                }
+                self.clip = saved;
+                return;
+            }
+        }
+        for j in j0..j1 {
+            let row: Vec<DisplayItem> = (i0..i1).map(|i| t.tile(i, j)).collect();
+            self.draw_list_inner(&row, ox, oy, scale, glyphs);
+        }
+    }
+
+    /// Um bloco do padrão de `t`, em ladrilhos de `tw` × `th` pixels, e o
+    /// pixel onde ele começa; `at` é o canto do primeiro ladrilho.
+    fn pattern(
+        &self,
+        t: &Tiles,
+        at: (f32, f32),
+        (tw, th): (i32, i32),
+        scale: f32,
+        glyphs: &dyn GlyphSource,
+    ) -> Option<(i32, i32, Image)> {
+        let (x0, y0) = (at.0.floor(), at.1.floor());
+        // Um período, com o vizinho de cima e o da esquerda, que entram por
+        // um pedaço quando o canto não cai num pixel inteiro.
+        let mut items = Vec::with_capacity(4);
+        for (i, j) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+            let mut d = t.tile(0, 0);
+            let (DisplayItem::Gradient {
+                rect, clip, radii, ..
+            }
+            | DisplayItem::Image {
+                rect, clip, radii, ..
+            }) = &mut d
+            else {
+                return None;
+            };
+            *rect = Rect::new(
+                (at.0 - x0 + (i * tw) as f32) / scale,
+                (at.1 - y0 + (j * th) as f32) / scale,
+                tw as f32 / scale,
+                th as f32 / scale,
+            );
+            (*clip, *radii) = (*rect, Radii::default());
+            items.push(d);
+        }
+        let (pw, ph) = (tw as usize, th as usize);
+        let mut one = vec![0u32; pw * ph];
+        Canvas::layer(&mut one, pw, ph).draw_list_inner(&items, 0.0, 0.0, scale, glyphs);
+        // Vários por bloco: copiar de poucos em poucos pixels sai caro.
+        let (kx, ky) = ((256 / pw).max(1), (64 / ph).max(1));
+        let mut px = Vec::with_capacity(pw * kx * ph * ky);
+        for _ in 0..ky {
+            for row in one.chunks_exact(pw) {
+                (0..kx).for_each(|_| px.extend_from_slice(row));
+            }
+        }
+        let img = Image {
+            width: (pw * kx) as u32,
+            height: (ph * ky) as u32,
+            px,
+        };
+        Some((x0 as i32, y0 as i32, img))
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
@@ -1556,6 +1712,7 @@ impl<'a> Canvas<'a> {
             }
             match item {
                 DisplayItem::Clip(r) => self.clip = clip_in(base, r.as_ref().map(&map)),
+                DisplayItem::Tiles(t) => self.draw_tiles(t, ox, oy, scale, glyphs),
                 DisplayItem::Gradient {
                     rect,
                     clip,
@@ -3369,6 +3526,7 @@ pub fn describe_tree(items: &[DisplayItem], area: Rect) -> String {
                     let kind = match other {
                         DisplayItem::Gradient { .. } => "gradiente",
                         DisplayItem::Image { .. } => "imagem",
+                        DisplayItem::Tiles(_) => "ladrilhos",
                         DisplayItem::Text { .. } => "texto",
                         DisplayItem::BoxShadow { .. } => "sombra",
                         DisplayItem::Rect { .. } | DisplayItem::RoundRect { .. } => "retângulo",
@@ -4059,6 +4217,83 @@ mod tests {
         let snap = TextSnapshot::build(&items, 1.0, 500.0, 900.0, &NoGlyphs);
         assert_eq!(snap.entries.len(), 1);
         assert!(snap.entries.keys().all(|k| k.0 == "preso"));
+    }
+
+    #[test]
+    fn tiles_look_the_same_as_one_by_one() {
+        let clip = Rect::new(20.0, 10.0, 260.0, 170.0);
+        let line = GradientKind::Linear { angle: 135.0 };
+        let dot = GradientKind::Radial {
+            cx: 4.0,
+            cy: 4.0,
+            rx: 2.0,
+            ry: 2.0,
+        };
+        for (kind, at, size) in [(line, (16.5, 7.25), 5.0), (dot, (12.0, 9.5), 8.0)] {
+            let red = Color::rgba(200, 0, 0, 180);
+            let stops = vec![(red, 0.0), (red, 0.5), (Color::TRANSPARENT, 0.9)];
+            let first = DisplayItem::Gradient {
+                rect: Rect::new(at.0, at.1, size, size),
+                clip,
+                radii: Radii::uniform(30.0),
+                gradient: std::sync::Arc::new(Gradient {
+                    kind,
+                    stops,
+                    repeating: false,
+                }),
+                alpha: 0.8,
+            };
+            let t = Tiles {
+                first,
+                count: (54, 35),
+            };
+            let one: Vec<_> = (0..35)
+                .flat_map(|j| (0..54).map(move |i| (i, j)))
+                .map(|(i, j)| t.tile(i, j))
+                .collect();
+            let all = [DisplayItem::Tiles(Box::new(t))];
+            let draw = |items: &[DisplayItem], oy: f32, scale: f32| {
+                let mut px = vec![0u32; 400 * 300];
+                let mut c = Canvas::new(&mut px, 400, 300);
+                c.clear(Color::WHITE);
+                c.draw_list(items, 0.0, oy, scale, &NoGlyphs);
+                px
+            };
+            let near = |a: &[u32], b: &[u32]| {
+                a.iter().zip(b).all(|(a, b)| {
+                    let d = |s: u32| ((a >> s) & 255).abs_diff((b >> s) & 255);
+                    d(0) <= 3 && d(8) <= 3 && d(16) <= 3
+                })
+            };
+            for scale in [1.0, 1.25, 2.0] {
+                let whole = draw(&all, 0.0, scale);
+                assert!(near(&whole, &draw(&one, 0.0, scale)), "{size} {scale}");
+                // Rolar não muda a fase do padrão.
+                let down = draw(&all, -37.0, scale);
+                assert!(
+                    near(&whole[37 * 400..], &down[..263 * 400]),
+                    "{size} {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_much_smaller_image_is_averaged() {
+        let px = (0..160 * 160).map(|i| match (i / 160 + i % 160) % 2 {
+            0 => 0xffff_ffff,
+            _ => 0xff00_0000,
+        });
+        let img = Image {
+            width: 160,
+            height: 160,
+            px: px.collect(),
+        };
+        let mut out = vec![0u32; 20 * 20];
+        let r = Rect::new(4.0, 4.0, 10.0, 10.0);
+        Canvas::new(&mut out, 20, 20).draw_image(&img, r, r, &Radii::default(), 1.0);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[9 * 20 + 9] & 0xff_ffff, 0x80_8080);
     }
 
     #[test]

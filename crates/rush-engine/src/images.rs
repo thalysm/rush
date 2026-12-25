@@ -123,7 +123,7 @@ pub fn undersized<'a>(
 ) -> Vec<(String, (u32, u32))> {
     let mut small: HashMap<*const Image, (u32, u32)> = HashMap::new();
     for it in lists.into_iter().flatten() {
-        let DisplayItem::Image { rect, image, .. } = it else {
+        let DisplayItem::Image { rect, image, .. } = it.picture() else {
             continue;
         };
         let (w, h) = (rect.w * scale, rect.h * scale);

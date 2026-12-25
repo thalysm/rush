@@ -24,6 +24,20 @@ fn body_image_covers_the_canvas() {
     assert!(g.iter().all(|t| t.1 == Rect::new(0.0, 0.0, 400.0, 600.0)));
 }
 
+/// uol.com.br: o fundo hachurado do anúncio acabava no meio de uma linha.
+#[test]
+fn a_small_pattern_covers_the_whole_box() {
+    let css = format!("body{{margin:0}} p{{margin:0;height:500px;background:{GRAD} 0 0/2px 2px}}");
+    let t = lay("<p></p>", &css, 400.0);
+    let tiles = t.items.iter().find_map(|i| match i {
+        DisplayItem::Tiles(t) => Some(t),
+        _ => None,
+    });
+    let tiles = tiles.expect("um item só");
+    let whole = Rect::new(0.0, 0.0, 400.0, 500.0);
+    assert_eq!((tiles.count, tiles.area()), ((200, 250), (whole, whole)));
+}
+
 #[test]
 fn html_background_keeps_the_body_one_in_its_box() {
     let css = format!("html{{background:#eee}} body{{margin:8px;height:50px;background:{GRAD}}}");

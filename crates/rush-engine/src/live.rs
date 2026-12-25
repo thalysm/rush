@@ -2509,7 +2509,7 @@ impl Live {
                 while let Some(t) = tags.next_if(|t| t.index <= i) {
                     if t.index == i {
                         let prop = tag_prop(t.prop);
-                        let origin = match it {
+                        let origin = match it.picture() {
                             DisplayItem::Gradient { rect, .. }
                             | DisplayItem::Image { rect, .. }
                                 if prop == Prop::BackgroundPosition =>
@@ -2759,7 +2759,7 @@ impl Live {
                 // Ladrilho de fundo: desloca pela diferença de posição (em
                 // eixos repetidos, módulo o ladrilho).
                 if let DisplayItem::Gradient { rect, clip, .. }
-                | DisplayItem::Image { rect, clip, .. } = it
+                | DisplayItem::Image { rect, clip, .. } = it.picture_mut()
                 {
                     let shift = |axis: usize, size: f32, tile: f32| {
                         let p = shown.bg_position[axis];
@@ -2900,7 +2900,7 @@ fn content_max_alpha(list: &[DisplayItem], start: usize) -> f32 {
     let mut depth = 0usize;
     let mut best = 0.0f32;
     for it in list.iter().skip(start + 1).take(4096) {
-        let a = match it {
+        let a = match it.picture() {
             DisplayItem::Rect { color, .. }
             | DisplayItem::RoundRect { color, .. }
             | DisplayItem::RoundBorder { color, .. }
@@ -2914,7 +2914,9 @@ fn content_max_alpha(list: &[DisplayItem], start: usize) -> f32 {
                 let m = gradient.stops.iter().map(|s| s.0.a).max().unwrap_or(0);
                 m as f32 / 255.0 * alpha
             }
-            DisplayItem::Image { .. } | DisplayItem::Frame { .. } => return 1.0,
+            DisplayItem::Image { .. } | DisplayItem::Frame { .. } | DisplayItem::Tiles(_) => {
+                return 1.0
+            }
             DisplayItem::BoxShadow { shadow, .. } => shadow.color.a as f32 / 255.0,
             DisplayItem::Clip(_) => 0.0,
             DisplayItem::PushLayer(l) => {

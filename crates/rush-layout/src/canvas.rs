@@ -9,7 +9,6 @@
 use super::*;
 
 /// Mais ladrilhos que numa caixa comum: a página inteira cabe nesse recorte.
-const CANVAS_TILES: usize = 16384;
 
 /// Dono ainda não anotado de um item ([`own`]).
 pub(crate) const UNOWNED: NodeId = NodeId::ROOT;
@@ -119,7 +118,7 @@ impl<'a> Lay<'a> {
                 add(d, Some((node, TagProp::FixedBg(i as u8))));
                 continue;
             }
-            for d in self.bg_layer((s, i, layer), area, all, pos_tag.is_some(), CANVAS_TILES) {
+            for d in self.bg_layer((s, i, layer), area, all, pos_tag.is_some()) {
                 add(d, pos_tag);
             }
         }
@@ -191,7 +190,7 @@ impl<'a> Lay<'a> {
                 }
             };
             let whole = (view, Radii::ZERO);
-            for mut d in self.bg_layer((s, i as usize, layer), view, whole, false, BG_TILE_CAP) {
+            for mut d in self.bg_layer((s, i as usize, layer), view, whole, false) {
                 d.fade(alpha);
                 out.push(It {
                     key: it.key,
