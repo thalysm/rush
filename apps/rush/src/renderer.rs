@@ -4084,7 +4084,9 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         let Some(live) = p.live.as_mut() else { return };
         let view = Rect::new(p.scroll_x, p.scroll_y, self.view.width, self.view.height);
+        let nodes = live.image_nodes(&p.page);
         let keys = p.page.viewport_image_keys(
+            nodes,
             live.styles(),
             live.anchors(),
             &live.placer(&p.page.doc),
@@ -4094,6 +4096,7 @@ impl Renderer {
         let (mut restore_tasks, mut missing) = p.image_store.plan_restore(&keys, &p.page.images);
         restore_tasks.retain(|t| p.restoring_images.insert(t.key.clone()));
         let lazy_reqs = p.page.viewport_image_requests(
+            nodes,
             live.styles(),
             live.anchors(),
             &*self.guard,

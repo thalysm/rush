@@ -256,6 +256,8 @@ pub struct Live {
     slow_at: f64,
     /// Cache incremental de larguras intrínsecas e subárvores limpas.
     layout_cache: rush_layout::LayoutCache,
+    /// Quem pode mostrar uma figura ([`Live::image_nodes`]).
+    image_nodes: std::cell::OnceCell<Vec<NodeId>>,
     /// O que o motor pediu ao layout em cada elemento na última vez (marcas
     /// de cor, camada, caixa): o cache só vale para os mesmos pedidos.
     asks: rush_dom::NodeMap<(u8, u32, u8)>,
@@ -600,6 +602,7 @@ impl Live {
             track_boxes,
             slow_at: 0.0,
             layout_cache: rush_layout::LayoutCache::new(),
+            image_nodes: Default::default(),
             asks: rush_dom::NodeMap::default(),
             wrote: rush_dom::NodeSet::default(),
             stats: LiveStats {
@@ -941,6 +944,14 @@ impl Live {
         self.stale = true;
     }
 
+    /// Os elementos que podem mostrar uma figura, pela marcação ou pelo
+    /// estilo. A rolagem procura as que se aproximam o tempo todo, e uma
+    /// página longa tem dezenas de milhares de nós e poucas figuras.
+    pub fn image_nodes(&self, page: &Page) -> &[NodeId] {
+        self.image_nodes
+            .get_or_init(|| page.image_nodes(&self.base))
+    }
+
     /// Estilos base mais recentes da árvore.
     pub fn styles(&self) -> &Styles {
         &self.base
@@ -1211,6 +1222,7 @@ impl Live {
         let t0 = std::time::Instant::now();
         let c = ctx(self.width, self.height);
         let (doc, sheets) = (&page.doc, &page.sheets);
+        self.image_nodes.take();
         // Elementos que mudaram, com o estilo antigo (em ordem de documento).
         let changed: Vec<(NodeId, Arc<ComputedStyle>)> = match what {
             Restyle::Full => {
@@ -2184,6 +2196,7 @@ impl Live {
     fn layout_once(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) {
         let t0 = std::time::Instant::now();
         let doc = &page.doc;
+        self.image_nodes.take();
         let mut ls = self.base.clone();
         ls.all_boxes = self.track_boxes;
         self.hot.retain(|n, _| self.base.get(*n).is_some());
@@ -3445,6 +3458,29 @@ mod tests {
         assert_eq!((w(&l, "d"), w(&l, "e")), (50.0, 25.0));
         l.resize(&p, 400.0, 600.0, &Mono, 0.0);
         assert_eq!((w(&l, "d"), w(&l, "e")), (50.0, 25.0));
+    }
+
+    #[test]
+    fn scrolling_looks_only_at_who_can_show_a_picture() {
+        let mut html =
+            String::from("<style>.on{background:url(b)}</style><img src=a id=i width=9 height=9>");
+        html.push_str(&"<p>texto</p>".repeat(500));
+        let mut p = page(&(html + "<p id=f>fundo</p>"));
+        let mut l = Live::new_with_boxes(&p, 400.0, 300.0, &Mono, 0.0, true);
+        let (i, f) = (el(&p, "i"), el(&p, "f"));
+        assert_eq!(l.image_nodes(&p), [i]);
+        // Uma classe que traz uma figura, sem layout nenhum no meio.
+        let from = p.doc.journal_pos();
+        p.doc.set_attr(f, "class", "on");
+        let ch = p.doc.changes_since(from).unwrap().to_vec();
+        l.apply_changes(&p, &ch);
+        l.frame(&p, 1.0, Rect::new(0.0, 0.0, 400.0, 300.0), &Mono);
+        let nodes = l.image_nodes(&p);
+        assert_eq!(nodes, [i, f]);
+        let all = Rect::new(0.0, 0.0, 400.0, 1e6);
+        let place = |_: NodeId, r: Rect| r;
+        let keys = p.viewport_image_keys(nodes, l.styles(), l.anchors(), &place, all, (0.0, 1e6));
+        assert_eq!(keys, ["a", "b"]);
     }
 
     #[test]
