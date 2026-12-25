@@ -1234,6 +1234,38 @@ impl Gradient {
     }
 }
 
+/// Um degradê ou uma imagem repetidos numa grade (fundo em ladrilhos).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tiles {
+    /// O ladrilho do canto, um [`DisplayItem::Gradient`] ou
+    /// [`DisplayItem::Image`]. O `clip` e os `radii` dele valem para todos.
+    pub first: DisplayItem,
+    /// Quantas colunas e linhas.
+    pub count: (u32, u32),
+}
+
+impl Tiles {
+    /// O ladrilho da coluna `i` e da linha `j`.
+    pub fn tile(&self, i: i32, j: i32) -> DisplayItem {
+        let mut d = self.first.clone();
+        if let DisplayItem::Gradient { rect, .. } | DisplayItem::Image { rect, .. } = &mut d {
+            *rect = rect.translate(i as f32 * rect.w, j as f32 * rect.h);
+        }
+        d
+    }
+
+    /// A grade inteira e a parte que aparece dela.
+    pub fn area(&self) -> (Rect, Rect) {
+        let (DisplayItem::Gradient { rect: r, clip, .. }
+        | DisplayItem::Image { rect: r, clip, .. }) = &self.first
+        else {
+            return Default::default();
+        };
+        let (nx, ny) = (self.count.0 as f32, self.count.1 as f32);
+        (Rect::new(r.x, r.y, r.w * nx, r.h * ny), *clip)
+    }
+}
+
 /// Um comando de desenho. Coordenadas em px CSS, relativas ao documento.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DisplayItem {
@@ -1316,9 +1348,27 @@ pub enum DisplayItem {
     /// o recorte começa vazio.
     PushLayer(Box<Layer>),
     PopLayer,
+    /// Muitos ladrilhos iguais num item só: um padrão de poucos pixels cobre
+    /// a página com dezenas de milhares.
+    Tiles(Box<Tiles>),
 }
 
 impl DisplayItem {
+    /// O degradê ou a imagem do item: ele mesmo ou o ladrilho que se repete.
+    pub fn picture(&self) -> &DisplayItem {
+        match self {
+            DisplayItem::Tiles(t) => &t.first,
+            d => d,
+        }
+    }
+
+    pub fn picture_mut(&mut self) -> &mut DisplayItem {
+        match self {
+            DisplayItem::Tiles(t) => &mut t.first,
+            d => d,
+        }
+    }
+
     pub fn translate(&mut self, dx: f32, dy: f32) {
         match self {
             DisplayItem::Rect { rect, .. }
@@ -1329,6 +1379,7 @@ impl DisplayItem {
             | DisplayItem::Border { rect, .. } => *rect = rect.translate(dx, dy),
             DisplayItem::PushLayer(l) => l.translate(dx, dy),
             DisplayItem::PopLayer => {}
+            DisplayItem::Tiles(t) => t.first.translate(dx, dy),
             DisplayItem::Image { rect, clip, .. } | DisplayItem::Gradient { rect, clip, .. } => {
                 *rect = rect.translate(dx, dy);
                 *clip = clip.translate(dx, dy);
@@ -1358,6 +1409,7 @@ impl DisplayItem {
             | DisplayItem::Frame { alpha, .. } => *alpha *= k,
             DisplayItem::BoxShadow { shadow, .. } => shadow.color = shadow.color.fade(k),
             DisplayItem::PushLayer(l) => l.opacity *= k,
+            DisplayItem::Tiles(t) => t.first.fade(k),
             DisplayItem::Clip(_) | DisplayItem::PopLayer => {}
         }
     }
@@ -1397,6 +1449,10 @@ impl DisplayItem {
                 }
             }
             DisplayItem::PushLayer(l) => l.outer_bounds(),
+            DisplayItem::Tiles(t) => {
+                let (all, clip) = t.area();
+                all.intersect(&clip)
+            }
             DisplayItem::Clip(_) | DisplayItem::PopLayer => Rect::new(-1e9, -1e9, 2e9, 2e9),
         }
     }

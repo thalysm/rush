@@ -215,7 +215,7 @@ fn swap(
     // Do espaço de cada grupo aberto para o da lista, e se algum tem filtro.
     let mut stack: Vec<(Option<Affine>, bool)> = Vec::new();
     for item in items {
-        match item {
+        match item.picture_mut() {
             DisplayItem::PushLayer(l) => {
                 let (outer, spread) = stack.last().copied().unwrap_or((None, false));
                 let m = match (l.transform, outer) {

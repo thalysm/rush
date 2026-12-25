@@ -29,6 +29,7 @@ use cache::{Entry, Fx};
 use rush_gfx::{
     Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, GlyphBitmap, GlyphSource,
     Gradient, GradientKind, Image, Layer, Mask, MaskComposite, MaskImage, Radii, Rect, Shadow,
+    Tiles,
 };
 
 /// Teto de pixels de um buffer de camada (≈ 16 MiB). Camadas maiores são
@@ -84,6 +85,14 @@ impl IRect {
             (self.y1 - self.y0) as f32,
         )
     }
+}
+
+/// Posição na grade de pixels. O meio vai sempre para cima (`f32::round`
+/// afasta do zero): um texto que começa acima da faixa, ou da parte repintada,
+/// não pode cair uma linha fora do lugar que tem no resto da tela.
+#[inline]
+fn grid(v: f32) -> f32 {
+    (v + 0.5).floor()
 }
 
 #[inline]
@@ -566,10 +575,10 @@ impl<'a> Canvas<'a> {
 
     pub fn set_clip(&mut self, r: Rect) {
         self.clip = IRect {
-            x0: (r.x.round() as i32).clamp(0, self.w),
-            y0: (r.y.round() as i32).clamp(0, self.h),
-            x1: (r.right().round() as i32).clamp(0, self.w),
-            y1: (r.bottom().round() as i32).clamp(0, self.h),
+            x0: (grid(r.x) as i32).clamp(0, self.w),
+            y0: (grid(r.y) as i32).clamp(0, self.h),
+            x1: (grid(r.right()) as i32).clamp(0, self.w),
+            y1: (grid(r.bottom()) as i32).clamp(0, self.h),
         };
     }
 
@@ -590,10 +599,10 @@ impl<'a> Canvas<'a> {
 
     fn bounds(&self, r: Rect) -> IRect {
         IRect {
-            x0: (r.x.round() as i32).max(self.clip.x0),
-            y0: (r.y.round() as i32).max(self.clip.y0),
-            x1: (r.right().round() as i32).min(self.clip.x1),
-            y1: (r.bottom().round() as i32).min(self.clip.y1),
+            x0: (grid(r.x) as i32).max(self.clip.x0),
+            y0: (grid(r.y) as i32).max(self.clip.y0),
+            x1: (grid(r.right()) as i32).min(self.clip.x1),
+            y1: (grid(r.bottom()) as i32).min(self.clip.y1),
         }
     }
 
@@ -841,8 +850,8 @@ impl<'a> Canvas<'a> {
 
     /// Borda quadrada com cantos em diagonal (triângulos de CSS, relevo).
     fn draw_mitered_border(&mut self, r: Rect, w: [f32; 4], c: [Color; 4]) {
-        let (x0, y0) = (r.x.round(), r.y.round());
-        let r = Rect::new(x0, y0, r.right().round() - x0, r.bottom().round() - y0);
+        let (x0, y0) = (grid(r.x), grid(r.y));
+        let r = Rect::new(x0, y0, grid(r.right()) - x0, grid(r.bottom()) - y0);
         let [t, rt, b, l] = w;
         let (iw, ih) = ((r.w - l - rt).max(0.0), (r.h - t - b).max(0.0));
         self.fill_rect(Rect::new(x0 + l, y0, iw, t), c[0]);
@@ -980,8 +989,8 @@ impl<'a> Canvas<'a> {
         c: Color,
     ) {
         glyphs.for_each_glyph_xy(text, font, &mut |pen, dy, g| {
-            let gx = (x + pen).round() as i32 + g.left;
-            let gy = (baseline + dy).round() as i32 + g.top;
+            let gx = grid(x + pen) as i32 + g.left;
+            let gy = grid(baseline + dy) as i32 + g.top;
             self.draw_glyph(g, gx, gy, c);
         });
     }
@@ -1248,49 +1257,36 @@ impl<'a> Canvas<'a> {
         let (iw, ih) = (img.width as i32, img.height as i32);
         let sx = img.width as f32 / dst.w;
         let sy = img.height as f32 / dst.h;
-        let nearest = sx > 2.0 || sy > 2.0;
+        if sx > 2.0 || sy > 2.0 {
+            return self.shrink_image(img, dst, &clip, radii, alpha, b);
+        }
         let ka = (alpha.min(1.0) * 256.0) as u32;
         let corners = Corners::new(&clip, radii);
         // Por coluna de destino: coluna de origem (e a vizinha) e peso 0..=256.
         let cols: Vec<(usize, usize, u32)> = (b.x0..b.x1)
             .map(|x| {
                 let fx = (x as f32 + 0.5 - dst.x) * sx - 0.5;
-                if nearest {
-                    let c = (fx.round() as i32).clamp(0, iw - 1) as usize;
-                    (c, c, 0)
-                } else {
-                    let f = fx.floor();
-                    let tx = ((fx - f) * 256.0) as u32;
-                    let x0 = f as i32;
-                    (
-                        x0.clamp(0, iw - 1) as usize,
-                        (x0 + 1).clamp(0, iw - 1) as usize,
-                        tx,
-                    )
-                }
+                let f = fx.floor();
+                let tx = ((fx - f) * 256.0) as u32;
+                let x0 = f as i32;
+                (
+                    x0.clamp(0, iw - 1) as usize,
+                    (x0 + 1).clamp(0, iw - 1) as usize,
+                    tx,
+                )
             })
             .collect();
         let iw = iw as usize;
         for y in b.y0..b.y1 {
             let py = y as f32 + 0.5;
             let fy = (py - dst.y) * sy - 0.5;
-            let (r0, r1, ty) = if nearest {
-                let r = (fy.round() as i32).clamp(0, ih - 1) as usize;
-                (r, r, 0)
-            } else {
-                let f = fy.floor();
-                let y0 = f as i32;
-                (
-                    y0.clamp(0, ih - 1) as usize * iw,
-                    (y0 + 1).clamp(0, ih - 1) as usize * iw,
-                    ((fy - f) * 256.0) as u32,
-                )
-            };
-            let (r0, r1) = if nearest {
-                (r0 * iw, r1 * iw)
-            } else {
-                (r0, r1)
-            };
+            let f = fy.floor();
+            let y0 = f as i32;
+            let (r0, r1, ty) = (
+                y0.clamp(0, ih - 1) as usize * iw,
+                (y0 + 1).clamp(0, ih - 1) as usize * iw,
+                ((fy - f) * 256.0) as u32,
+            );
             let corner_row = corners.row(py);
             let row = y as usize * w;
             for (x, &(c0, c1, tx)) in (b.x0..b.x1).zip(&cols) {
@@ -1302,18 +1298,186 @@ impl<'a> Canvas<'a> {
                 if k == 0 {
                     continue;
                 }
-                let src = if nearest {
-                    img.px[r0 + c0]
-                } else {
-                    let top = lerp_px(img.px[r0 + c0], img.px[r0 + c1], tx);
-                    let bot = lerp_px(img.px[r1 + c0], img.px[r1 + c1], tx);
-                    lerp_px(top, bot, ty)
-                };
+                let top = lerp_px(img.px[r0 + c0], img.px[r0 + c1], tx);
+                let bot = lerp_px(img.px[r1 + c0], img.px[r1 + c1], tx);
+                let src = lerp_px(top, bot, ty);
                 if src != 0 {
                     self.put_pm(row + x as usize, src, k);
                 }
             }
         }
+    }
+
+    /// Imagem bem menor do que os pixels que tem: cada pixel da tela é a
+    /// média dos que caem nele (pegar só um deixaria a imagem serrilhada).
+    fn shrink_image(
+        &mut self,
+        img: &Image,
+        dst: Rect,
+        clip: &Rect,
+        radii: &Radii,
+        alpha: f32,
+        b: IRect,
+    ) {
+        /// Quantos pixels da imagem contam em cada direção, no máximo.
+        const TAPS: usize = 64;
+        let spots = |at: f32, step: f32, side: u32| {
+            let lo = grid(at * step).max(0.0) as usize;
+            let hi = grid((at + 1.0) * step).max(0.0) as usize;
+            let lo = lo.min(side as usize - 1);
+            let n = hi.min(side as usize).max(lo + 1) - lo;
+            let taps = n.min(TAPS);
+            (0..taps).map(move |i| lo + (2 * i + 1) * n / (2 * taps))
+        };
+        let sx = img.width as f32 / dst.w;
+        let sy = img.height as f32 / dst.h;
+        let ka = (alpha.min(1.0) * 256.0) as u32;
+        let corners = Corners::new(clip, radii);
+        let cols: Vec<Vec<usize>> = (b.x0..b.x1)
+            .map(|x| spots(x as f32 - dst.x, sx, img.width).collect())
+            .collect();
+        for y in b.y0..b.y1 {
+            let rows: Vec<&[u32]> = spots(y as f32 - dst.y, sy, img.height)
+                .map(|r| &img.px[r * img.width as usize..][..img.width as usize])
+                .collect();
+            let py = y as f32 + 0.5;
+            let corner_row = corners.row(py);
+            let line = y as usize * self.w as usize;
+            for (x, cols) in (b.x0..b.x1).zip(&cols) {
+                let k = if corner_row {
+                    (corners.cov(x as f32 + 0.5, py) * ka as f32) as u32
+                } else {
+                    ka
+                };
+                if k == 0 {
+                    continue;
+                }
+                // Dois canais por soma, com 32 bits para cada um.
+                let two = |p: u32| u64::from(p & 0x00ff_0000) << 16 | u64::from(p & 0xff);
+                let (mut ag, mut rb) = (0u64, 0u64);
+                for row in &rows {
+                    for &c in cols {
+                        ag += two(row[c] >> 8);
+                        rb += two(row[c]);
+                    }
+                }
+                let n = (rows.len() * cols.len()) as u32;
+                let avg = |v: u32| (v + n / 2) / n;
+                let both = |v: u64| avg((v >> 32) as u32) << 16 | avg(v as u32);
+                let src = both(ag) << 8 | both(rb);
+                if src != 0 {
+                    self.put_pm(line + x as usize, src, k);
+                }
+            }
+        }
+    }
+
+    /// Um fundo em ladrilhos. O que se repete em pixels inteiros é pintado uma
+    /// vez e copiado; o resto, ladrilho por ladrilho, só os que aparecem.
+    fn draw_tiles(&mut self, t: &Tiles, ox: f32, oy: f32, scale: f32, glyphs: &dyn GlyphSource) {
+        let map =
+            |r: &Rect| Rect::new(ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale);
+        let (all, clip) = t.area();
+        let (all, clip) = (map(&all), map(&clip));
+        let seen = self.bounds(all.intersect(&clip));
+        let (nx, ny) = (t.count.0 as f32, t.count.1 as f32);
+        if seen.is_empty() || nx < 1.0 || ny < 1.0 {
+            return;
+        }
+        let (w, h) = (all.w / nx, all.h / ny);
+        let span = |lo: i32, hi: i32, o: f32, t: f32, n: f32| {
+            let first = ((lo as f32 - o) / t).floor().clamp(0.0, n - 1.0);
+            (
+                first as i32,
+                ((hi as f32 - o) / t).ceil().clamp(1.0, n) as i32,
+            )
+        };
+        let (i0, i1) = span(seen.x0, seen.x1, all.x, w, nx);
+        let (j0, j1) = span(seen.y0, seen.y1, all.y, h, ny);
+        let many = (i1 - i0) as i64 * (j1 - j0) as i64;
+        // Menores que um pixel, não há como ver um por um.
+        let crowd = many > 1 << 16;
+        let whole = |t: f32, n: f32| crowd || (t - t.round()).abs() * n < 0.02;
+        let (tw, th) = (w.round().max(1.0) as i32, h.round().max(1.0) as i32);
+        if many > 4 && whole(w, nx) && whole(h, ny) && tw as i64 * th as i64 <= 1 << 20 {
+            if let Some((x0, y0, img)) = self.pattern(t, (all.x, all.y), (tw, th), scale, glyphs) {
+                let (DisplayItem::Gradient { radii, .. } | DisplayItem::Image { radii, .. }) =
+                    &t.first
+                else {
+                    return;
+                };
+                let radii = radii.scale(scale);
+                let (bw, bh) = (img.width as i32, img.height as i32);
+                let saved = self.clip;
+                self.clip = seen;
+                let start = |lo: i32, o: i32, b: i32| o + (lo - o).div_euclid(b) * b;
+                for y in (start(seen.y0, y0, bh)..seen.y1).step_by(bh as usize) {
+                    for x in (start(seen.x0, x0, bw)..seen.x1).step_by(bw as usize) {
+                        let dst = Rect::new(x as f32, y as f32, bw as f32, bh as f32);
+                        self.draw_image(&img, dst, clip, &radii, 1.0);
+                    }
+                }
+                self.clip = saved;
+                return;
+            }
+        }
+        for j in j0..j1 {
+            let row: Vec<DisplayItem> = (i0..i1).map(|i| t.tile(i, j)).collect();
+            self.draw_list_inner(&row, ox, oy, scale, glyphs);
+        }
+    }
+
+    /// Um bloco do padrão de `t`, em ladrilhos de `tw` × `th` pixels, e o
+    /// pixel onde ele começa; `at` é o canto do primeiro ladrilho.
+    fn pattern(
+        &self,
+        t: &Tiles,
+        at: (f32, f32),
+        (tw, th): (i32, i32),
+        scale: f32,
+        glyphs: &dyn GlyphSource,
+    ) -> Option<(i32, i32, Image)> {
+        let (x0, y0) = (at.0.floor(), at.1.floor());
+        // Um período, com o vizinho de cima e o da esquerda, que entram por
+        // um pedaço quando o canto não cai num pixel inteiro.
+        let mut items = Vec::with_capacity(4);
+        for (i, j) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+            let mut d = t.tile(0, 0);
+            let (DisplayItem::Gradient {
+                rect, clip, radii, ..
+            }
+            | DisplayItem::Image {
+                rect, clip, radii, ..
+            }) = &mut d
+            else {
+                return None;
+            };
+            *rect = Rect::new(
+                (at.0 - x0 + (i * tw) as f32) / scale,
+                (at.1 - y0 + (j * th) as f32) / scale,
+                tw as f32 / scale,
+                th as f32 / scale,
+            );
+            (*clip, *radii) = (*rect, Radii::default());
+            items.push(d);
+        }
+        let (pw, ph) = (tw as usize, th as usize);
+        let mut one = vec![0u32; pw * ph];
+        Canvas::layer(&mut one, pw, ph).draw_list_inner(&items, 0.0, 0.0, scale, glyphs);
+        // Vários por bloco: copiar de poucos em poucos pixels sai caro.
+        let (kx, ky) = ((256 / pw).max(1), (64 / ph).max(1));
+        let mut px = Vec::with_capacity(pw * kx * ph * ky);
+        for _ in 0..ky {
+            for row in one.chunks_exact(pw) {
+                (0..kx).for_each(|_| px.extend_from_slice(row));
+            }
+        }
+        let img = Image {
+            width: (pw * kx) as u32,
+            height: (ph * ky) as u32,
+            px,
+        };
+        Some((x0 as i32, y0 as i32, img))
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
@@ -1396,16 +1560,69 @@ impl<'a> Canvas<'a> {
             self.draw_list_inner(items, ox, oy, scale, glyphs);
             return;
         }
-        let vis_top = (base.y0 as f32 - oy) / scale;
-        let vis_bottom = (base.y1 as f32 - oy) / scale;
-        let snap = TextSnapshot::build(items, scale, vis_top, vis_bottom, glyphs);
-
-        let w = self.w as usize;
         let y_start = base.y0.max(0) as usize;
         let y_end = (base.y1 as usize).min(self.h as usize);
         if y_start >= y_end {
             return;
         }
+        // O desfoque do fundo lê as linhas de cima e de baixo, que são de
+        // outra faixa: essas camadas são pintadas entre um lote e outro.
+        let mut rest = items;
+        while !rest.is_empty() {
+            let cut = blurred_glass(rest);
+            let (run, tail) = rest.split_at(cut.start);
+            if run.len() < 16 {
+                self.draw_items(run, ox, oy, scale, glyphs, base);
+            } else {
+                self.draw_stripes(
+                    run,
+                    ox,
+                    oy,
+                    scale,
+                    glyphs,
+                    base,
+                    (y_start, y_end, n_threads),
+                );
+            }
+            // O recorte que vale para o que vem depois.
+            let last = run.iter().rev().find_map(|it| match it {
+                DisplayItem::Clip(r) => Some(r),
+                _ => None,
+            });
+            let clip = last.map(|r| {
+                let r = r.map(|r| {
+                    Rect::new(ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale)
+                });
+                clip_in(base, r)
+            });
+            let clip = clip.unwrap_or(self.clip);
+            let (glass, tail) = tail.split_at(cut.end - cut.start);
+            self.clip = base;
+            self.draw_items(glass, ox, oy, scale, glyphs, base);
+            self.clip = clip;
+            rest = tail;
+        }
+        self.clip = base;
+    }
+
+    /// Pinta `items` (sem camadas que leiam as linhas vizinhas) em faixas,
+    /// cada uma numa thread. `rows`: da primeira à última linha, e quantas
+    /// faixas.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_stripes(
+        &mut self,
+        items: &[DisplayItem],
+        ox: f32,
+        oy: f32,
+        scale: f32,
+        glyphs: &dyn GlyphSource,
+        base: IRect,
+        (y_start, y_end, n_threads): (usize, usize, usize),
+    ) {
+        let vis_top = (base.y0 as f32 - oy) / scale;
+        let vis_bottom = (base.y1 as f32 - oy) / scale;
+        let snap = TextSnapshot::build(items, scale, vis_top, vis_bottom, glyphs);
+        let (w, clip) = (self.w as usize, self.clip);
         let rows = y_end - y_start;
         let stripe_rows = rows.div_ceil(n_threads).max(64);
         let slice = &mut self.px[y_start * w..y_end * w];
@@ -1415,15 +1632,20 @@ impl<'a> Canvas<'a> {
                 let sh = (chunk.len() / w) as u32;
                 let mut c = Canvas::new(chunk, self.w as u32, sh);
                 c.hole = self.hole;
-                c.clip = IRect {
+                let base = IRect {
                     x0: base.x0,
                     y0: 0,
                     x1: base.x1,
                     y1: sh as i32,
                 };
+                c.clip = base.intersect(&IRect {
+                    y0: clip.y0 - sy0 as i32,
+                    y1: clip.y1 - sy0 as i32,
+                    ..clip
+                });
                 let snap_ref = &snap;
                 scope.spawn(move || {
-                    c.draw_list_inner(items, ox, oy - sy0 as f32, scale, snap_ref);
+                    c.draw_items(items, ox, oy - sy0 as f32, scale, snap_ref, base);
                 });
             }
         });
@@ -1490,6 +1712,7 @@ impl<'a> Canvas<'a> {
             }
             match item {
                 DisplayItem::Clip(r) => self.clip = clip_in(base, r.as_ref().map(&map)),
+                DisplayItem::Tiles(t) => self.draw_tiles(t, ox, oy, scale, glyphs),
                 DisplayItem::Gradient {
                     rect,
                     clip,
@@ -1982,6 +2205,14 @@ impl<'a> Canvas<'a> {
         if inner.is_empty() {
             return;
         }
+        if sees_through(l, inner) {
+            // Só desloca o que tem dentro: pintar direto dá o mesmo, e o
+            // vidro fosco de dentro lê a página, não um bitmap vazio.
+            let saved = std::mem::replace(&mut self.clip, cc);
+            self.draw_list_inner(inner, dev.e, dev.f, scale, glyphs);
+            self.clip = saved;
+            return;
+        }
         let margin = l.filter_margin();
         let content = l.bounds.outset(margin);
         let out = cc.intersect(&irect_out(&dev.map_rect(&content)));
@@ -2274,7 +2505,7 @@ impl<'a> Canvas<'a> {
         let mode = l.blend;
         if translation {
             // Pixel (bx, by) do bitmap cai em (bx + dx, by + dy) no destino.
-            let (dx, dy) = (x0 + dev.e.round() as i32, y0 + dev.f.round() as i32);
+            let (dx, dy) = (x0 + grid(dev.e) as i32, y0 + grid(dev.f) as i32);
             let out = out.intersect(&IRect {
                 x0: dx,
                 y0: dy,
@@ -2588,10 +2819,10 @@ fn clip_in(base: IRect, r: Option<Rect>) -> IRect {
     match r {
         None => base,
         Some(m) => IRect {
-            x0: (m.x.round() as i32).max(base.x0),
-            y0: (m.y.round() as i32).max(base.y0),
-            x1: (m.right().round() as i32).min(base.x1),
-            y1: (m.bottom().round() as i32).min(base.y1),
+            x0: (grid(m.x) as i32).max(base.x0),
+            y0: (grid(m.y) as i32).max(base.y0),
+            x1: (grid(m.right()) as i32).min(base.x1),
+            y1: (grid(m.bottom()) as i32).min(base.y1),
         },
     }
 }
@@ -2603,17 +2834,82 @@ fn has_live(items: &[DisplayItem]) -> bool {
         .any(|it| matches!(it, DisplayItem::PushLayer(l) if l.live))
 }
 
+/// As camadas soltas de `items` (sem as de dentro delas), com o conteúdo.
+fn layers_in(items: &[DisplayItem]) -> impl Iterator<Item = (&Layer, &[DisplayItem])> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < items.len() {
+            let at = i;
+            i += 1;
+            if let DisplayItem::PushLayer(l) = &items[at] {
+                let end = matching_pop(items, i);
+                let inner = &items[i.min(end)..end];
+                i = end + 1;
+                return Some((&**l, inner));
+            }
+        }
+        None
+    })
+}
+
+/// A camada só desloca o conteúdo (a que segura um `fixed` ou um `sticky`)
+/// e há um `backdrop-filter` nele: isolá-la esconderia dele a página. Só
+/// opacidade, filtros, máscaras, recortes e misturas isolam o fundo
+/// (filter-effects-2, "backdrop root"). Os modos de mistura de dentro
+/// continuam presos ao grupo, que é um contexto de empilhamento.
+fn sees_through(l: &Layer, inner: &[DisplayItem]) -> bool {
+    let moves = l.opacity >= 1.0
+        && l.transform.map_or(true, |m| m.is_translation())
+        && l.filters.is_empty()
+        && l.round_clip.is_none()
+        && l.mask.is_none()
+        && l.clip_path.is_none()
+        && !l.reads_backdrop();
+    if !moves {
+        return false;
+    }
+    let mut glass = false;
+    for (k, inside) in layers_in(inner) {
+        if k.blend != Blend::Normal {
+            return false;
+        }
+        glass = glass || !k.backdrop.is_empty() || sees_through(k, inside);
+    }
+    glass
+}
+
+/// A primeira camada solta de `items` que desfoca o que está embaixo, ela
+/// mesma ou algo dentro dela; o fim da lista se não há nenhuma.
+fn blurred_glass(items: &[DisplayItem]) -> std::ops::Range<usize> {
+    let blurs = |it: &DisplayItem| match it {
+        DisplayItem::PushLayer(l) => l.backdrop.iter().any(|f| matches!(f, Filter::Blur(_))),
+        _ => false,
+    };
+    let mut i = 0;
+    while i < items.len() {
+        let mut end = i + 1;
+        if matches!(items[i], DisplayItem::PushLayer(_)) {
+            end = (matching_pop(items, i + 1) + 1).min(items.len());
+            if items[i..end].iter().any(blurs) {
+                return i..end;
+            }
+        }
+        i = end;
+    }
+    items.len()..items.len()
+}
+
 /// Fim do grupo que começa em `start`: vai até uma camada que lê o que está
 /// embaixo (`backdrop-filter`, mistura) ou que muda entre quadros (viva).
 /// Camadas aninhadas que leem o fundo leem o buffer da camada mãe, não o
-/// destino: não cortam o grupo.
+/// destino: não cortam o grupo, a menos que a mãe não tenha buffer.
 fn group_end(items: &[DisplayItem], start: usize) -> usize {
     let mut j = start;
     while j < items.len() {
         if let DisplayItem::PushLayer(l) = &items[j] {
             let end = matching_pop(items, j + 1);
             let inner = &items[(j + 1).min(end)..end];
-            if l.reads_backdrop() || l.live || has_live(inner) {
+            if l.reads_backdrop() || l.live || has_live(inner) || sees_through(l, inner) {
                 return j;
             }
             j = end + 1;
@@ -2662,10 +2958,10 @@ fn scale_shadow(s: &Shadow, k: f32) -> Shadow {
 
 fn irect_round(r: &Rect) -> IRect {
     IRect {
-        x0: r.x.round() as i32,
-        y0: r.y.round() as i32,
-        x1: r.right().round() as i32,
-        y1: r.bottom().round() as i32,
+        x0: grid(r.x) as i32,
+        y0: grid(r.y) as i32,
+        x1: grid(r.right()) as i32,
+        y1: grid(r.bottom()) as i32,
     }
 }
 
@@ -3230,6 +3526,7 @@ pub fn describe_tree(items: &[DisplayItem], area: Rect) -> String {
                     let kind = match other {
                         DisplayItem::Gradient { .. } => "gradiente",
                         DisplayItem::Image { .. } => "imagem",
+                        DisplayItem::Tiles(_) => "ladrilhos",
                         DisplayItem::Text { .. } => "texto",
                         DisplayItem::BoxShadow { .. } => "sombra",
                         DisplayItem::Rect { .. } | DisplayItem::RoundRect { .. } => "retângulo",
@@ -3730,6 +4027,20 @@ mod tests {
         let v = px[5 * 40 + 20] & 0xff;
         assert!(v > 60 && v < 200, "cinza sob o vidro: {v}");
         assert_eq!(px[5 * 40 + 1] & 0xff, 0, "fora do vidro fica nítido");
+        // Dentro da camada que segura um `fixed`, ele lê a mesma página.
+        let held = |change: &dyn Fn(&mut Layer)| {
+            let mut out = Layer::new(Rect::new(0.0, 0.0, 40.0, 10.0));
+            out.owner = 1 << 31 | 7;
+            change(&mut out);
+            let mut all = items.clone();
+            all.insert(10, DisplayItem::PushLayer(Box::new(out)));
+            all.push(DisplayItem::PopLayer);
+            draw(40, 10, &all)
+        };
+        assert_eq!(held(&|_| ()), px);
+        // Um grupo com opacidade isola o fundo: nada para desfocar.
+        let faded = held(&|l| l.opacity = 0.5);
+        assert_eq!(faded[5 * 40 + 20], 0, "a listra segue nítida");
     }
 
     #[test]
@@ -3909,6 +4220,83 @@ mod tests {
     }
 
     #[test]
+    fn tiles_look_the_same_as_one_by_one() {
+        let clip = Rect::new(20.0, 10.0, 260.0, 170.0);
+        let line = GradientKind::Linear { angle: 135.0 };
+        let dot = GradientKind::Radial {
+            cx: 4.0,
+            cy: 4.0,
+            rx: 2.0,
+            ry: 2.0,
+        };
+        for (kind, at, size) in [(line, (16.5, 7.25), 5.0), (dot, (12.0, 9.5), 8.0)] {
+            let red = Color::rgba(200, 0, 0, 180);
+            let stops = vec![(red, 0.0), (red, 0.5), (Color::TRANSPARENT, 0.9)];
+            let first = DisplayItem::Gradient {
+                rect: Rect::new(at.0, at.1, size, size),
+                clip,
+                radii: Radii::uniform(30.0),
+                gradient: std::sync::Arc::new(Gradient {
+                    kind,
+                    stops,
+                    repeating: false,
+                }),
+                alpha: 0.8,
+            };
+            let t = Tiles {
+                first,
+                count: (54, 35),
+            };
+            let one: Vec<_> = (0..35)
+                .flat_map(|j| (0..54).map(move |i| (i, j)))
+                .map(|(i, j)| t.tile(i, j))
+                .collect();
+            let all = [DisplayItem::Tiles(Box::new(t))];
+            let draw = |items: &[DisplayItem], oy: f32, scale: f32| {
+                let mut px = vec![0u32; 400 * 300];
+                let mut c = Canvas::new(&mut px, 400, 300);
+                c.clear(Color::WHITE);
+                c.draw_list(items, 0.0, oy, scale, &NoGlyphs);
+                px
+            };
+            let near = |a: &[u32], b: &[u32]| {
+                a.iter().zip(b).all(|(a, b)| {
+                    let d = |s: u32| ((a >> s) & 255).abs_diff((b >> s) & 255);
+                    d(0) <= 3 && d(8) <= 3 && d(16) <= 3
+                })
+            };
+            for scale in [1.0, 1.25, 2.0] {
+                let whole = draw(&all, 0.0, scale);
+                assert!(near(&whole, &draw(&one, 0.0, scale)), "{size} {scale}");
+                // Rolar não muda a fase do padrão.
+                let down = draw(&all, -37.0, scale);
+                assert!(
+                    near(&whole[37 * 400..], &down[..263 * 400]),
+                    "{size} {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_much_smaller_image_is_averaged() {
+        let px = (0..160 * 160).map(|i| match (i / 160 + i % 160) % 2 {
+            0 => 0xffff_ffff,
+            _ => 0xff00_0000,
+        });
+        let img = Image {
+            width: 160,
+            height: 160,
+            px: px.collect(),
+        };
+        let mut out = vec![0u32; 20 * 20];
+        let r = Rect::new(4.0, 4.0, 10.0, 10.0);
+        Canvas::new(&mut out, 20, 20).draw_image(&img, r, r, &Radii::default(), 1.0);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[9 * 20 + 9] & 0xff_ffff, 0x80_8080);
+    }
+
+    #[test]
     fn parallel_stripe_rasterization_matches_sequential() {
         let mut items = Vec::new();
         for i in 0..32 {
@@ -3941,5 +4329,56 @@ mod tests {
             par, seq,
             "rasterização paralela por faixas deve ser idêntica à sequencial"
         );
+        // O desfoque do fundo atravessa as faixas; o `Clip` segue valendo
+        // para o que vem depois dele.
+        let mut l = Layer::new(Rect::default());
+        l.backdrop = vec![Filter::Blur(12.0)];
+        l.backdrop_rect = Rect::new(50.0, 0.0, 300.0, 640.0);
+        let glass = [
+            DisplayItem::Clip(Some(Rect::new(0.0, 0.0, 640.0, 330.0))),
+            DisplayItem::PushLayer(Box::new(l)),
+            DisplayItem::PopLayer,
+            rect_item(400.0, 50.0, Color::BLACK),
+        ];
+        let at = items.len();
+        let tail = items.clone();
+        items.extend(glass);
+        items.extend(tail);
+        assert_eq!(blurred_glass(&items), at + 1..at + 3);
+        for buf in [&mut par, &mut seq] {
+            buf.fill(0xffffff);
+        }
+        Canvas::new(&mut par, w, h).draw_list(&items, 0.0, 0.0, 1.0, &NoGlyphs);
+        Canvas::new(&mut seq, w, h).draw_list_inner(&items, 0.0, 0.0, 1.0, &NoGlyphs);
+        assert!(par == seq, "vidro sobre as faixas");
+        // Linhas de base em meio pixel, com a perna da letra na faixa de
+        // baixo.
+        struct Leg;
+        impl GlyphSource for Leg {
+            fn for_each_glyph(&self, _: &str, _: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap)) {
+                let leg = GlyphBitmap {
+                    width: 1,
+                    height: 4,
+                    coverage: vec![255; 4],
+                    ..GlyphBitmap::default()
+                };
+                f(0.0, &leg);
+            }
+        }
+        let items: Vec<DisplayItem> = (0..320)
+            .map(|i| DisplayItem::Text {
+                x: 2.0 * i as f32,
+                baseline: 2.0 * i as f32 + 1.5,
+                text: "p".into(),
+                font: FontSpec::new(12.0),
+                color: Color::BLACK,
+            })
+            .collect();
+        for buf in [&mut par, &mut seq] {
+            buf.fill(0xffffff);
+        }
+        Canvas::new(&mut par, w, h).draw_list(&items, 0.0, 0.0, 1.0, &Leg);
+        Canvas::new(&mut seq, w, h).draw_list_inner(&items, 0.0, 0.0, 1.0, &Leg);
+        assert!(par == seq, "pernas de letras entre as faixas");
     }
 }

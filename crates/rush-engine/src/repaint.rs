@@ -5,7 +5,7 @@
 //! listas são comparadas camada por camada, e o que não se repete na mesma
 //! ordem, com o mesmo recorte, vira área a repintar.
 
-use rush_gfx::{DisplayItem, Layer, Rect};
+use rush_gfx::{DisplayItem, Filter, Layer, Rect};
 use rush_layout::LayoutTree;
 
 /// Quanto se procura adiante por um item que volte a bater.
@@ -190,6 +190,37 @@ fn glass(list: &[DisplayItem], f: &mut dyn FnMut(Rect)) {
     }
 }
 
+/// As caixas que desfocam o que está embaixo, onde aparecem. Cada pixel delas
+/// depende dos vizinhos: não dá para repintar só um pedaço (a pintura leria o
+/// resultado anterior em volta dele, já desfocado).
+pub fn frosted(list: &[DisplayItem]) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let mut open: Vec<&Layer> = Vec::new();
+    for it in list {
+        match it {
+            DisplayItem::PushLayer(l) => {
+                open.push(l);
+                let blurs = l.backdrop.iter().any(|f| matches!(f, Filter::Blur(_)));
+                if blurs && open.iter().all(|l| l.opacity > 0.002) {
+                    let mut r = l.backdrop_rect;
+                    for l in open.iter().rev() {
+                        r = l.transform.as_ref().map_or(r, |t| t.map_rect(&r));
+                        r = l.clip.map_or(r, |c| r.intersect(&c));
+                    }
+                    if r.w > 0.0 && r.h > 0.0 {
+                        out.push(r);
+                    }
+                }
+            }
+            DisplayItem::PopLayer => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn spread(list: &[DisplayItem], damage: &mut Vec<Rect>) {
     let mut more = Vec::new();
     glass(list, &mut |r| {
@@ -297,5 +328,12 @@ mod tests {
         };
         let got = page(with(0.0), with(20.0));
         assert!(got.contains(&Rect::new(0.0, 0.0, 300.0, 50.0)), "{got:?}");
+        // Dentro de uma camada deslocada; escondido por ela, não conta.
+        let mut held = Layer::new(Rect::new(0.0, 0.0, 300.0, 50.0));
+        held.transform = Some(Affine::translate(0.0, 70.0));
+        let list = layer(held.clone(), bar.clone());
+        assert_eq!(frosted(&list), [Rect::new(0.0, 70.0, 300.0, 50.0)]);
+        held.opacity = 0.0;
+        assert!(frosted(&layer(held, bar)).is_empty());
     }
 }

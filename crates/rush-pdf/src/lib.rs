@@ -481,6 +481,16 @@ impl<'a, 'e> Ctx<'a, 'e> {
             // Quadro de outro processo: a página não tem os pixels dele.
             DisplayItem::Frame { .. } => {}
             DisplayItem::Clip(_) | DisplayItem::PushLayer(_) | DisplayItem::PopLayer => {}
+            DisplayItem::Tiles(t) => self.tiles(t),
+        }
+    }
+
+    /// Fundo em ladrilhos: um por um, até um teto (o arquivo cresce com cada).
+    fn tiles(&mut self, t: &rush_gfx::Tiles) {
+        let (nx, ny) = (t.count.0 as i32, t.count.1 as i32);
+        let cells = (0..ny).flat_map(|j| (0..nx).map(move |i| (i, j)));
+        for (i, j) in cells.take(16384) {
+            self.item(&t.tile(i, j));
         }
     }
 

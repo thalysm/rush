@@ -40,7 +40,10 @@ por quadro.
      camada também sai com `live`: o `rush-paint` guarda o bitmap do conteúdo (num
      degrau de escala de 2^(1/4)) e cada quadro só o compõe (translação: cópia com
      deslocamento inteiro; o resto: bilinear). Os itens acima de uma camada viva são
-     guardados em grupos (bitmaps) até a próxima camada que lê o fundo;
+     guardados em grupos (bitmaps) até a próxima camada que lê o fundo. Uma camada só
+     de prontidão (um `:hover` que ainda não aconteceu) não muda a ordem de pintura:
+     não vira contexto de empilhamento e, com um posicionado antes dela, fica no fluxo
+     (`anim_waits`);
    - `paint_tag`/`tag_node`: os itens do elemento (`TAG_BOX`: fundo e borda;
      `TAG_TEXT`: texto dele e dos descendentes que herdam a cor; `TAG_BG`: ladrilhos de
      fundo) vão para `LayoutTree::tags` com o dono; cada quadro troca a cor desses

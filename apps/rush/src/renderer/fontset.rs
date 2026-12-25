@@ -19,6 +19,10 @@ impl Renderer {
         if let Some(js) = p.js.as_mut() {
             js.web().fonts_loading(keys.iter().cloned());
         }
+        self.fonts.expect_web_fonts(
+            p.font_owner,
+            fonts.iter().map(|f| (f.key(), f.desc.clone())),
+        );
         let (nav, loader, tx) = (self.nav, self.guard.clone(), self.tx.clone());
         let spawned = std::thread::Builder::new()
             .name("rush-dyn-fonts".into())
@@ -83,10 +87,12 @@ impl Renderer {
             }
             None => p.first_fonts.retain(|k| !done.iter().any(|d| d.0 == *k)),
         }
+        let failed = done.iter().filter(|f| !f.1).map(|f| f.0.as_str());
+        let lost = self.fonts.web_fonts_failed(p.font_owner, failed);
         if let Some(js) = p.js.as_mut() {
             js.web().fonts_settled(done);
         }
-        if n > 0 {
+        if n > 0 || lost {
             self.fonts_changed();
         }
     }
@@ -121,8 +127,13 @@ impl Renderer {
     pub(super) fn first_fonts_done(&mut self) {
         let Some(p) = self.page.as_mut() else { return };
         let failed: Vec<_> = p.first_fonts.drain().map(|k| (k, false)).collect();
+        let keys = failed.iter().map(|f| f.0.as_str());
+        let lost = self.fonts.web_fonts_failed(p.font_owner, keys);
         if let Some(js) = p.js.as_mut() {
             js.web().fonts_settled(failed);
+        }
+        if lost {
+            self.fonts_changed();
         }
     }
 }

@@ -56,7 +56,7 @@ use rush_dom::{Document, ElementData, NodeData, NodeId};
 use rush_gfx::{
     Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, Gradient, GradientKind, Image,
     Layer, Line, Mask, MaskComposite, MaskImage, MaskLayer, Mat4, Radii, Rect, Shadow,
-    TextMeasurer,
+    TextMeasurer, Tiles,
 };
 use rush_style::{
     Align, BgBox, BgImage, BgPos, BgSize, Clear, ClipPath, ComputedStyle, Display, Fit, Float,
@@ -1741,8 +1741,10 @@ fn tree_order(doc: &Document) -> Vec<u32> {
     order
 }
 
-/// Máximo de ladrilhos por camada de fundo ou máscara.
-const BG_TILE_CAP: usize = 4096;
+/// Máximo de ladrilhos por camada de máscara.
+const MASK_TILE_CAP: usize = 1 << 16;
+/// A partir de quantos os ladrilhos de um fundo viram um item só.
+const MANY_TILES: usize = 32;
 
 /// Tamanho de um ladrilho de fundo ou máscara em `r`. `natural` é o tamanho
 /// próprio da imagem (degradês não têm: valem a caixa toda).
@@ -1829,10 +1831,20 @@ fn image_size(pic: &Picture, size: BgSize) -> BgSize {
     }
 }
 
-/// Ladrilhos de uma camada de fundo ou máscara posicionada em `r`
-/// (`background-origin`) que tocam `cover` (`background-clip`), no máximo
-/// `cap`.
-#[allow(clippy::too_many_arguments)]
+/// Os ladrilhos de um fundo como itens: um por um, ou todos num só.
+fn tiled(first: DisplayItem, (nx, ny): (usize, usize)) -> Vec<DisplayItem> {
+    let t = Tiles {
+        first,
+        count: (nx as u32, ny as u32),
+    };
+    if nx.saturating_mul(ny) > MANY_TILES {
+        return vec![DisplayItem::Tiles(Box::new(t))];
+    }
+    let cells = (0..ny as i32).flat_map(|j| (0..nx as i32).map(move |i| (i, j)));
+    cells.map(|(i, j)| t.tile(i, j)).collect()
+}
+
+/// Ladrilhos de uma camada de máscara (ver [`bg_grid`]).
 fn bg_tiles(
     natural: Option<(f32, f32)>,
     r: Rect,
@@ -1840,12 +1852,32 @@ fn bg_tiles(
     size: BgSize,
     pos: [BgPos; 2],
     repeat: [bool; 2],
-    cap: usize,
     slack: bool,
 ) -> Vec<Rect> {
+    let Some((t, (nx, ny))) = bg_grid(natural, r, cover, size, pos, repeat, slack) else {
+        return Vec::new();
+    };
+    (0..ny)
+        .flat_map(|j| (0..nx).map(move |i| t.translate(i as f32 * t.w, j as f32 * t.h)))
+        .take(MASK_TILE_CAP)
+        .collect()
+}
+
+/// O primeiro ladrilho de uma camada de fundo ou máscara posicionada em `r`
+/// (`background-origin`), e quantas colunas e linhas tocam `cover`
+/// (`background-clip`).
+fn bg_grid(
+    natural: Option<(f32, f32)>,
+    r: Rect,
+    cover: Rect,
+    size: BgSize,
+    pos: [BgPos; 2],
+    repeat: [bool; 2],
+    slack: bool,
+) -> Option<(Rect, (usize, usize))> {
     let (tw, th) = tile_size(natural, r, size);
     if tw < 0.01 || th < 0.01 {
-        return Vec::new();
+        return None;
     }
     let x0 = r.x + pos[0].offset(r.w, tw);
     let y0 = r.y + pos[1].offset(r.h, th);
@@ -1866,16 +1898,7 @@ fn bg_tiles(
     };
     let (fx, nx) = span(x0, tw, cover.x, cover.w, repeat[0]);
     let (fy, ny) = span(y0, th, cover.y, cover.h, repeat[1]);
-    let mut out = Vec::with_capacity((nx * ny).min(cap));
-    for j in 0..ny {
-        for i in 0..nx {
-            if out.len() >= cap {
-                return out;
-            }
-            out.push(Rect::new(fx + i as f32 * tw, fy + j as f32 * th, tw, th));
-        }
-    }
-    out
+    (nx > 0 && ny > 0).then_some((Rect::new(fx, fy, tw, th), (nx, ny)))
 }
 
 /// Distribui o espaço livre de uma linha flex (algoritmo da especificação,
@@ -2007,8 +2030,8 @@ impl<'a> Lay<'a> {
         let effects =
             s.has_transform() || s.has_filter() || blend || s.anim_stacks || masked || clipped;
         let stacks = s.stacks();
-        let lift =
-            positioned || z.is_some() || s.opacity < 1.0 || stacks || effects || s.will_animate;
+        let ready = s.will_animate && !s.anim_waits;
+        let lift = positioned || z.is_some() || s.opacity < 1.0 || stacks || effects || ready;
         let ctx = z.is_some()
             || s.opacity < 1.0
             || stacks
@@ -3388,7 +3411,7 @@ impl<'a> Lay<'a> {
             };
             layers.push(MaskLayer {
                 image,
-                tiles: bg_tiles(natural, area, clip, size, pos, rep, BG_TILE_CAP, false),
+                tiles: bg_tiles(natural, area, clip, size, pos, rep, false),
                 clip,
                 composite: nth(&m.composites, i, Default::default()),
                 luminance: nth(&m.luminance, i, false),
@@ -3463,7 +3486,7 @@ impl<'a> Lay<'a> {
                 continue;
             }
             let area = boxed(lists.map_or(BgBox::Padding, |l| l.origin(i))).0;
-            for d in self.bg_layer((s, i, layer), area, (clip, cradii), slack, BG_TILE_CAP) {
+            for d in self.bg_layer((s, i, layer), area, (clip, cradii), slack) {
                 out.push((d, pos_tag));
             }
         }
@@ -3478,7 +3501,6 @@ impl<'a> Lay<'a> {
         area: Rect,
         (clip, radii): (Rect, Radii),
         slack: bool,
-        cap: usize,
     ) -> Vec<DisplayItem> {
         let (size, pos, rep) = match s.bg_lists() {
             Some(l) => (
@@ -3490,24 +3512,23 @@ impl<'a> Lay<'a> {
         };
         match layer {
             BgImage::Gradient(g) => {
-                let tiles = bg_tiles(None, area, clip, size, pos, rep, cap, slack);
-                // O degradê é relativo ao ladrilho: resolve uma vez (todos
-                // têm o mesmo tamanho).
-                let gradient = tiles
-                    .first()
-                    .and_then(|t| resolve_gradient(g, Rect::new(0.0, 0.0, t.w, t.h)))
-                    .map(Arc::new);
-                let Some(gradient) = gradient else {
+                let Some((first, n)) = bg_grid(None, area, clip, size, pos, rep, slack) else {
                     return Vec::new();
                 };
-                let item = |rect| DisplayItem::Gradient {
-                    rect,
+                // O degradê é relativo ao ladrilho: resolve uma vez (todos
+                // têm o mesmo tamanho).
+                let unit = Rect::new(0.0, 0.0, first.w, first.h);
+                let Some(gradient) = resolve_gradient(g, unit) else {
+                    return Vec::new();
+                };
+                let first = DisplayItem::Gradient {
+                    rect: first,
                     clip,
                     radii,
-                    gradient: gradient.clone(),
+                    gradient: Arc::new(gradient),
                     alpha: 1.0,
                 };
-                tiles.into_iter().map(item).collect()
+                tiled(first, n)
             }
             BgImage::Url(u) => {
                 let Some(pic) = self.images.get(&**u) else {
@@ -3515,17 +3536,17 @@ impl<'a> Lay<'a> {
                 };
                 let nat = Some((pic.width * s.zoom(), pic.height * s.zoom()));
                 let size = image_size(pic, size);
-                let item = |rect| DisplayItem::Image {
-                    rect,
+                let Some((first, n)) = bg_grid(nat, area, clip, size, pos, rep, slack) else {
+                    return Vec::new();
+                };
+                let first = DisplayItem::Image {
+                    rect: first,
                     clip,
                     radii,
                     image: pic.image.clone(),
                     alpha: 1.0,
                 };
-                bg_tiles(nat, area, clip, size, pos, rep, cap, slack)
-                    .into_iter()
-                    .map(item)
-                    .collect()
+                tiled(first, n)
             }
         }
     }

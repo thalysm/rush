@@ -5,8 +5,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use rush_engine::{
-    FetchedImage, FontData, FontDisplay, FontRequest, ImageDecoder, ImageRequest, ResourceLoader,
-    WebFont,
+    FaceDescriptor, FetchedImage, FontData, FontDisplay, FontRequest, ImageDecoder, ImageRequest,
+    ResourceLoader, WebFont,
 };
 use rush_text::Fonts;
 
@@ -41,10 +41,19 @@ pub fn register(fonts: &Fonts, owner: u64, list: Vec<WebFont>) -> Vec<(String, b
         .collect()
 }
 
+/// As fontes pedidas com a página.
+#[derive(Default)]
+pub struct FirstFonts {
+    /// Chegaram dentro do prazo (vão junto com a página).
+    pub ready: Vec<WebFont>,
+    /// Todas as pedidas (chave e descritores).
+    pub asked: Vec<(String, FaceDescriptor)>,
+}
+
 /// O que a busca em segundo plano produz, na ordem de chegada.
 pub enum Fetch {
-    /// Fontes que chegaram dentro do prazo (vão junto com a página).
-    Early(Vec<WebFont>),
+    /// As fontes da página, no fim do prazo do primeiro desenho.
+    Early(FirstFonts),
     /// Fonte que chegou depois do prazo.
     Late(WebFont),
     /// Imagens que chegaram e as chaves das que falharam.
@@ -77,6 +86,7 @@ pub fn fetch_all<L, D>(
     let deadline = Instant::now() + budget;
     let mut pending = 0;
     let mut fonts_done = true;
+    let asked = fonts.iter().map(|f| (f.key(), f.desc.clone())).collect();
     if !fonts.is_empty() {
         let tx = tx.clone();
         let loader = loader.clone();
@@ -140,7 +150,10 @@ pub fn fetch_all<L, D>(
             Err(_) => break,
         }
     }
-    emit(Fetch::Early(early));
+    emit(Fetch::Early(FirstFonts {
+        ready: early,
+        asked,
+    }));
     if !held_images.is_empty() || !held_failed.is_empty() {
         emit(Fetch::Images(held_images, held_failed));
     }

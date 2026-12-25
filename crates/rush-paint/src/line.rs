@@ -6,7 +6,7 @@ use std::f32::consts::FRAC_PI_2;
 use rush_gfx::line::{self, Line};
 use rush_gfx::{Color, Radii, Rect};
 
-use crate::{border_side, fx, Canvas};
+use crate::{border_side, fx, grid, Canvas};
 
 impl Canvas<'_> {
     /// Borda com um estilo por lado (topo, direita, base, esquerda), em px
@@ -43,16 +43,16 @@ impl Canvas<'_> {
     /// Um lado reto, de ponta a ponta da caixa.
     fn dash_side(&mut self, r: Rect, side: usize, w: f32, c: Color, line: Line) {
         let flat = side % 2 == 0;
-        let (x, y) = (r.x.round(), r.y.round());
+        let (x, y) = (grid(r.x), grid(r.y));
         let (len, from) = if flat {
-            (r.right().round() - x, x)
+            (grid(r.right()) - x, x)
         } else {
-            (r.bottom().round() - y, y)
+            (grid(r.bottom()) - y, y)
         };
         let cross = match side {
             0 => y,
-            1 => r.right().round() - w,
-            2 => r.bottom().round() - w,
+            1 => grid(r.right()) - w,
+            2 => grid(r.bottom()) - w,
             _ => x,
         };
         let (on, step) = line::dash(len, w, line, false);
@@ -76,7 +76,7 @@ impl Canvas<'_> {
                 self.fill_circle(cx, cy, w / 2.0, c);
                 continue;
             }
-            let (a, b) = (at.round(), (at + on).min(from + len).round());
+            let (a, b) = (grid(at), grid((at + on).min(from + len)));
             let dash = if flat {
                 Rect::new(a, cross, b - a, w)
             } else {
