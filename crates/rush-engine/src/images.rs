@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use rush_gfx::{DisplayItem, Image};
 use rush_layout::{Images, Picture};
 
 use crate::{picture_from_bytes_scaled, ImageDecoder, ImageRequest};
@@ -29,6 +30,32 @@ pub struct ImageMeta {
     pub decoded_bytes: usize,
     /// Quanto o bitmap ocupa quando está na memória.
     pub full_bytes: usize,
+    /// O maior tamanho pedido por [`ImageStore::enlarge`].
+    pub enlarged: (u32, u32),
+}
+
+impl ImageMeta {
+    /// Decodificar de novo os bytes guardados ou, sem eles, buscar outra vez.
+    fn task(&self, key: &str) -> Result<RestoreTask, ImageRequest> {
+        match &self.raw {
+            Some(raw) => Ok(RestoreTask {
+                key: key.to_string(),
+                url: self.url.clone(),
+                referrer: self.referrer.clone(),
+                content_type: self.content_type.clone(),
+                raw: raw.clone(),
+                target_px: self.target_px,
+            }),
+            None => Err(ImageRequest {
+                key: key.to_string(),
+                url: self.url.clone(),
+                referrer: self.referrer.clone(),
+                target_px: self.target_px,
+                lazy: false,
+                initiator: "",
+            }),
+        }
+    }
 }
 
 /// Imagem buscada e decodificada pronta para entrar no [`ImageStore`].
@@ -83,6 +110,42 @@ impl RestoreTask {
             })
         }
     }
+}
+
+/// As imagens desenhadas maiores do que os bitmaps que têm, e o tamanho (px da
+/// tela) em que aparecem. Cada uma é decodificada no tamanho da primeira caixa
+/// que a pede; outra caixa, um fundo no tamanho natural, `cover`, o zoom ou a
+/// densidade da tela podem querer mais.
+pub fn undersized<'a>(
+    lists: impl IntoIterator<Item = &'a [DisplayItem]>,
+    images: &Images,
+    scale: f32,
+) -> Vec<(String, (u32, u32))> {
+    let mut small: HashMap<*const Image, (u32, u32)> = HashMap::new();
+    for it in lists.into_iter().flatten() {
+        let DisplayItem::Image { rect, image, .. } = it else {
+            continue;
+        };
+        let (w, h) = (rect.w * scale, rect.h * scale);
+        // Um pixel de sobra é só arredondamento.
+        if w <= image.width as f32 + 1.0 && h <= image.height as f32 + 1.0 {
+            continue;
+        }
+        let need = small.entry(Arc::as_ptr(image)).or_default();
+        *need = (need.0.max(w.ceil() as u32), need.1.max(h.ceil() as u32));
+    }
+    if small.is_empty() {
+        return Vec::new();
+    }
+    let vector = |p: &Picture| p.svg_meet || p.ratio_only;
+    images
+        .iter()
+        .filter(|(_, p)| {
+            let (w, h) = (p.image.width as f32, p.image.height as f32);
+            vector(p) || w + 1.0 < p.width || h + 1.0 < p.height
+        })
+        .filter_map(|(k, p)| Some((k.to_string(), *small.get(&Arc::as_ptr(&p.image))?)))
+        .collect()
 }
 
 /// Gerenciador LRU de bitmaps decodificados com eviction por orçamento
@@ -153,7 +216,9 @@ impl ImageStore {
         let tick = self.next_tick();
         let decoded_bytes = item.picture.image.bytes();
 
+        let mut enlarged = (0, 0);
         if let Some(old) = self.entries.remove(&item.key) {
+            enlarged = old.enlarged;
             if let Some(r) = &old.raw {
                 self.raw_bytes = self.raw_bytes.saturating_sub(r.len());
             }
@@ -177,6 +242,7 @@ impl ImageStore {
                 last_used: tick,
                 decoded_bytes,
                 full_bytes: decoded_bytes,
+                enlarged,
             },
         );
         // Longe da tela e sem lugar: fica só o arquivo. Entrar expulsaria
@@ -335,6 +401,27 @@ impl ImageStore {
         self.needed.is_empty() || keys.iter().any(|k| self.needed.contains(k))
     }
 
+    /// Pede de novo, maior, uma imagem que aparece em `need` px e foi
+    /// decodificada para menos (ver [`undersized`]). Uma vez por tamanho, e só
+    /// para as que estão perto da tela.
+    pub fn enlarge(
+        &mut self,
+        key: &str,
+        need: (u32, u32),
+    ) -> Option<Result<RestoreTask, ImageRequest>> {
+        if !self.needed.contains(key) {
+            return None;
+        }
+        let meta = self.entries.get_mut(key)?;
+        let had = meta.enlarged;
+        if had.0 >= need.0 && had.1 >= need.1 {
+            return None;
+        }
+        meta.enlarged = (had.0.max(need.0), had.1.max(need.1));
+        meta.target_px = Some(meta.enlarged);
+        Some(meta.task(key))
+    }
+
     /// Planeja a restauração sem decodificar na thread principal: devolve
     /// `(tarefas_para_decodificar_em_thread, faltantes_para_buscar)`.
     /// `keys` vem da mais para a menos importante: as que couberem no
@@ -365,24 +452,9 @@ impl ImageStore {
             let Some(meta) = self.entries.get(key) else {
                 continue;
             };
-            if let Some(raw) = &meta.raw {
-                tasks.push(RestoreTask {
-                    key: key.clone(),
-                    url: meta.url.clone(),
-                    referrer: meta.referrer.clone(),
-                    content_type: meta.content_type.clone(),
-                    raw: raw.clone(),
-                    target_px: meta.target_px,
-                });
-            } else {
-                missing.push(ImageRequest {
-                    key: key.clone(),
-                    url: meta.url.clone(),
-                    referrer: meta.referrer.clone(),
-                    target_px: meta.target_px,
-                    lazy: false,
-                    initiator: "",
-                });
+            match meta.task(key) {
+                Ok(t) => tasks.push(t),
+                Err(r) => missing.push(r),
             }
         }
         (tasks, missing)
@@ -460,6 +532,75 @@ mod tests {
         assert!(images.contains_key("a"));
         assert!(!images.contains_key("b"));
         assert!(images.contains_key("c"));
+    }
+
+    /// Mercado Livre: o logotipo `lazy` foi decodificado na altura da caixa
+    /// ainda sem imagem (o `padding`) e apareceu esticado, borrado.
+    #[test]
+    fn an_image_shown_larger_than_it_was_decoded_is_decoded_again() {
+        struct Sized;
+        impl ImageDecoder for Sized {
+            fn decode(&self, bytes: &[u8]) -> Option<Image> {
+                FakeDecoder.decode(bytes)
+            }
+            fn dimensions(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+                self.decode(bytes).map(|i| (i.width, i.height))
+            }
+        }
+        let size = |target| {
+            let raw = fake_raw(400, 200);
+            let p = picture_from_bytes_scaled(&raw, "image/png", Some(&Sized), target).unwrap();
+            (p.image.width, p.image.height)
+        };
+        // Cobre a caixa; o lado que não se sabe não conta; nunca aumenta.
+        assert_eq!(size(Some((100, 10))), (100, 50));
+        assert_eq!(size(Some((100, 100))), (200, 100));
+        assert_eq!(size(Some((100, 1600))), (100, 50));
+        assert_eq!(size(Some((900, 900))), (400, 200));
+
+        let mut store = ImageStore::default();
+        let mut images = Images::new();
+        let raw = fake_raw(400, 200);
+        let picture =
+            picture_from_bytes_scaled(&raw, "image/png", Some(&Sized), Some((40, 20))).unwrap();
+        let item = FetchedImage {
+            key: "a".into(),
+            url: "a".into(),
+            referrer: None,
+            content_type: "image/png".into(),
+            raw: Some(raw),
+            target_px: Some((40, 20)),
+            picture,
+            animated: None,
+        };
+        store.insert_fetched(item, &mut images);
+        store.plan_restore(&["a".to_string()], &images);
+        let shown = |images: &Images, w: f32| {
+            let rect = rush_gfx::Rect::new(0.0, 0.0, w, w / 2.0);
+            vec![DisplayItem::Image {
+                rect,
+                clip: rect,
+                radii: Default::default(),
+                image: images["a"].image.clone(),
+                alpha: 1.0,
+            }]
+        };
+        let find = |images: &Images, w: f32, scale: f32| {
+            undersized([shown(images, w).as_slice()], images, scale)
+        };
+        assert!(find(&images, 40.0, 1.0).is_empty());
+        assert_eq!(find(&images, 40.0, 1.5), [("a".to_string(), (60, 30))]);
+        // Mais do que o arquivo tem: vai até onde dá, e não insiste.
+        let (key, need) = find(&images, 900.0, 1.0).remove(0);
+        let task = store.enlarge(&key, need).unwrap().unwrap();
+        assert!(store.enlarge(&key, need).is_none());
+        store.insert_fetched(task.decode(&Sized).unwrap(), &mut images);
+        assert_eq!(
+            (images["a"].image.width, images["a"].image.height),
+            (400, 200)
+        );
+        assert!(find(&images, 900.0, 1.0).is_empty());
+        assert!(store.enlarge(&key, need).is_none());
     }
 
     #[test]

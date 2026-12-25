@@ -26,7 +26,7 @@ pub use fetch::{
     ResponseType, SocketEvent, SocketHandle, SocketRequest,
 };
 pub use guard::{asker_of, may_request, meta_policies, Guarded};
-pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
+pub use images::{undersized, FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
 pub use sprites::{fetch_sprites, SpriteRequest};
 
@@ -1529,10 +1529,13 @@ pub(crate) fn picture_from_bytes_scaled(
         return svg_picture(&String::from_utf8_lossy(bytes), target_px);
     }
     let dec = decoder?;
-    let (mw, mh) = target_px.unwrap_or(DEFAULT_VIEWPORT_CAP);
+    let dims = dec.dimensions(bytes);
+    let (mw, mh) = match (target_px, dims) {
+        (Some(t), Some(d)) if d.0 > 0 && d.1 > 0 => covering(d, t),
+        (t, _) => t.unwrap_or(DEFAULT_VIEWPORT_CAP),
+    };
     let mw = mw.clamp(1, MAX_IMAGE_SIDE);
     let mh = mh.clamp(1, MAX_IMAGE_SIDE);
-    let dims = dec.dimensions(bytes);
     let img = dec.decode_scaled(bytes, mw, mh)?;
     let (w, h) = match dims {
         Some((ow, oh)) if ow > 0 && oh > 0 => (ow as f32, oh as f32),
@@ -1548,6 +1551,20 @@ pub(crate) fn picture_from_bytes_scaled(
         width: w,
         height: h,
     })
+}
+
+/// Em que tamanho decodificar uma imagem de `w` × `h` para ela cobrir uma
+/// caixa sem ser esticada: nunca maior do que é. Um lado no teto é um lado
+/// que não se sabe. Só caber na caixa não basta: `object-fit: cover` mostra
+/// uma parte da imagem, e a caixa de quem ainda não chegou é menor.
+fn covering((w, h): (u32, u32), (bw, bh): (u32, u32)) -> (u32, u32) {
+    let by = |known: u32, side: u32| (known < MAX_IMAGE_SIDE).then(|| known as f32 / side as f32);
+    let k = match (by(bw, w), by(bh, h)) {
+        (Some(a), Some(b)) => a.max(b),
+        (a, b) => a.or(b).unwrap_or(1.0),
+    };
+    let fit = |side: u32| ((side as f32 * k.min(1.0)).ceil() as u32).clamp(1, side);
+    (fit(w), fit(h))
 }
 
 /// Tamanho natural (px) de uma imagem, sem desenhá-la.

@@ -1333,6 +1333,7 @@ impl Renderer {
                     let keys = std::mem::take(&mut p.pending_image_keys);
                     if let (false, Some(l)) = (keys.is_empty(), p.live.as_mut()) {
                         l.images_arrived(&p.page, &keys);
+                        p.force_image_sync = true;
                     }
                 }
             }
@@ -1606,6 +1607,9 @@ impl Renderer {
                         if let (false, Some(l)) = (wait, p.live.as_mut()) {
                             let keys = std::mem::take(&mut p.pending_image_keys);
                             l.images_arrived(&p.page, &keys);
+                            // Só depois do layout se sabe se o tamanho em que
+                            // foram decodificadas basta.
+                            p.force_image_sync = true;
                         }
                     }
                 }
@@ -4095,6 +4099,15 @@ impl Renderer {
             (y_min, y_max),
         );
         let (mut restore_tasks, mut missing) = p.image_store.plan_restore(&keys, &p.page.images);
+        // As que aparecem maiores do que foram decodificadas.
+        let lists = [&live.tree.items[..], &live.tree.fixed[..]];
+        for (key, need) in rush_engine::undersized(lists, &p.page.images, self.view.scale) {
+            match p.image_store.enlarge(&key, need) {
+                Some(Ok(t)) => restore_tasks.push(t),
+                Some(Err(r)) => missing.push(r),
+                None => {}
+            }
+        }
         restore_tasks.retain(|t| p.restoring_images.insert(t.key.clone()));
         let lazy_reqs = p.page.viewport_image_requests(
             live.styles(),
