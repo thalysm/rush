@@ -291,6 +291,7 @@ fn append(
     };
     let mut cmds = Vec::new();
     let mut size = None;
+    let mut length = None::<f64>;
     let mut new_init = false;
     let mut had_init = false;
     let mut protection = Vec::new();
@@ -299,6 +300,9 @@ fn append(
             Event::Init(tracks) => {
                 let mut out = Vec::new();
                 for t in tracks {
+                    if let Some(d) = t.duration.filter(|d| *d > 0.0) {
+                        length = Some(length.map_or(d, |l| l.max(d)));
+                    }
                     let key = match sb.keys.get(&t.id) {
                         Some(&k) => k,
                         None => {
@@ -403,6 +407,12 @@ fn append(
         crate::eme::protection(s, el, d);
     }
     let mut events: Vec<&'static str> = Vec::new();
+    // Sem duração dada pela página, vale a do segmento de inicialização; um
+    // que não diz é de transmissão ao vivo (MSE, « initialization segment
+    // received »).
+    if had_init && s.media.get(&el).is_some_and(|st| st.duration.is_nan()) {
+        set_duration(s, el, length.unwrap_or(f64::INFINITY));
+    }
     if let Some(st) = s.media.get_mut(&el) {
         if let Some(sz) = size {
             if st.video_size != Some(sz) {
@@ -519,22 +529,32 @@ fn mse_duration(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     if log_on() {
         eprintln!("[mse] duration = {d}");
     }
-    with(|s| {
-        let changed = s.media.get_mut(&el).is_some_and(|st| {
-            let c = !(st.duration == d || (st.duration.is_nan() && d.is_nan()));
-            st.duration = d;
-            c
-        });
-        if changed {
-            s.tasks.push_back(Task::Event {
-                target: Target::Node(el),
-                kind: "durationchange",
-                bubbles: false,
-            });
-        }
-        s.media_cmds.push((el.0, MediaCmd::MseDuration(d)));
-    });
+    with(|s| set_duration(s, el, d));
     Ok(Value::Undefined)
+}
+
+fn set_duration(s: &mut State, el: NodeId, d: f64) {
+    let changed = s.media.get_mut(&el).is_some_and(|st| {
+        let c = !(st.duration == d || (st.duration.is_nan() && d.is_nan()));
+        st.duration = d;
+        c
+    });
+    if changed {
+        s.tasks.push_back(Task::Event {
+            target: Target::Node(el),
+            kind: "durationchange",
+            bubbles: false,
+        });
+    }
+    s.media_cmds.push((el.0, MediaCmd::MseDuration(d)));
+}
+
+/// `N.mseGetDuration(elementId)`: a do elemento, que muda também pelo
+/// segmento de inicialização e por `endOfStream()`.
+fn mse_get_duration(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let el = NodeId(num_arg(rt, args, 0)? as u32);
+    let d = with(|s| s.media.get(&el).map_or(f64::NAN, |st| st.duration));
+    Ok(Value::Number(d))
 }
 
 /// `N.mseEnd(elementId, ended)`: `endOfStream()` (ou reabertura por um
@@ -577,14 +597,45 @@ fn media_buffered(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(flat(rt, &b))
 }
 
+/// `networkState` e `error.code` (0: nenhum) do elemento.
+fn media_network(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = crate::wrap::this_node(rt, arg(args, 0))?;
+    let (net, code) = with(|s| {
+        let Some(st) = s.media.get(&id) else {
+            return (0, 0);
+        };
+        let code = match &st.file {
+            _ if !st.error => 0,
+            Some(f) if f.failure > 0 => f.failure,
+            _ => 4,
+        };
+        let loading = st.file.as_ref().map_or(st.ready_state < 4, |f| f.loading);
+        let net = match (code, st.src.is_empty()) {
+            (4, _) => 3,
+            (_, true) => 0,
+            _ if loading => 2,
+            _ => 1,
+        };
+        (net, code)
+    });
+    let out = rt.new_array(&[Value::Number(net.into()), Value::Number(code.into())]);
+    Ok(out)
+}
+
 /// O que o elemento tem armazenado: a interseção das fontes (MSE) ou o
-/// arquivo inteiro quando o motor já o carregou.
+/// que o motor já guardou do arquivo.
 pub(crate) fn element_buffered(s: &State, id: NodeId) -> TimeRanges {
     let Some(st) = s.media.get(&id) else {
         return TimeRanges::default();
     };
     if st.mse.is_none() {
         let mut r = TimeRanges::default();
+        if let Some(f) = &st.file {
+            for &(a, b) in &f.buffered {
+                r.add(a, b);
+            }
+            return r;
+        }
         if st.ready_state >= 1 && st.duration.is_finite() && st.duration > 0.0 {
             r.add(0.0, st.duration);
         }
@@ -832,6 +883,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("mseRegister", mse_register, 2),
         ("mseRevoke", mse_revoke, 1),
         ("mseDuration", mse_duration, 2),
+        ("mseGetDuration", mse_get_duration, 1),
         ("mseEnd", mse_end, 2),
         ("sbCreate", sb_create, 2),
         ("sbDelete", sb_delete, 1),
@@ -841,6 +893,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("sbChangeType", sb_change_type, 2),
         ("sbBuffered", sb_buffered, 1),
         ("mediaBuffered", media_buffered, 1),
+        ("mediaNetwork", media_network, 1),
     ] {
         rt.define_function(n, name, f, len);
     }

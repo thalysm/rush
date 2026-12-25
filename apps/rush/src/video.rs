@@ -1,41 +1,49 @@
 //! Adaptador de borda: decodifica os quadros de um `<video>` com `ffmpeg`
 //! e entrega RGBA8 ao renderer. O motor continua sendo o Rush; o processo
 //! externo é usado apenas como decodificador (como `image`/`fontdue` são
-//! usados nas outras bordas). Sem `ffmpeg` instalado, o vídeo segue mudo e
-//! sem quadros, mas o áudio via symphonia continua funcionando.
+//! usados nas outras bordas). Sem `ffmpeg` instalado, o vídeo segue sem
+//! quadros, mas o áudio via symphonia continua funcionando.
+//!
+//! O relógio é do player ([`crate::mse_player`]): aqui só saem quadros, uns
+//! poucos à frente.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::thread;
 
-/// Um quadro pronto para ser pintado dentro da caixa do `<video>`.
-#[derive(Clone, Debug)]
-pub struct VideoFrame {
-    pub id: u32,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
-#[derive(Clone, Debug)]
-enum VideoCmd {
-    Play(f64),
-    Pause,
-    Seek(f64),
-    Speed(f64),
-    Dispose,
-}
+use rush_codec::VideoFrame;
 
 /// Metadados de vídeo obtidos com `ffprobe` (largura, altura, fps).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoInfo {
+    /// Tamanho dos quadros que saem.
     pub width: u32,
     pub height: u32,
+    /// Tamanho no arquivo.
+    pub natural: (u32, u32),
     pub fps: f64,
     pub duration: f64,
+}
+
+impl VideoInfo {
+    pub fn new(width: u32, height: u32, fps: Option<f64>) -> Self {
+        // Quadros grandes demais não caberiam no orçamento de mem/IPC.
+        // Mantemos a proporção e limitamos o maior lado a 640 px; o `<video>`
+        // estica o quadro para a caixa como `object-fit: fill` faria.
+        let scale = (640.0 / f64::from(width.max(height).max(1))).min(1.0);
+        let fit = |v: u32| ((f64::from(v) * scale).round() as u32).max(2);
+        VideoInfo {
+            width: fit(width),
+            height: fit(height),
+            natural: (width, height),
+            fps: fps.unwrap_or(30.0).clamp(1.0, 30.0),
+            duration: f64::NAN,
+        }
+    }
 }
 
 /// Sem janela de console (no Windows, um processo de console abriria uma
@@ -72,11 +80,16 @@ fn tool(name: &str) -> String {
 
 /// Lê `largura,altura,num/den` de `ffprobe`. Devolve `None` se o arquivo não
 /// tiver faixa de vídeo ou se o `ffprobe` não estiver disponível.
-pub fn probe(path: &Path) -> Option<VideoInfo> {
+///
+/// `format` é o contêiner já reconhecido: o arquivo é da web, e o `ffmpeg`
+/// deixado a adivinhar abriria também listas que apontam para outros.
+pub fn probe(path: &Path, format: &str) -> Option<VideoInfo> {
     let out = quiet(Command::new(tool("ffprobe")))
         .args([
             "-v",
             "error",
+            "-f",
+            format,
             "-select_streams",
             "v:0",
             "-show_entries",
@@ -95,27 +108,19 @@ pub fn probe(path: &Path) -> Option<VideoInfo> {
     let width: u32 = vals.first()?.parse().ok()?;
     let height: u32 = vals.get(1)?.parse().ok()?;
     let rate = vals.get(2).copied().unwrap_or("30/1");
-    let fps = if let Some((n, d)) = rate.split_once('/') {
-        let n: f64 = n.parse().ok()?;
-        let d: f64 = d.parse().ok()?;
-        if d <= 0.0 {
-            30.0
-        } else {
-            (n / d).clamp(1.0, 30.0)
+    let fps = match rate.split_once('/') {
+        Some((n, d)) => {
+            let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
+            (d > 0.0).then_some(n / d)
         }
-    } else {
-        rate.parse::<f64>().unwrap_or(30.0).clamp(1.0, 30.0)
+        None => rate.parse().ok(),
     };
-    // Quadros grandes demais não caberiam no orçamento de mem/IPC. Mantemos
-    // a proporção e limitamos o maior lado a 640 px; o `<video>` estica o
-    // quadro para a caixa como `object-fit: fill` faria.
-    let scale = (640.0 / width.max(height) as f64).min(1.0);
-    let width = ((width as f64 * scale).round() as u32).max(2);
-    let height = ((height as f64 * scale).round() as u32).max(2);
     let duration = quiet(Command::new(tool("ffprobe")))
         .args([
             "-v",
             "error",
+            "-f",
+            format,
             "-show_entries",
             "format=duration",
             "-of",
@@ -128,245 +133,114 @@ pub fn probe(path: &Path) -> Option<VideoInfo> {
         .and_then(|s| s.trim().parse::<f64>().ok())
         .unwrap_or(f64::NAN);
     Some(VideoInfo {
-        width,
-        height,
-        fps,
         duration,
+        ..VideoInfo::new(width, height, fps)
     })
 }
 
-///arquivo temporário com a extensão certa para o `ffmpeg` reconhecer o
-///contêiner mesmo quando a URL não tem extensão.
-pub fn temp_media_file(id: u32, url: &str, content_type: &str, bytes: &[u8]) -> Option<PathBuf> {
-    let ext = if content_type.contains("webm") || url.contains("webm") {
-        "webm"
-    } else if content_type.contains("ogg") || url.contains("ogg") {
-        "ogg"
-    } else if content_type.contains("quicktime") || url.contains("mov") {
-        "mov"
-    } else {
-        "mp4"
-    };
-    let path = std::env::temp_dir().join(format!("rush-media-{id}.{ext}"));
-    std::fs::write(&path, bytes).ok()?;
-    Some(path)
+/// Quem escreve o WebM na entrada do `ffmpeg`.
+type Feed = Box<dyn FnOnce(&mut dyn Write) + Send>;
+
+/// De onde o `ffmpeg` lê.
+pub enum Input {
+    /// Um arquivo e o formato dele.
+    File(PathBuf, &'static str),
+    /// Escreve um WebM na entrada dele até acabar ou ela fechar.
+    Pipe(Feed),
 }
 
-pub fn remove_temp_file(path: &Path) {
-    let _ = std::fs::remove_file(path);
-}
+/// Quadros à espera no canal.
+const AHEAD: usize = 3;
 
-struct Process {
+/// Os quadros de um vídeo a partir de um ponto. Soltar encerra o `ffmpeg`.
+pub struct Film {
     child: Child,
-    stdout: ChildStdout,
-    frame_bytes: usize,
-    started: Instant,
-    start_time: f64,
+    frames: Receiver<VideoFrame>,
     fps: f64,
-    /// `playbackRate`: quanto o filme anda por segundo de relógio.
-    speed: f64,
-    index: u64,
+    /// Interrompe quem lê o arquivo para a entrada dele.
+    stop: Arc<AtomicBool>,
 }
 
-impl Process {
-    fn spawn(path: &Path, at: f64, speed: f64, info: VideoInfo) -> Option<Self> {
-        let mut child = quiet(Command::new(tool("ffmpeg")))
-            .args(["-v", "error", "-nostdin", "-ss", &format!("{at:.3}"), "-i"])
-            .arg(path)
-            .args([
-                "-an",
-                "-sn",
-                "-vf",
-                &format!("fps={:.3},scale={}:{}", info.fps, info.width, info.height),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "pipe:1",
-            ])
-            .stdin(Stdio::null())
+impl Film {
+    pub fn start(
+        id: u32,
+        input: Input,
+        at: f64,
+        info: VideoInfo,
+        stop: Arc<AtomicBool>,
+    ) -> Option<Film> {
+        let mut c = quiet(Command::new(tool("ffmpeg")));
+        c.args(["-v", "error"]);
+        let start = match &input {
+            Input::File(p, format) => {
+                c.args(["-nostdin", "-f", format, "-ss", &format!("{at:.3}")]);
+                c.arg("-i").arg(p);
+                String::new()
+            }
+            // O fluxo começa num ponto anterior e mantém os tempos dele: o
+            // filtro corta até `at`.
+            Input::Pipe(_) => {
+                c.args(["-copyts", "-f", "matroska", "-i", "pipe:0"]);
+                format!(":start_time={at:.3}")
+            }
+        };
+        let filter = format!(
+            "fps=fps={:.3}{start},scale={}:{}",
+            info.fps, info.width, info.height
+        );
+        c.args(["-an", "-sn", "-vf", &filter, "-fps_mode", "passthrough"]);
+        c.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        let piped = matches!(input, Input::Pipe(_));
+        let mut child = c
+            .stdin(if piped { Stdio::piped() } else { Stdio::null() })
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .ok()?;
-        let stdout = child.stdout.take()?;
-        Some(Self {
+        let mut stdout = child.stdout.take()?;
+        if let (Input::Pipe(feed), Some(mut stdin)) = (input, child.stdin.take()) {
+            let t = thread::Builder::new().name(format!("rush-video-{id}-lê"));
+            let _ = t.spawn(move || feed(&mut stdin));
+        }
+        let (tx, frames) = sync_channel(AHEAD);
+        let bytes = info.width as usize * info.height as usize * 4;
+        let t = thread::Builder::new().name(format!("rush-video-{id}"));
+        let _ = t.spawn(move || {
+            for n in 0u64.. {
+                let mut rgba = vec![0u8; bytes];
+                let frame = stdout.read_exact(&mut rgba).map(|()| VideoFrame {
+                    width: info.width,
+                    height: info.height,
+                    pts: at + n as f64 / info.fps,
+                    rgba,
+                });
+                if !frame.is_ok_and(|f| tx.send(f).is_ok()) {
+                    return;
+                }
+            }
+        });
+        Some(Film {
             child,
-            stdout,
-            frame_bytes: info.width as usize * info.height as usize * 4,
-            started: Instant::now(),
-            start_time: at,
+            frames,
             fps: info.fps,
-            speed,
-            index: 0,
+            stop,
         })
     }
 
-    /// Em que ponto do filme está.
-    fn position(&self) -> f64 {
-        self.start_time + self.index as f64 / self.fps.max(1.0)
+    pub fn next(&self) -> Result<VideoFrame, TryRecvError> {
+        self.frames.try_recv()
     }
 
-    fn kill(&mut self) {
+    /// Quanto dura um quadro (s).
+    pub fn step(&self) -> f64 {
+        1.0 / self.fps
+    }
+}
+
+impl Drop for Film {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-
-    /// Lê um quadro, esperando o relógio da reprodução. Devolve `None` no fim.
-    fn next_frame(&mut self, id: u32) -> Option<VideoFrame> {
-        let mut rgba = vec![0u8; self.frame_bytes];
-        self.stdout.read_exact(&mut rgba).ok()?;
-        let due = Duration::from_secs_f64((self.index as f64 / (self.fps * self.speed)).max(0.0));
-        self.index += 1;
-        let wait = due.saturating_sub(self.started.elapsed());
-        if !wait.is_zero() {
-            thread::sleep(wait);
-        }
-        Some(VideoFrame {
-            id,
-            // preenchido pelo chamador, que conhece a escala desejada
-            width: 0,
-            height: 0,
-            rgba,
-        })
-    }
-}
-
-/// Controla o decoder de quadros de um elemento. Uma thread por `<video>`.
-pub struct VideoDecoder {
-    tx: Sender<VideoCmd>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl VideoDecoder {
-    pub fn start(
-        id: u32,
-        path: PathBuf,
-        info: VideoInfo,
-        send: impl Fn(VideoFrame) + Send + Clone + 'static,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let thread = thread::Builder::new()
-            .name(format!("rush-video-{id}"))
-            .spawn(move || run(id, path, info, rx, send))
-            .ok();
-        Self { tx, thread }
-    }
-
-    pub fn play(&self, at: f64) {
-        let _ = self.tx.send(VideoCmd::Play(at));
-    }
-
-    pub fn pause(&self) {
-        let _ = self.tx.send(VideoCmd::Pause);
-    }
-
-    pub fn seek(&self, at: f64) {
-        let _ = self.tx.send(VideoCmd::Seek(at));
-    }
-
-    pub fn set_speed(&self, speed: f64) {
-        let _ = self.tx.send(VideoCmd::Speed(speed));
-    }
-
-    pub fn dispose(&mut self) {
-        let _ = self.tx.send(VideoCmd::Dispose);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-impl Drop for VideoDecoder {
-    fn drop(&mut self) {
-        let _ = self.tx.send(VideoCmd::Dispose);
-    }
-}
-
-fn run(id: u32, path: PathBuf, info: VideoInfo, rx: Receiver<VideoCmd>, send: impl Fn(VideoFrame)) {
-    let mut proc: Option<Process> = None;
-    let mut playing = false;
-    // Busca com o vídeo parado: mostra o quadro de lá e para de novo.
-    let mut still = false;
-    let mut speed = 1.0;
-    let mut at = 0.0;
-    loop {
-        let cmd = if playing {
-            match rx.try_recv() {
-                Ok(c) => Some(c),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(VideoCmd::Dispose),
-            }
-        } else {
-            match rx.recv() {
-                Ok(c) => Some(c),
-                Err(_) => Some(VideoCmd::Dispose),
-            }
-        };
-        match cmd {
-            Some(VideoCmd::Dispose) => {
-                if let Some(p) = proc.as_mut() {
-                    p.kill();
-                }
-                break;
-            }
-            Some(VideoCmd::Pause) => {
-                playing = false;
-                still = false;
-                at = proc.as_ref().map_or(at, Process::position);
-                if let Some(p) = proc.as_mut() {
-                    p.kill();
-                }
-                proc = None;
-            }
-            Some(VideoCmd::Speed(k)) => {
-                speed = k;
-                if let Some(p) = proc.as_mut() {
-                    // O relógio dos quadros recomeça no ponto em que está.
-                    p.start_time = p.position();
-                    p.index = 0;
-                    p.started = Instant::now();
-                    p.speed = k;
-                }
-            }
-            Some(c @ (VideoCmd::Play(t) | VideoCmd::Seek(t))) => {
-                still = matches!(c, VideoCmd::Seek(_)) && (still || !playing);
-                if let Some(p) = proc.as_mut() {
-                    p.kill();
-                }
-                proc = Process::spawn(&path, t, speed, info);
-                at = t;
-                playing = proc.is_some();
-            }
-            None => {}
-        }
-        if !playing {
-            continue;
-        }
-        let Some(p) = proc.as_mut() else {
-            playing = false;
-            continue;
-        };
-        match p.next_frame(id) {
-            Some(mut f) => {
-                f.width = info.width;
-                f.height = info.height;
-                send(f);
-                if std::mem::take(&mut still) {
-                    playing = false;
-                    p.kill();
-                    proc = None;
-                }
-            }
-            None => {
-                playing = false;
-                at = 0.0;
-                if let Some(p) = proc.as_mut() {
-                    p.kill();
-                }
-                proc = None;
-            }
-        }
-    }
-    remove_temp_file(&path);
 }

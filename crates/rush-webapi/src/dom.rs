@@ -667,6 +667,7 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
         ("img", "src" | "srcset") => with(|s| crate::imgs::changed(s, id)),
         ("img", "loading") => with(|s| crate::imgs::loading_changed(s, id)),
         ("audio" | "video", "src") => with(|s| media_source_changed(s, id)),
+        ("audio" | "video", "preload") => with(|s| media_connected(s, id)),
         ("track", "src" | "kind" | "label" | "srclang" | "default") => {
             with(|s| crate::tracks::track_changed(s, id))
         }
@@ -4587,6 +4588,29 @@ fn tell_volume(s: &mut State, id: NodeId) {
     }
 }
 
+/// A carga de `src` com as regras do documento, que valem também para as
+/// faixas e os redirecionamentos (quem busca é o processo do navegador).
+fn load_msg(s: &State, id: NodeId, src: String) -> rush_ipc::MediaLoadMsg {
+    let e = s.doc.element(id);
+    let has = |name: &str| e.is_some_and(|e| e.attr(name).is_some());
+    let preload = e.and_then(|e| e.attr("preload")).unwrap_or("metadata");
+    let auto = ["auto", ""].contains(&preload.trim().to_ascii_lowercase().as_str());
+    let (page, mut sources) = s.policy.sources(rush_csp::Kind::Media);
+    let fits = |l: &String| l.len() <= rush_ipc::MAX_TEXT;
+    if sources.len() > rush_ipc::MAX_POLICIES || !sources.iter().all(fits) {
+        // Mais regras do que cabem na mensagem: nenhum desvio passa.
+        sources = vec!["'none'".into()];
+    }
+    rush_ipc::MediaLoadMsg {
+        url: s.policy.upgraded(&src).unwrap_or(src),
+        load: s.media.get(&id).map_or(0, |m| m.load_no),
+        metadata_only: !auto && !has("autoplay"),
+        referrer: rush_csp::Referrer::code(s.policy.referrer()),
+        sources,
+        page,
+    }
+}
+
 pub(crate) fn media_load(s: &mut State, id: NodeId) {
     crate::play::finish(s, id, crate::play::Outcome::Aborted);
     crate::mse::detach(s, id);
@@ -4620,6 +4644,10 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
         st.autoplay_started = false;
         st.seeking = false;
         st.reported_at = None;
+        st.load_no = st.load_no.wrapping_add(1);
+        st.seeks = 0;
+        st.file = None;
+        st.video_size = None;
         had
     };
     let mse = crate::mse::attach_if_mse(s, id, &src);
@@ -4630,7 +4658,9 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
         queue_media_event(s, id, "loadstart");
         tell_volume(s, id);
     } else if !src.is_empty() {
-        s.media_cmds.push((id.0, crate::state::MediaCmd::Load(src)));
+        let load = load_msg(s, id, src);
+        s.media_cmds
+            .push((id.0, crate::state::MediaCmd::Load(load)));
         queue_media_event(s, id, "loadstart");
         tell_volume(s, id);
     }
@@ -4693,6 +4723,7 @@ pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
         st.current_time = t;
         st.ended = false;
         st.seeking = true;
+        st.seeks = st.seeks.wrapping_add(1);
         st.reported_at = None;
         t
     };
@@ -4709,6 +4740,18 @@ pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
             }
         }
         s.tasks.push_back(Task::MediaCheck(id));
+    } else if let Some(st) = s
+        .media
+        .get_mut(&id)
+        .filter(|m| m.ready_state > 0 && m.file.is_some())
+    {
+        // `seeked` quando o motor tiver o que mostrar lá.
+        let stops = st.running;
+        st.ready_state = 1;
+        st.running = false;
+        if stops {
+            queue_media_event(s, id, "waiting");
+        }
     } else {
         if let Some(st) = s.media.get_mut(&id) {
             st.seeking = false;

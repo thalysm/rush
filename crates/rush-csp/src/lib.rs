@@ -93,6 +93,22 @@ pub fn allows_frame(policy: &[(bool, String)], url: &str, page: &str) -> bool {
         .all(|one| Csp::parse(one).allows_url(Kind::Frame, &u, &p))
 }
 
+/// As listas `sources` ([`Policy::sources`]) deixam um redirecionamento
+/// chegar a `url`? Para quem busca fora do processo do documento.
+pub fn landing_ok(sources: &[String], url: &str, page: &str) -> bool {
+    if sources.is_empty() {
+        return true;
+    }
+    let Some(u) = Url::parse(url) else {
+        return false;
+    };
+    let page = Url::parse(page).unwrap_or_else(nowhere);
+    sources.iter().all(|l| {
+        let list: Vec<String> = l.split_whitespace().map(str::to_string).collect();
+        list_allows(&list, &u, &page, true)
+    })
+}
+
 fn host_label(url: &Url) -> String {
     url.host.as_deref().unwrap_or("o site").to_string()
 }
@@ -363,6 +379,22 @@ impl Policy {
             pending: Mutex::new(Vec::new()),
             referrer: RwLock::new(None),
         }
+    }
+
+    /// O endereço de `'self'` e a lista de cada política em vigor para
+    /// `kind` (ver [`landing_ok`]).
+    pub fn sources(&self, kind: Kind) -> (String, Vec<String>) {
+        let lists = self.list.read().map_or_else(
+            // Sem poder ler as regras, nada passa.
+            |_| vec!["'none'".into()],
+            |l| {
+                l.iter()
+                    .filter(|c| !c.report_only)
+                    .filter_map(|c| c.effective(kind.chain()).map(|l| l.join(" ")))
+                    .collect()
+            },
+        );
+        (strip(&self.page, false), lists)
     }
 
     /// `Referrer-Policy` do documento (cabeçalho ou `<meta>`).

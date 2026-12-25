@@ -9,6 +9,9 @@
 //!   Extensions (`SourceBuffer.appendBuffer`).
 //! - [`demux_file`]: arquivo inteiro (MP4 progressivo ou fragmentado), para
 //!   `<video src=arquivo.mp4>`.
+//! - [`FileIndex`]: o mesmo arquivo lido aos poucos: onde está cada amostra,
+//!   para tocar enquanto ele chega.
+//! - [`webm`]: o cabeçalho de um WebM e o ponto de onde tocar.
 //! - [`TimeRanges`]: faixas de tempo armazenadas (`buffered`).
 //! - [`codecs`]: respostas de `isTypeSupported` e `canPlayType`.
 //! - [`cenc`]: Common Encryption (`encv`/`enca`, `pssh`, `senc`...): o
@@ -20,6 +23,7 @@
 
 mod bits;
 mod frag;
+mod index;
 mod mp4;
 mod ranges;
 
@@ -27,8 +31,10 @@ pub mod aac;
 pub mod avc;
 pub mod cenc;
 pub mod codecs;
+pub mod webm;
 
 pub use frag::FragmentedParser;
+pub use index::{FileIndex, IndexTrack, Progress, SampleLoc};
 pub use mp4::demux_file;
 pub use ranges::{TimeRanges, RANGE_TOLERANCE};
 

@@ -151,3 +151,30 @@ fn media_source_appends_fragmented_mp4() {
         "s:true | seeking | seeked | canplay | false"
     );
 }
+
+/// A página não disse a duração: vale a do segmento de inicialização.
+#[test]
+fn the_duration_comes_from_the_init_segment() {
+    let mut page = Page::from_html("https://exemplo.test/", "<video id=v></video>", &Fake);
+    let mut web = WebRuntime::new(&mut page, Arc::new(Fake), Options::default());
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../rush-media/tests/data/");
+    let data = std::fs::read(format!("{dir}frag.mp4")).unwrap();
+    let src = format!(
+        r#"var log = [], v = document.getElementById('v'), ms = new MediaSource();
+        v.ondurationchange = v.onloadedmetadata = function (e) {{ log.push(e.type + ':' + isNaN(v.duration)); }};
+        ms.onsourceopen = function () {{
+          var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.4d400a, mp4a.40.2"');
+          log.push(String(ms.duration));
+          sb.onupdateend = function () {{ log.push(String(ms.duration === v.duration && ms.duration > 0)); }};
+          sb.appendBuffer(Uint8Array.from(atob('{}'), function (c) {{ return c.charCodeAt(0); }}));
+        }};
+        v.src = URL.createObjectURL(ms); 0"#,
+        b64(&data)
+    );
+    eval(&mut page, &mut web, &src);
+    settle(&mut page, &mut web);
+    assert_eq!(
+        eval(&mut page, &mut web, "log.join(' ')"),
+        "NaN durationchange:false loadedmetadata:false true"
+    );
+}

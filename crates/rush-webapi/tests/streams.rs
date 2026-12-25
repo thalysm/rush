@@ -489,3 +489,46 @@ fn websocket_echo_and_close() {
          recusa:1006:false"
     );
 }
+
+#[test]
+fn compression_streams_go_both_ways() {
+    let (mut page, mut web, _) = page();
+    eval(
+        &mut page,
+        &mut web,
+        r#"window.out = [];
+        function text(rs) { return new Response(rs).text(); }
+        function chunks(list) { return new ReadableStream({ start: function (c) { list.forEach(function (x) { c.enqueue(x); }); c.close(); } }); }
+        function why(p) { return p.then(function () { return 'passou'; }, function (e) { return e.name; }); }
+        (async function () {
+          var long = 'olá mundo '.repeat(30000);
+          for (var f of ['gzip', 'deflate', 'deflate-raw']) {
+            var z = await new Response(new Blob([long]).stream().pipeThrough(new CompressionStream(f))).arrayBuffer();
+            var back = await text(new Blob([z]).stream().pipeThrough(new DecompressionStream(f)));
+            out.push(f + ':' + (z.byteLength < 3000) + ':' + (back === long));
+          }
+          // Um gzip feito por outro programa ("oi").
+          var gz = Uint8Array.from([31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 203, 207, 4, 0, 107, 188, 210, 151, 2, 0, 0, 0]);
+          out.push(await text(chunks([gz.slice(0, 5), gz.slice(5).buffer]).pipeThrough(new DecompressionStream('gzip'))));
+          out.push(await why(text(chunks([gz.slice(0, 15)]).pipeThrough(new DecompressionStream('gzip')))));
+          out.push(await why(text(chunks(['texto']).pipeThrough(new CompressionStream('gzip')))));
+          try { new CompressionStream('br'); } catch (e) { out.push(e.name); }
+          // Quem lê devagar não recebe tudo de uma vez.
+          var zeros = await new Response(new Blob([new Uint8Array(8 << 20)]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+          var ds = new DecompressionStream('gzip'), rd = ds.readable.getReader(), w = ds.writable.getWriter();
+          w.write(await zeros.arrayBuffer()).catch(function () {});
+          var first = await rd.read();
+          out.push(first.value.length <= 131072 && zeros.size < 20000);
+          await rd.cancel('chega');
+          out.push(String(ds) + String(new CompressionStream('gzip')));
+          window.fim = true;
+        })().catch(function (e) { out.push('erro: ' + e); window.fim = true; });
+        "#,
+    );
+    run_until_done(&mut page, &mut web);
+    assert_eq!(
+        eval(&mut page, &mut web, "out.join('\\n')"),
+        "gzip:true:true\ndeflate:true:true\ndeflate-raw:true:true\noi\nTypeError\nTypeError\n\
+         TypeError\ntrue\n[object DecompressionStream][object CompressionStream]"
+    );
+}

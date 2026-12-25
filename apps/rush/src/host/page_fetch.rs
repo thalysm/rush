@@ -5,7 +5,11 @@
 
 use std::sync::{Arc, Weak};
 
-use rush_engine::{origin_of, Destination, Request, RequestMode, Resource, ResourceLoader};
+use rush_engine::{
+    origin_of, BodySink, Destination, Request, RequestMode, Resource, ResourceLoader, Response,
+};
+use rush_ipc::MediaLoadMsg;
+use rush_net::csp::{landing_ok, Referrer};
 
 use super::{FrameLock, Shared};
 use crate::internal::AppLoader;
@@ -130,27 +134,87 @@ impl Shared {
 }
 
 /// Quem busca o arquivo de um `<audio>`/`<video>`: o player roda aqui no
-/// navegador, mas o pedido é da página e segue as regras dela.
+/// navegador, mas cada pedido (de cada faixa do arquivo) é da página e segue
+/// as regras dela.
 pub struct MediaLoader {
-    pub(super) shared: Weak<Shared>,
-    pub(super) loader: Arc<AppLoader>,
+    shared: Weak<Shared>,
+    loader: Arc<AppLoader>,
+    /// O documento que pediu a carga.
+    page: Option<String>,
+    /// O que ele diz da carga: `media-src` e `Referrer-Policy`.
+    rules: MediaLoadMsg,
+}
+
+impl MediaLoader {
+    pub(super) fn new(shared: &Arc<Shared>, loader: &Arc<AppLoader>, rules: MediaLoadMsg) -> Self {
+        MediaLoader {
+            shared: Arc::downgrade(shared),
+            loader: Arc::clone(loader),
+            page: shared.lock.lock().ok().and_then(|l| l.clone()),
+            rules,
+        }
+    }
+}
+
+/// O fim de um redirecionamento também tem de estar no `media-src`.
+struct Landing<'a> {
+    rules: &'a MediaLoadMsg,
+    sink: &'a mut dyn BodySink,
+    refused: bool,
+}
+
+impl BodySink for Landing<'_> {
+    fn head(&mut self, r: &Response) -> bool {
+        let m = self.rules;
+        self.refused = r.redirected && !landing_ok(&m.sources, &r.url, &m.page);
+        !self.refused && self.sink.head(r)
+    }
+
+    fn data(&mut self, chunk: &[u8]) -> bool {
+        self.sink.data(chunk)
+    }
 }
 
 impl ResourceLoader for MediaLoader {
-    fn fetch(&self, url: &str) -> Result<Resource, String> {
-        self.fetch_subresource(url)
+    fn fetch(&self, _: &str) -> Result<Resource, String> {
+        Err("a mídia vem em partes".into())
     }
 
-    fn fetch_subresource(&self, url: &str) -> Result<Resource, String> {
-        let shared = self.shared.upgrade().ok_or("a página já saiu")?;
-        // Só acha algo quando o renderer divide o processo com o navegador.
-        if url.starts_with("blob:") {
-            return self.loader.fetch_subresource(url);
-        }
+    /// Do pedido só valem o endereço e a faixa; o resto é daqui.
+    fn request_streaming(&self, ask: &Request, sink: &mut dyn BodySink) -> Result<(), String> {
+        let gone = "a página já saiu";
+        let shared = self.shared.upgrade().ok_or(gone)?;
         let page = shared.lock.lock().ok().and_then(|l| l.clone());
-        let req = Request::subresource(url, Destination::Other, page.as_deref());
+        // Uma carga não continua em nome do documento seguinte.
+        match (&self.page, &page) {
+            (Some(a), Some(b)) if same_document(a, b) => {}
+            _ => return Err(gone.into()),
+        }
+        // Só acha algo quando o renderer divide o processo com o navegador.
+        if ask.url.starts_with("blob:") {
+            let mut r = Response::from_resource(self.loader.fetch_subresource(&ask.url)?);
+            let body = std::mem::take(&mut r.body);
+            if sink.head(&r) {
+                sink.data(&body);
+            }
+            return Ok(());
+        }
+        let mut req = Request::subresource(&ask.url, Destination::Other, page.as_deref());
+        if let Some(r) = ask.header("range") {
+            req = req.with_header("Range", r);
+        }
+        req.asker.referrer = Referrer::from_code(self.rules.referrer);
         let req = shared.police(req)?;
-        self.loader.request(&req).map(|r| r.into_resource())
+        let mut landing = Landing {
+            rules: &self.rules,
+            sink,
+            refused: false,
+        };
+        self.loader.request_streaming(&req, &mut landing)?;
+        match landing.refused {
+            true => Err("recusado pela política da página".into()),
+            false => Ok(()),
+        }
     }
 
     fn resolve(&self, base: &str, href: &str) -> Option<String> {

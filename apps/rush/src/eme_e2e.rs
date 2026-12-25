@@ -120,7 +120,7 @@ struct Rig {
 /// O comando do `rush-webapi` no formato do IPC (como o renderer faz).
 fn to_ipc(cmd: MediaCmd) -> MediaCommandKind {
     match cmd {
-        MediaCmd::Load(url) => MediaCommandKind::Load { url },
+        MediaCmd::Load(load) => MediaCommandKind::Load(load),
         MediaCmd::Play => MediaCommandKind::Play,
         MediaCmd::Pause => MediaCommandKind::Pause,
         MediaCmd::Seek(time_secs) => MediaCommandKind::Seek { time_secs },

@@ -25,6 +25,8 @@ rush-forms.workspace = true
 rush-unicode.workspace = true
 rush-wasm.workspace = true
 rush-webgl.workspace = true
+# `CompressionStream`: o mesmo `flate2` da rede.
+flate2.workspace = true
 
 # Cifras e chaves do `crypto.subtle` pela CNG do Windows (BCrypt): nada de
 # criptografia própria (ADR 0002).
