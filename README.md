@@ -31,7 +31,7 @@ mas ainda erra em muitas páginas e não está pronto para uso diário.
   Ele não finge ser o Chrome: quando um site quebra, a correção é implementar
   o padrão web que falta, não imitar outro navegador.
 
-Situação em 22 de dezembro de 2026.
+Situação em 25 de dezembro de 2026.
 
 **Já funciona**
 
