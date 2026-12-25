@@ -4000,6 +4000,7 @@ mod tests {
             .q{float:right;width:90px;height:50px} .r{margin-top:-25px} .s{clear:both}\
             .t{overflow:hidden} .u{text-wrap:balance} i:hover{color:red} .v:hover{background:tan}\
             .w{transition:color 1s;color:navy}\
+            .a>:not(:last-child) i{color:olive} .b :first-child>p{width:50px}\
             .x{column-count:2;column-gap:8px} .y{position:sticky;top:0} .z{display:grid;grid-template-columns:1fr 1fr}\
             .k{display:table} .j{overflow:auto;height:40px} .l{break-inside:avoid}\
             .A{position:absolute;top:5px;right:3px} .B{position:absolute;opacity:.9}\

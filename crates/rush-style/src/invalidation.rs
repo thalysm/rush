@@ -260,15 +260,21 @@ impl Targets {
 /// nos `.x` de dentro.
 #[derive(Clone, Debug, Default)]
 struct Gates {
-    /// Compostos sem id, classe nem etiqueta.
-    any: Targets,
+    /// Compostos sem id, classe nem etiqueta: valem pelo seletor até eles.
+    /// Em `.zona > :not(:last-child) *` (cnn.com), um `<script>` no fim do
+    /// `<body>` não mexe com ninguém de dentro das zonas.
+    any: Vec<(Selector, Targets)>,
     ids: FxMap<Box<str>, Targets>,
     classes: FxMap<Box<str>, Targets>,
     tags: FxMap<Box<str>, Targets>,
 }
 
+/// Um composto dentro do seletor dele.
+type At<'a> = Option<(&'a Selector, usize)>;
+
 impl Gates {
-    fn add(&mut self, c: &Compound, to: &Targets) {
+    /// `at`: o seletor em que `c` está e a posição dele.
+    fn add(&mut self, c: &Compound, at: At, to: &Targets) {
         let t = if let Some(id) = &c.id {
             self.ids.entry(id.clone()).or_default()
         } else if let Some(k) = c.classes.first() {
@@ -276,7 +282,21 @@ impl Gates {
         } else if let Some(t) = &c.tag {
             self.tags.entry(t.clone()).or_default()
         } else {
-            &mut self.any
+            let (compounds, combinators) = match at {
+                Some((s, k)) => (s.compounds[..=k].to_vec(), s.combinators[..k].to_vec()),
+                None => (vec![c.clone()], Vec::new()),
+            };
+            let up_to = Selector {
+                compounds,
+                combinators,
+                specificity: 0,
+            };
+            let i = self.any.iter().position(|(s, _)| *s == up_to);
+            let i = i.unwrap_or_else(|| {
+                self.any.push((up_to, Targets::default()));
+                self.any.len() - 1
+            });
+            &mut self.any[i].1
         };
         t.merge(to);
     }
@@ -300,7 +320,13 @@ impl Gates {
             );
         }
         out.extend(self.tags.get(&*e.tag));
-        out.push(&self.any);
+        // Num shadow root ou sem ligar para maiúsculas, não dá para excluir.
+        let vague = doc.quirks || doc.has_shadows();
+        for (s, t) in &self.any {
+            if vague || crate::static_selector(doc, s, n) {
+                out.push(t);
+            }
+        }
         out.retain(|t| !t.is_empty());
         out
     }
@@ -556,7 +582,7 @@ impl Invalidation {
             // do sujeito (`:is(.a + .b) .c`) também.
             let down = outer != Pos::Subject || !sel.combinators[k + 1..].iter().all(sibling);
             if sibling(c) && down {
-                self.reach_children(&sel.compounds[k + 1]);
+                self.reach_children(&sel.compounds[k + 1], Some((sel, k + 1)));
             }
         }
         for (k, c) in sel.compounds.iter().enumerate() {
@@ -570,15 +596,15 @@ impl Invalidation {
                 };
                 widest(own, outer)
             };
-            self.add_compound(c, pos);
+            self.add_compound(c, Some((sel, k)), pos);
         }
     }
 
-    fn add_compound(&mut self, c: &Compound, pos: Pos) {
+    fn add_compound(&mut self, c: &Compound, at: At, pos: Pos) {
         if pos != Pos::Subject && c.pseudos.iter().any(Pseudo::structural) {
-            self.reach_children(c);
+            self.reach_children(c, at);
             if pos != Pos::Desc && c.pseudos.iter().any(|p| matches!(p, Pseudo::Empty)) {
-                self.empty.add(c, &self.subject);
+                self.empty.add(c, at, &self.subject);
             }
         }
         if let Some((f, needs, to)) = self.set(pos) {
@@ -627,7 +653,7 @@ impl Invalidation {
                 }
                 Pseudo::Not(list) | Pseudo::Is(list) => {
                     for x in list {
-                        self.add_compound(x, pos);
+                        self.add_compound(x, at, pos);
                     }
                 }
                 Pseudo::Matches(list) | Pseudo::Where(list) | Pseudo::NotMatches(list) => {
@@ -666,7 +692,7 @@ impl Invalidation {
                         self.add_selector(s, Pos::Has);
                         // Todo composto do argumento é lido de longe.
                         for x in &s.compounds {
-                            self.add_compound(x, Pos::Has);
+                            self.add_compound(x, None, Pos::Has);
                         }
                     }
                 }
@@ -688,9 +714,9 @@ impl Invalidation {
         }
     }
 
-    fn reach_children(&mut self, c: &Compound) {
+    fn reach_children(&mut self, c: &Compound, at: At) {
         self.children_deep = true;
-        self.children.add(c, &self.subject);
+        self.children.add(c, at, &self.subject);
     }
 
     /// A lista de filhos de `parent` mudou: quem, além dele e dos filhos
@@ -1068,6 +1094,22 @@ mod tests {
         assert!(!inv(".a:has(img) b{color:red}").children_reach_subtrees());
         // A folha do navegador sozinha não alcança.
         assert!(!inv("").children_reach_subtrees());
+    }
+
+    /// A posição de quem não tem classe só conta onde o resto do seletor
+    /// pode casar.
+    #[test]
+    fn a_nameless_position_counts_only_in_its_place() {
+        let doc = rush_html::parse(
+            "<!doctype html><body><div class=zona><p><i></i></p><p><i></i></p></div><div><i></i></div></body>",
+        );
+        let i = inv(".zona > :not(:last-child) *{color:red} :is(.zona > :first-child) i{top:0}");
+        let count = |tag: &str| {
+            let mut n = 0;
+            i.children_reach(&doc, doc.find_element(tag).unwrap(), &mut |_| n += 1);
+            n
+        };
+        assert_eq!((count("body"), count("div")), (0, 2));
     }
 
     #[test]
