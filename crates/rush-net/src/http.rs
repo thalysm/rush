@@ -49,11 +49,12 @@ const HIGH_PRIORITY: u8 = 2;
 /// Prioridade de folhas de estilo e scripts: o desenho espera por eles.
 const BLOCKING_PRIORITY: u8 = 4;
 /// Imagens que podem começar num host que ainda entrega um desses. As outras
-/// vagas só dividiriam a banda: seis fotos grandes levavam um script de
-/// 0,6 s a mais de 2 s, com a página em branco à espera dele.
+/// vagas só dividiriam a banda com o que segura o desenho da página.
 const BESIDE_BLOCKING: usize = 2;
 /// Um script que não chega nunca não segura as imagens para sempre.
 const BLOCKING_WAIT: Duration = Duration::from_secs(4);
+/// Um script costuma pedir outro: entre os dois, as imagens ainda esperam.
+const BLOCKING_GAP: Duration = Duration::from_millis(150);
 /// Conexões HTTP/1.1 ociosas guardadas.
 const IDLE_PER_HOST: usize = 6;
 const IDLE_TOTAL: usize = 64;
@@ -197,9 +198,11 @@ struct Host {
     active: usize,
     /// Em uso por pedidos de prioridade baixa (imagens).
     active_low: usize,
-    /// Estilos e scripts em curso, e desde quando há algum.
+    /// Estilos e scripts em curso, desde quando há algum e quando o último
+    /// acabou.
     blocking: usize,
     blocking_since: Option<Instant>,
+    blocking_end: Option<Instant>,
     /// Esperando: (prioridade, ordem de chegada).
     waiting: Vec<(u8, u64)>,
 }
@@ -224,6 +227,18 @@ pub struct Permit {
     blocking: bool,
     /// Quanto esperou pela vaga.
     pub waited: Duration,
+}
+
+impl Host {
+    /// Quanto falta para as imagens deixarem de dar passagem.
+    fn yielding(&self) -> Option<Duration> {
+        let mut end = self.blocking_since? + BLOCKING_WAIT;
+        if self.blocking == 0 {
+            end = end.min(self.blocking_end? + BLOCKING_GAP);
+        }
+        end.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    }
 }
 
 impl Limiter {
@@ -258,12 +273,9 @@ impl Limiter {
                 .copied()
                 .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
             let low = priority < HIGH_PRIORITY;
-            // Quanto ainda falta para as imagens deixarem de dar passagem.
             let yielding = h
-                .blocking_since
-                .filter(|_| low && h.active_low >= BESIDE_BLOCKING)
-                .and_then(|t| BLOCKING_WAIT.checked_sub(t.elapsed()))
-                .filter(|d| !d.is_zero());
+                .yielding()
+                .filter(|_| low && h.active_low >= BESIDE_BLOCKING);
             let room = h.active < PER_HOST
                 || (priority >= HIGH_PRIORITY
                     && h.active_low > 0
@@ -276,8 +288,13 @@ impl Limiter {
                 }
                 let blocking = priority == BLOCKING_PRIORITY;
                 if blocking {
+                    let now = Instant::now();
+                    let chained =
+                        h.blocking > 0 || h.blocking_end.is_some_and(|t| now - t < BLOCKING_GAP);
+                    if !chained {
+                        h.blocking_since = Some(now);
+                    }
                     h.blocking += 1;
-                    h.blocking_since.get_or_insert_with(Instant::now);
                 }
                 // Quem vem atrás talvez também caiba (vagas extras).
                 li.cv.notify_all();
@@ -310,9 +327,7 @@ impl Drop for Permit {
             }
             if self.blocking {
                 h.blocking -= 1;
-                if h.blocking == 0 {
-                    h.blocking_since = None;
-                }
+                h.blocking_end = Some(Instant::now());
             }
             if h.active == 0 && h.waiting.is_empty() {
                 g.0.remove(&self.host);
@@ -1361,6 +1376,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!third.is_finished());
         assert!(lim.acquire("h:80", HIGH_PRIORITY).unwrap().waited < BLOCKING_WAIT / 4);
+        // Nem no intervalo até o script que este pede.
+        drop(script);
+        let script = lim.acquire("h:80", BLOCKING_PRIORITY).unwrap();
+        std::thread::sleep(BLOCKING_GAP * 2);
+        assert!(!third.is_finished());
         drop(script);
         let waited = third.join().unwrap();
         assert!(waited >= Duration::from_millis(50) && waited < BLOCKING_WAIT);
