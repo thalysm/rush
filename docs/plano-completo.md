@@ -105,7 +105,7 @@ ou em branco. Causas principais:
 
 - ~~Gerenciador de senhas, preenchimento e importação de outros navegadores~~: feito
   ([ADR 0017](adr/0017-cofre-de-senhas.md)). Faltam cartões e o preenchimento em `iframe`.
-- Acessibilidade (UI Automation), corretor ortográfico do Windows, tradução.
+- Leitores de tela (UI Automation) e tradução.
 - Geolocalização, câmera e microfone reais; WebRTC; Web Audio.
 - Composição e WebGL por GPU (precisa de ADR), HTTP/3, extensões.
 - Atualização automática assinada.

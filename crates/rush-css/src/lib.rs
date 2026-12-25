@@ -2,6 +2,7 @@
 //! media queries e cores. Só sintaxe; a semântica (cascata) fica em `rush-style`.
 
 mod color;
+mod forced;
 mod grammar;
 pub mod math;
 mod media;
@@ -15,7 +16,8 @@ use std::sync::Arc;
 
 pub use text::{absolute_urls, imports, with_media, Import};
 
-pub use color::{named_color, parse_color, parse_hex, set_current, set_dark};
+pub use color::{is_system_color, named_color, parse_color, parse_hex, set_current, set_dark};
+pub use forced::{forced_canvas, forced_colors, set_forced_colors, Contrast};
 pub use grammar::{canonical_name, is_wide, known_property, property_names, validity, Validity};
 pub use media::{
     media_text, ContainerEnv, ContainerNeeds, ContainerQuery, Media, MediaEnv, MediaQuery,

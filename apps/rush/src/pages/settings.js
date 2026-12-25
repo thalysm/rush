@@ -29,6 +29,18 @@
     return el;
   }
 
+  // Um `div` que se aciona com o mouse também responde ao teclado.
+  function press(el, role) {
+    el.setAttribute('tabindex', '0');
+    el.setAttribute('role', role || 'button');
+    el.addEventListener('keydown', function (e) {
+      if (e.target !== el || (e.key !== 'Enter' && e.key !== ' ')) return;
+      e.preventDefault();
+      el.click();
+    });
+    return el;
+  }
+
   function get(key) {
     var v = S;
     key.split('.').forEach(function (p) { v = v == null ? v : v[p]; });
@@ -85,15 +97,18 @@
   // ------------------------------------------------------------ controles
 
   function sw(key) {
-    var el = h('div', { class: 'sw', role: 'switch' }, [h('i')]);
+    var el = press(h('div', { class: 'sw' }, [h('i')]), 'switch');
     el.addEventListener('click', function () { set(key, !get(key)); });
-    return { el: el, update: function () { el.className = 'sw' + (get(key) ? ' on' : ''); } };
+    return { el: el, update: function () {
+      el.className = 'sw' + (get(key) ? ' on' : '');
+      el.setAttribute('aria-checked', get(key) ? 'true' : 'false');
+    } };
   }
 
   function seg(key, options) {
     var el = h('div', { class: 'seg' });
     var items = options.map(function (o) {
-      var d = h('div', { text: o[1] });
+      var d = press(h('div', { text: o[1] }));
       d.addEventListener('click', function () { set(key, o[0]); });
       el.appendChild(d);
       return d;
@@ -115,6 +130,17 @@
     var val = h('span', { class: 'val' });
     var el = h('div', { class: 'slider' }, [track, val]);
     var drag = null;
+    track.setAttribute('tabindex', '0');
+    track.setAttribute('role', 'slider');
+    track.addEventListener('keydown', function (e) {
+      var d = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+      var v = d ? get(key) + d * step : e.key === 'Home' ? min : e.key === 'End' ? max : null;
+      if (v === null) return;
+      e.preventDefault();
+      v = Math.max(min, Math.min(max, v));
+      show(v);
+      if (v !== get(key)) set(key, v);
+    });
     function show(v) {
       var t = (v - min) / (max - min);
       fill.style.width = (t * 100) + '%';
@@ -177,7 +203,7 @@
   function colorPicker(key) {
     var list = h('div', { class: 'swatches' });
     var sws = (M.accents || []).map(function (a) {
-      var s = h('div', { class: 'swatch', title: a.name, style: 'background:' + a.color });
+      var s = press(h('div', { class: 'swatch', title: a.name, style: 'background:' + a.color }));
       s.addEventListener('click', function () { set(key, a.color); });
       list.appendChild(s);
       return [s, a.color];
@@ -213,7 +239,7 @@
     var el = h('div', { class: 'presets' });
     var cards = (M.presets || []).map(function (p) {
       var sw2 = h('div', { class: 'sw2' });
-      var c = h('div', { class: 'preset' }, [sw2, h('span', { text: p.name })]);
+      var c = press(h('div', { class: 'preset' }, [sw2, h('span', { text: p.name })]));
       c.addEventListener('click', function () { set(key, p.key); });
       el.appendChild(c);
       return [c, sw2, p];
@@ -234,7 +260,7 @@
     var el = h('div', { class: 'engines' });
     var list = (M.engines || []).concat([{ key: 'custom', name: 'Personalizado', url: 'Seu próprio endereço com %s' }]);
     var cards = list.map(function (e) {
-      var c = h('div', { class: 'engine' }, [h('b', { text: e.name }), h('span', { text: e.url })]);
+      var c = press(h('div', { class: 'engine' }, [h('b', { text: e.name }), h('span', { text: e.url })]));
       c.addEventListener('click', function () { set(key, e.key); });
       el.appendChild(c);
       return [c, e.key];
@@ -247,8 +273,48 @@
     };
   }
 
+  // Atalhos de busca: o que se digita, o nome e o endereço com %s.
+  function keywords(key) {
+    var list = h('div', { class: 'words' });
+    var field = function (hint, width) {
+      return h('input', { class: 'text', placeholder: hint, 'aria-label': hint, autocomplete: 'off', spellcheck: 'false', style: 'width:' + width });
+    };
+    var word = field('Atalho', '90px'), name = field('Nome', '130px'), url = field('https://exemplo.com/busca?q=%s', '270px');
+    var add = h('button', { type: 'button', class: 'btn small', text: 'Adicionar' });
+    function push() {
+      var item = { key: word.value.trim(), name: name.value.trim(), url: url.value.trim() };
+      if (!item.key || !item.url) return toast('Faltam o atalho e o endereço.', true);
+      if (!item.name) item.name = item.key;
+      R.set(key, (get(key) || []).concat([item])).then(function (r) {
+        if (!r.ok) return toast('O atalho não pode ter espaço, ponto ou barra, nem repetir outro; o endereço precisa de %s.', true);
+        word.value = name.value = url.value = '';
+        word.focus();
+      });
+    }
+    add.addEventListener('click', push);
+    [word, name, url].forEach(function (f) {
+      f.addEventListener('keydown', function (e) { if (e.key === 'Enter') push(); });
+    });
+    var el = h('div', {}, [list, h('div', { class: 'inline', style: 'margin-top:12px' }, [word, name, url, add])]);
+    return {
+      el: el,
+      update: function () {
+        list.textContent = '';
+        (get(key) || []).forEach(function (k, i) {
+          var x = h('button', { type: 'button', class: 'x', text: '×', title: 'Remover', 'aria-label': 'Remover ' + k.key });
+          x.addEventListener('click', function () {
+            var next = get(key).slice();
+            next.splice(i, 1);
+            set(key, next);
+          });
+          list.appendChild(h('div', { class: 'word' }, [h('kbd', { text: k.key }), h('b', { text: k.name }), h('span', { text: k.url, title: k.url }), x]));
+        });
+      }
+    };
+  }
+
   function fontPicker(key) {
-    var field = h('div', { class: 'field' });
+    var field = press(h('div', { class: 'field' }));
     var filter = h('input', { class: 'text', placeholder: 'Procurar fonte', autocomplete: 'off' });
     var opts = h('div');
     var menu = h('div', { class: 'menu' }, [filter, opts]);
@@ -260,7 +326,7 @@
       (M.fonts || []).forEach(function (f) {
         if (n >= 10 || (q && f.toLowerCase().indexOf(q) < 0)) return;
         n++;
-        var o = h('div', { class: 'opt' + (f === get(key) ? ' on' : ''), text: f, style: 'font-family:"' + f + '"' });
+        var o = press(h('div', { class: 'opt' + (f === get(key) ? ' on' : ''), text: f, style: 'font-family:"' + f + '"' }));
         o.addEventListener('click', function () {
           el.className = 'fontbox';
           set(key, f);
@@ -288,7 +354,7 @@
   function listField(key, placeholder) {
     var chips = h('div', { class: 'chips' });
     var input = h('input', { class: 'text', placeholder: placeholder, autocomplete: 'off' });
-    var add = h('div', { class: 'btn small', text: 'Adicionar' });
+    var add = press(h('div', { class: 'btn small', text: 'Adicionar' }));
     function push() {
       var v = input.value.trim();
       if (!v) return;
@@ -308,7 +374,7 @@
         var list = get(key) || [];
         if (!list.length) chips.appendChild(h('span', { class: 'dim', text: 'Nenhum.' }));
         list.forEach(function (v, i) {
-          var x = h('span', { class: 'x', text: '×', title: 'Remover' });
+          var x = press(h('span', { class: 'x', text: '×', title: 'Remover' }));
           x.addEventListener('click', function () {
             var next = list.slice();
             next.splice(i, 1);
@@ -322,8 +388,8 @@
 
   function pathField(key, pickLabel, pick, after) {
     var path = h('div', { class: 'path' });
-    var btn = h('div', { class: 'btn small', text: pickLabel });
-    var reset = h('div', { class: 'btn small', text: 'Padrão' });
+    var btn = press(h('div', { class: 'btn small', text: pickLabel }));
+    var reset = press(h('div', { class: 'btn small', text: 'Padrão' }));
     btn.addEventListener('click', function () {
       pick().then(function (r) {
         if (r.ok && r.value) set(key, r.value).then(function (x) { if (x.ok && after) after(); });
@@ -399,7 +465,7 @@
         var list = get(key) || [];
         l.chips.textContent = '';
         list.forEach(function (c, i) {
-          var x = h('span', { class: 'x', text: '×', title: 'Remover' });
+          var x = press(h('span', { class: 'x', text: '×', title: 'Remover' }));
           x.addEventListener('click', function () {
             var next = list.slice();
             next.splice(i, 1);
@@ -410,12 +476,12 @@
         if (recording === l.a.key) {
           l.chips.appendChild(h('span', { class: 'chip rec', text: 'Pressione as teclas… (Esc cancela)' }));
         } else {
-          var add = h('div', { class: 'btn small', text: '+ Atalho' });
+          var add = press(h('div', { class: 'btn small', text: '+ Atalho' }));
           add.addEventListener('click', function () { record(l); });
           l.chips.appendChild(add);
         }
         if (JSON.stringify(list) !== JSON.stringify(l.a.defaults)) {
-          var def = h('div', { class: 'btn small', text: 'Padrão', title: l.a.defaults.join(', ') });
+          var def = press(h('div', { class: 'btn small', text: 'Padrão', title: l.a.defaults.join(', ') }));
           def.addEventListener('click', function () { set(key, l.a.defaults.slice()); l.err.textContent = ''; });
           l.chips.appendChild(def);
         }
@@ -490,7 +556,20 @@
     { id: 'busca', key: 'search', title: 'Busca', lead: 'O que você digita na barra de endereço e não é um endereço vira uma busca.', groups: [
       [{ key: 'search.engine', type: 'engines', col: true, label: 'Buscador padrão' },
        { key: 'search.custom_url', type: 'text', label: 'Endereço do buscador personalizado', desc: 'Use %s no lugar dos termos.',
-         placeholder: 'https://exemplo.com/busca?q=%s', width: '340px', show: function () { return S.search.engine === 'custom'; } }]
+         placeholder: 'https://exemplo.com/busca?q=%s', width: '340px', show: function () { return S.search.engine === 'custom'; } }],
+      [{ key: 'search.suggest', type: 'switch', label: 'Sugestões do buscador',
+         desc: 'Enquanto você digita, na barra ou na nova aba, o texto vai para o buscador escolhido, sem cookies nem idioma. Endereços, caminhos de arquivo, texto colado e o que parece senha não vão. A janela privada nunca pergunta.' },
+       { type: 'nosuggest', label: 'Este buscador ainda não sugere no Rush', desc: 'Nada do que você digita sai antes do Enter. DuckDuckGo, Bing e um buscador personalizado sugerem.',
+         show: function () { return S.search.engine !== 'custom' && (M.engines || []).some(function (e) { return e.key === S.search.engine && !e.suggest; }); } },
+       { key: 'search.custom_suggest_url', type: 'text', label: 'Endereço das sugestões', desc: 'Vazio, o buscador personalizado não sugere. A resposta precisa ser no formato OpenSearch.',
+         placeholder: 'https://exemplo.com/sugestoes?q=%s', width: '340px', show: function () { return S.search.engine === 'custom'; } }],
+      [{ key: 'search.keywords', type: 'keywords', col: true, label: 'Atalhos de busca',
+         desc: 'Digite o atalho e um espaço para buscar direto no site. @favoritos, @historico e @abas procuram só no que é seu, sem sair do computador.' }]
+    ] },
+    { id: 'ortografia', key: 'spell', title: 'Ortografia', lead: 'O corretor é o do Windows e trabalha neste computador: o que você escreve não é enviado a ninguém.', groups: [
+      [{ key: 'spell.on', type: 'switch', label: 'Sublinhar palavras erradas', desc: 'Nos campos de texto das páginas, com sugestões no botão direito. Senhas, e-mails, endereços e dados de cartão nunca são conferidos.' },
+       { type: 'dictionaries', label: 'Idiomas conferidos', desc: 'dicionário corretor windows instalar' }],
+      [{ key: 'spell.words', type: 'list', col: true, label: 'Seu dicionário', desc: 'Palavras aceitas em todos os sites. O botão direito sobre uma palavra sublinhada também as põe aqui.', placeholder: 'Uma palavra' }]
     ] },
     { id: 'conteudo', key: 'content', title: 'Conteúdo', lead: 'Como as páginas são mostradas e o que elas podem fazer.', groups: [
       [{ key: 'content.default_zoom', type: 'slider', min: 50, max: 250, step: 10, unit: '%', label: 'Zoom padrão', desc: 'Para os sites sem zoom próprio. Ctrl + e Ctrl −, ou Ctrl e a roda do mouse, mudam o do site aberto.' },
@@ -588,6 +667,7 @@
       case 'color': return colorPicker(item.key);
       case 'presets': return presets(item.key);
       case 'engines': return engines(item.key);
+      case 'keywords': return keywords(item.key);
       case 'font': return fontPicker(item.key);
       case 'list': return listField(item.key, item.placeholder);
       case 'folder': {
@@ -600,7 +680,7 @@
       }
       case 'clearnow': {
         var mk = function (label, what, done) {
-          var b = h('div', { class: 'btn small danger', text: label });
+          var b = press(h('div', { class: 'btn small danger', text: label }));
           b.addEventListener('click', function () {
             R.clearNow(what).then(function (r) { toast(r.ok ? done : r.error, !r.ok); });
           });
@@ -623,7 +703,7 @@
   function about() {
     var ver = h('b');
     var prof = h('div', { class: 'path' });
-    var resetAll = h('div', { class: 'btn small danger', text: 'Restaurar tudo ao padrão' });
+    var resetAll = press(h('div', { class: 'btn small danger', text: 'Restaurar tudo ao padrão' }));
     var armed = false;
     resetAll.addEventListener('click', function () {
       if (!armed) {
@@ -636,7 +716,7 @@
       resetAll.textContent = 'Restaurar tudo ao padrão';
       R.reset(null).then(function (r) { toast(r.ok ? 'Configurações restauradas.' : r.error, !r.ok); });
     });
-    var wiz = h('div', { class: 'btn small', text: 'Abrir o assistente de boas-vindas' });
+    var wiz = press(h('div', { class: 'btn small', text: 'Abrir o assistente de boas-vindas' }));
     wiz.addEventListener('click', function () { R.open('about:welcome'); });
     var el = h('div', {}, [
       h('div', { class: 'row' }, [h('div', { class: 'label' }, [h('b', { text: 'Versão' }), h('span', { text: 'Motor de páginas, JavaScript e rede próprios.' })]), ver]),
@@ -651,8 +731,8 @@
   // tela do Windows que abre em seguida.
   function defaultBrowser() {
     var note = h('span');
-    var make = h('div', { class: 'btn small primary', text: 'Tornar padrão…' });
-    var drop = h('div', { class: 'btn small', text: 'Tirar da lista do Windows' });
+    var make = press(h('div', { class: 'btn small primary', text: 'Tornar padrão…' }));
+    var drop = press(h('div', { class: 'btn small', text: 'Tirar da lista do Windows' }));
     var acts = h('div', { class: 'inline' }, [drop, make]);
     var el = h('div', { class: 'row' }, [h('div', { class: 'label' }, [h('b', { text: 'Navegador padrão' }), note]), acts]);
     function draw(s) {
@@ -701,13 +781,13 @@
           var block = h('div', { class: p.state === 'denied' ? 'on' : '', text: 'Bloquear' });
           allow.addEventListener('click', function () { change(R.setPermission(site.origin, p.kind, 'granted')); });
           block.addEventListener('click', function () { change(R.setPermission(site.origin, p.kind, 'denied')); });
-          var x = h('span', { class: 'x', text: '×', title: 'Revogar (perguntar de novo)' });
+          var x = press(h('span', { class: 'x', text: '×', title: 'Revogar (perguntar de novo)' }));
           x.addEventListener('click', function () {
             change(R.setPermission(site.origin, p.kind, null), p.label + ': revogada.');
           });
           chips.appendChild(h('span', { class: 'chip perm' }, [h('b', { text: p.label }), h('span', { class: 'seg mini' }, [allow, block]), x]));
         });
-        var all = h('div', { class: 'btn small danger', text: 'Revogar tudo' });
+        var all = press(h('div', { class: 'btn small danger', text: 'Revogar tudo' }));
         all.addEventListener('click', function () {
           change(R.clearPermissions(site.origin), 'Permissões de ' + site.origin + ' revogadas.');
         });
@@ -751,7 +831,7 @@
         : 'Nenhum: todos os sites estão no zoom padrão.';
       chips.textContent = '';
       r.value.forEach(function (z) {
-        var x = h('span', { class: 'x', text: '×', title: 'Voltar ao zoom padrão' });
+        var x = press(h('span', { class: 'x', text: '×', title: 'Voltar ao zoom padrão' }));
         x.addEventListener('click', function () { R.forgetZoom(z.site).then(got); });
         chips.appendChild(h('span', { class: 'chip' }, [z.site + ' · ' + z.percent + '%', x]));
       });
@@ -762,11 +842,28 @@
     return { el: el, update: function () {} };
   }
 
+  // Corretor: em que idiomas confere neste computador.
+  function dictionaries() {
+    var note = h('span', { text: 'Procurando…' });
+    var el = h('div', { class: 'row' }, [h('div', { class: 'label' }, [h('b', { text: 'Idiomas conferidos' }), note])]);
+    var seen = null;
+    return { el: el, update: function () {
+      var langs = S.privacy.languages.join();
+      if (langs === seen) return;
+      seen = langs;
+      R.dictionaries().then(function (r) {
+        var list = r.ok ? r.value : [];
+        note.textContent = list.length ? list.join(', ') + '. São os seus idiomas preferidos que têm dicionário neste Windows.'
+          : 'Nenhum: este Windows não tem dicionário dos seus idiomas preferidos. Instale o idioma em Configurações do Windows, Hora e idioma.';
+      });
+    } };
+  }
+
   // Listas do bloqueador: o que cada uma tem, quando foi baixada e o total
   // de regras. Enquanto baixa (ou monta), pergunta de novo a cada segundo.
   function filterLists() {
     var total = h('span');
-    var btn = h('div', { class: 'btn small', text: 'Atualizar agora' });
+    var btn = press(h('div', { class: 'btn small', text: 'Atualizar agora' }));
     var list = h('div');
     var el = h('div', {}, [h('div', { class: 'row' }, [
       h('div', { class: 'label' }, [h('b', { text: 'Listas de filtros' }), total]), btn]), list]);
@@ -816,6 +913,7 @@
     aparencia: '<path d="M12 3a9 9 0 0 0 0 18c1.7 0 2.2-1.2 1.6-2.4-.8-1.6.3-3.1 2-3.1h2.2A3.2 3.2 0 0 0 21 12.200C21 7 17 3 12 3z"/><path d="M7.500 11.500v.1M10 7.500v.1M15 7.800v.1"/>',
     inicio: '<path d="M4 11.500 12 4l8 7.500V20h-5.500v-5.500h-5V20H4z"/>',
     busca: '<circle cx="10.500" cy="10.500" r="6.500"/><path d="M15.500 15.500 21 21"/>',
+    ortografia: '<path d="M3 15 7 4l4 11M4.500 11.500h5M12 17l3 3 6-7"/>',
     conteudo: '<path d="M6 3h8l4 4v14H6z"/><path d="M9 12h6M9 16h6"/>',
     bloqueador: '<circle cx="12" cy="12" r="9"/><path d="M5.600 5.600l12.800 12.800"/>',
     privacidade: '<path d="M12 3l8 3v6c0 4.500-3.200 7.800-8 9-4.800-1.200-8-4.500-8-9V6z"/>',
@@ -847,7 +945,7 @@
         });
       }
       var el = h('div', { class: 'section', id: sec.id }, [resetLink, h('h2', { text: sec.title }), h('p', { class: 'lead', text: sec.lead })]);
-      var navItem = h('div', { class: 'item' }, [icon(sec.id), sec.title]);
+      var navItem = press(h('div', { class: 'item' }, [icon(sec.id), sec.title]));
       navItem.addEventListener('click', function () { jump(sec.id); });
       nav.appendChild(navItem);
       var entry = { sec: sec, el: el, nav: navItem, rows: [], groups: [] };
@@ -881,6 +979,9 @@
             row = ctl.el;
           } else if (item.type === 'zooms') {
             ctl = siteZooms();
+            row = ctl.el;
+          } else if (item.type === 'dictionaries') {
+            ctl = dictionaries();
             row = ctl.el;
           } else if (item.type === 'filters') {
             ctl = filterLists();

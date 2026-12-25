@@ -1960,6 +1960,7 @@ pub(crate) fn sync_caret(s: &mut State) {
         })
     });
     rush_style::fields::set_caret(caret);
+    crate::spell::publish(s);
 }
 
 pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: bool) {

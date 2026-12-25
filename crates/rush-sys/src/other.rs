@@ -304,6 +304,26 @@ pub fn open_default_apps(_client: &str) -> Result<(), String> {
     Err(UNAVAILABLE.into())
 }
 
+pub struct Speller;
+
+impl Speller {
+    pub fn new() -> Option<Speller> {
+        None
+    }
+
+    pub fn languages(&self) -> &[String] {
+        &[]
+    }
+
+    pub fn check(&mut self, _lang: &str, _text: &str) -> Option<Vec<(u32, u32)>> {
+        None
+    }
+
+    pub fn suggest(&mut self, _lang: &str, _word: &str, _max: usize) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 pub fn create_shortcut(_file: &std::path::Path, _s: &crate::Shortcut) -> Result<(), String> {
     Err(UNAVAILABLE.into())
 }

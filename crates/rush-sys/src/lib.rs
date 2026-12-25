@@ -52,6 +52,9 @@ pub struct Shortcut {
     pub icon: i32,
 }
 
+/// O corretor ortográfico do sistema; fora do Windows, sem idiomas.
+pub use imp::Speller;
+
 /// Grava o `.lnk` em `file`.
 pub fn create_shortcut(file: &Path, s: &Shortcut) -> Result<(), String> {
     imp::create_shortcut(file, s)
@@ -138,7 +141,10 @@ pub mod print;
 pub mod register;
 pub mod secret;
 pub mod shell;
-pub use desktop::{pick_folder_dialog, save_file_dialog, system_prefers_light};
+pub use desktop::{
+    high_contrast, pick_folder_dialog, save_file_dialog, system_animations_off,
+    system_prefers_light,
+};
 pub use shell::{
     link_program, mark_of_the_web, open_link, open_path, reveal_path, save_file_dialog_filtered,
     save_file_dialog_typed, utc_offset_minutes,

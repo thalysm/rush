@@ -54,7 +54,7 @@ impl WebRuntime {
 
 // --------------------------------------------------------------- geometria
 
-fn caret_of(s: &State, id: NodeId, len: usize) -> (usize, usize) {
+pub(crate) fn caret_of(s: &State, id: NodeId, len: usize) -> (usize, usize) {
     let (a, c) = s.carets.get(&id).copied().unwrap_or((len, len));
     (a.min(len), c.min(len))
 }

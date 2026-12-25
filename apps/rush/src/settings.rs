@@ -17,11 +17,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::json::Json;
+use crate::omnibox::keyword::{self, Keyword};
 
 /// Versão do esquema do arquivo. Arquivos mais antigos são migrados ao
 /// abrir; mais novos (de uma versão futura do Rush) são lidos com o que
 /// for reconhecido.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Espera entre a última mudança e a gravação.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -182,6 +183,14 @@ pub struct Search {
     pub engine: String,
     /// Modelo do buscador personalizado, com `%s`.
     pub custom_url: String,
+    /// Onde ele sugere enquanto se digita (vazio: não sugere).
+    pub custom_suggest_url: String,
+    /// Mandar ao buscador o que se digita, para ele sugerir.
+    pub suggest: bool,
+    /// A barra já perguntou por isso.
+    pub suggest_asked: bool,
+    /// Atalhos de busca (`yt gatos`).
+    pub keywords: Vec<Keyword>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +206,14 @@ pub struct Content {
     pub images: bool,
     pub autoplay: Autoplay,
     pub block_popups: bool,
+}
+
+/// Corretor ortográfico.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spell {
+    pub on: bool,
+    /// Palavras que a pessoa mandou aceitar.
+    pub words: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -317,6 +334,7 @@ pub struct Settings {
     pub startup: Startup,
     pub search: Search,
     pub content: Content,
+    pub spell: Spell,
     pub privacy: Privacy,
     pub autofill: Autofill,
     pub downloads: Downloads,
@@ -363,6 +381,10 @@ impl Default for Settings {
             search: Search {
                 engine: "duckduckgo".into(),
                 custom_url: String::new(),
+                custom_suggest_url: String::new(),
+                suggest: false,
+                suggest_asked: false,
+                keywords: keyword::defaults(),
             },
             content: Content {
                 default_zoom: 100,
@@ -374,6 +396,10 @@ impl Default for Settings {
                 images: true,
                 autoplay: Autoplay::Allow,
                 block_popups: true,
+            },
+            spell: Spell {
+                on: true,
+                words: Vec::new(),
             },
             privacy: Privacy {
                 block_third_party_cookies: false,
@@ -469,6 +495,13 @@ pub fn search_template_ok(s: &str) -> bool {
     let l = s.trim().to_ascii_lowercase();
     (l.starts_with("https://") || l.starts_with("http://")) && s.contains("%s") && s.len() <= 2048
 }
+
+fn template_or_empty(s: &str) -> bool {
+    s.is_empty() || search_template_ok(s)
+}
+
+/// Palavras no dicionário da pessoa.
+pub const MAX_WORDS: usize = 2000;
 
 /// Endereço de uma lista de filtros: só HTTPS (quem trocar a lista no
 /// caminho decide o que as páginas mostram).
@@ -593,6 +626,18 @@ impl Settings {
                             .collect();
                     }
                 }
+                // Ação que o arquivo não conhece (nova nesta versão): o
+                // padrão dela não toma um atalho que a pessoa já usa.
+                let used: Vec<String> = out
+                    .iter()
+                    .filter(|(k, _)| m.iter().any(|(s, _)| s == k))
+                    .flat_map(|(_, v)| v.clone())
+                    .collect();
+                for (k, v) in &mut out {
+                    if !m.iter().any(|(s, _)| s == k) {
+                        v.retain(|c| !used.contains(c));
+                    }
+                }
                 out
             }
             _ => d.shortcuts.clone(),
@@ -670,9 +715,31 @@ impl Settings {
             },
             search: Search {
                 engine: rd_str(j, "search", "engine", &d.search.engine, engine_ok),
-                custom_url: rd_str(j, "search", "custom_url", "", |s| {
-                    s.is_empty() || search_template_ok(s)
-                }),
+                custom_url: rd_str(j, "search", "custom_url", "", template_or_empty),
+                custom_suggest_url: rd_str(
+                    j,
+                    "search",
+                    "custom_suggest_url",
+                    "",
+                    template_or_empty,
+                ),
+                suggest: rd_bool(j, "search", "suggest", false),
+                // Ligar pelas configurações também é uma resposta.
+                suggest_asked: rd_bool(j, "search", "suggest_asked", false)
+                    || rd_bool(j, "search", "suggest", false),
+                keywords: match rd(j, "search", "keywords").and_then(Json::as_array) {
+                    Some(list) => {
+                        let mut out: Vec<Keyword> = Vec::new();
+                        for k in list.iter().filter_map(Keyword::read) {
+                            let new = keyword::find(&k.key, &out).is_none();
+                            if new && out.len() < keyword::MAX {
+                                out.push(k);
+                            }
+                        }
+                        out
+                    }
+                    None => d.search.keywords.clone(),
+                },
             },
             content: Content {
                 default_zoom: rd_u32(j, "content", "default_zoom", 100, 50, 250),
@@ -690,6 +757,10 @@ impl Settings {
                     Autoplay::parse,
                 ),
                 block_popups: rd_bool(j, "content", "block_popups", d.content.block_popups),
+            },
+            spell: Spell {
+                on: rd_bool(j, "spell", "on", d.spell.on),
+                words: rd_list_max(j, "spell", "words", &[], crate::spell::word_ok, MAX_WORDS),
             },
             privacy: Privacy {
                 block_third_party_cookies: rd_bool(
@@ -827,6 +898,14 @@ impl Settings {
         let mut se = Json::obj();
         se.set("engine", Json::str(&self.search.engine));
         se.set("custom_url", Json::str(&self.search.custom_url));
+        se.set(
+            "custom_suggest_url",
+            Json::str(&self.search.custom_suggest_url),
+        );
+        se.set("suggest", Json::Bool(self.search.suggest));
+        se.set("suggest_asked", Json::Bool(self.search.suggest_asked));
+        let keywords = self.search.keywords.iter().map(Keyword::json).collect();
+        se.set("keywords", Json::Arr(keywords));
         root.set("search", se);
 
         let c = &self.content;
@@ -841,6 +920,11 @@ impl Settings {
         co.set("autoplay", Json::str(c.autoplay.as_str()));
         co.set("block_popups", Json::Bool(c.block_popups));
         root.set("content", co);
+
+        let mut sp = Json::obj();
+        sp.set("on", Json::Bool(self.spell.on));
+        sp.set("words", strs(&self.spell.words));
+        root.set("spell", sp);
 
         let p = &self.privacy;
         let mut pr = Json::obj();
@@ -978,6 +1062,9 @@ impl Settings {
     /// `true` se o tema efetivo é escuro (com "seguir o sistema", pergunta
     /// ao sistema).
     pub fn dark(&self) -> bool {
+        if let Some(d) = crate::theme::contrast_dark() {
+            return d;
+        }
         match self.appearance.theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
@@ -992,6 +1079,15 @@ impl Settings {
             SiteTheme::Light => false,
             SiteTheme::Dark => true,
         }
+    }
+
+    /// Menos movimento: pedido aqui, no Windows (efeitos de animação
+    /// desligados) ou por `RUSH_REDUCED_MOTION`.
+    pub fn still(&self) -> bool {
+        let env = || std::env::var_os("RUSH_REDUCED_MOTION").is_some_and(|v| v != "0");
+        self.appearance.reduced_motion
+            || env()
+            || (!cfg!(test) && rush_sys::system_animations_off())
     }
 
     /// URL de busca para os termos digitados.
@@ -1100,6 +1196,16 @@ pub fn migrate(mut j: Json) -> Json {
             if j.path(&path).and_then(Json::as_f64) == Some(old) {
                 j.set_path(&path, Json::Num(0.0));
             }
+        }
+    }
+    if version < 4 {
+        // A tabela inteira vai para o arquivo: o `F6` de fábrica da barra
+        // de endereço passa a andar entre as áreas da janela.
+        let path = "shortcuts.focus_address";
+        let old = ["Ctrl+L", "F6"];
+        let list = j.path(path).and_then(Json::as_array);
+        if list.is_some_and(|l| l.iter().map(Json::as_str).eq(old.map(Some))) {
+            j.set_path(path, Json::Arr(vec![Json::str("Ctrl+L")]));
         }
     }
     j.set("version", Json::Num(SCHEMA_VERSION as f64));
@@ -1418,6 +1524,44 @@ mod tests {
     }
 
     #[test]
+    fn search_suggestions_are_off_until_the_person_asks() {
+        let s = Settings::default();
+        assert!(!s.search.suggest && !s.search.suggest_asked);
+        let on = s.with("search.suggest", Json::Bool(true)).unwrap();
+        // Quem ligou pelas configurações não é perguntado de novo depois.
+        assert!(on.search.suggest && on.search.suggest_asked);
+        let off = on.with("search.suggest", Json::Bool(false)).unwrap();
+        assert!(!off.search.suggest && off.search.suggest_asked);
+    }
+
+    #[test]
+    fn search_shortcuts_are_checked_before_they_are_kept() {
+        let s = Settings::default();
+        let set = |items: &[(&str, &str)]| {
+            let items = items.iter().map(|(k, u)| Keyword::new(k, "X", u).json());
+            s.with("search.keywords", Json::Arr(items.collect()))
+        };
+        let good = "https://x.test/?q=%s";
+        assert_eq!(
+            set(&[("a", good), ("b", good)])
+                .unwrap()
+                .search
+                .keywords
+                .len(),
+            2
+        );
+        assert!(set(&[]).unwrap().search.keywords.is_empty());
+        for bad in [
+            &[("a", good), ("A", good)][..],
+            &[("@abas", good)],
+            &[("a b", good)],
+            &[("a", "https://x.test/")],
+        ] {
+            assert!(set(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn defaults_roundtrip_through_json() {
         let d = Settings::default();
         let text = d.to_json().to_pretty();
@@ -1539,6 +1683,26 @@ mod tests {
         assert_eq!(
             s.to_json().get("version").and_then(Json::as_f64),
             Some(SCHEMA_VERSION as f64)
+        );
+    }
+
+    #[test]
+    fn f6_moves_to_the_areas_unless_the_person_uses_it() {
+        let load = |s: &str| Settings::from_json(&migrate(Json::parse(s).unwrap()));
+        let of = |s: &Settings, k: &str| {
+            let found = s.shortcuts.iter().find(|(a, _)| a == k);
+            found.unwrap().1.clone()
+        };
+        let s = load(r#"{"version":3,"shortcuts":{"focus_address":["Ctrl+L","F6"]}}"#);
+        assert_eq!(of(&s, "focus_address"), ["Ctrl+L"]);
+        assert_eq!(of(&s, "next_area"), ["F6"]);
+        // Escolhido pela pessoa: fica com ela, sem conflito na tabela.
+        let s = load(r#"{"version":3,"shortcuts":{"focus_address":["F6"],"find":["Shift+F6"]}}"#);
+        assert_eq!(of(&s, "focus_address"), ["F6"]);
+        assert!(of(&s, "next_area").is_empty() && of(&s, "prev_area").is_empty());
+        assert_eq!(
+            crate::shortcuts::validate(&s.shortcuts),
+            Vec::<String>::new()
         );
     }
 

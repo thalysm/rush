@@ -32,6 +32,7 @@ mod multicol;
 pub mod pins;
 pub mod selection;
 pub mod snap;
+mod spell;
 pub mod sticky;
 mod table;
 
@@ -591,7 +592,9 @@ pub fn layout_with_cache(
     if let Some(html) = doc.document_element() {
         if let Some(s) = l.style(html) {
             // O papel por baixo da página, no `color-scheme` da raiz.
-            let base = if s.inh().dark {
+            let base = if let Some(c) = rush_css::forced_canvas() {
+                c
+            } else if s.inh().dark {
                 Color::rgb(0x12, 0x12, 0x12)
             } else {
                 Color::WHITE
@@ -2304,6 +2307,7 @@ impl<'a> Lay<'a> {
         let mut tags = Vec::new();
         let mut texts = Vec::new();
         let shown = selection::shown();
+        let bad = rush_style::fields::misspelled();
         let caret_at = shown.as_ref().and_then(|v| {
             let found = items
                 .iter()
@@ -2336,7 +2340,14 @@ impl<'a> Lay<'a> {
                     .filter(|c| c.0 == i)
                     .and_then(|c| v.caret(&it.d, src, c.1, s, m));
             }
+            let waves = match (&bad, &it.src) {
+                (Some(b), Some(o)) => spell::waves(&it.d, &o.pieces, b, m),
+                _ => Vec::new(),
+            };
             let index = out.item(it.clip, it.d);
+            for d in waves {
+                out.item(it.clip, d);
+            }
             if let Some(d) = caret {
                 out.item(it.clip, d);
             }
@@ -3255,7 +3266,8 @@ impl<'a> Lay<'a> {
             return;
         }
         let bar = if sb.scrollbar_width == 1 { 6.0 } else { 8.0 };
-        let (thumb_col, track_col) = sb.scrollbar_color.unwrap_or(if s.inh().dark {
+        let forced = rush_css::forced_colors().map(|c| (Color::hex(c[1]), Color::hex(c[0])));
+        let (thumb_col, track_col) = sb.scrollbar_color.or(forced).unwrap_or(if s.inh().dark {
             (
                 Color::rgba(255, 255, 255, 120),
                 Color::rgba(255, 255, 255, 28),

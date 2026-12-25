@@ -40,6 +40,8 @@ pub struct Theme {
     pub on_accent: Color,
     /// O tema é escuro (afeta a barra de título e `prefers-color-scheme`).
     pub dark: bool,
+    /// Alto contraste do Windows: só as cores dele, sem papel de parede.
+    pub contrast: bool,
 }
 
 /// Degradê pronto: chave, nome, (topo, base) no escuro e no claro.
@@ -162,7 +164,49 @@ fn backdrop_colors(s: &Settings, dark: bool) -> (Color, Color) {
     }
 }
 
+/// Cores do alto contraste do Windows, se ligado (a ordem é a de
+/// [`rush_sys::high_contrast`]). `RUSH_CONTRAST=1` finge o tema "Aquático",
+/// para conferir sem mudar o Windows inteiro.
+pub fn contrast_colors() -> Option<[u32; 8]> {
+    if cfg!(test) {
+        return None;
+    }
+    if std::env::var_os("RUSH_CONTRAST").is_some_and(|v| v != "0") {
+        return Some([
+            0x202020, 0xffffff, 0x75e9fc, 0x202020, 0xffffff, 0x8ee3f0, 0x263b50, 0xa6a6a6,
+        ]);
+    }
+    rush_sys::high_contrast()
+}
+
+/// O alto contraste ligado é escuro?
+pub fn contrast_dark() -> Option<bool> {
+    contrast_colors().map(|c| luminance(Color::hex(c[0])) < 0.2)
+}
+
 impl Theme {
+    fn high_contrast(c: [u32; 8]) -> Theme {
+        let [window, text, link, _, _, mark, on_mark, _] = c.map(Color::hex);
+        Theme {
+            top: window,
+            bottom: window,
+            text,
+            dim: text,
+            hover: mix(window, text, 0.18),
+            active: mix(window, text, 0.3),
+            accent: mark,
+            field: mix(window, text, 0.12),
+            field_focus: window,
+            outline: text,
+            popup: window,
+            tint: text,
+            secure: link,
+            on_accent: on_mark,
+            dark: luminance(window) < 0.2,
+            contrast: true,
+        }
+    }
+
     /// Tema escuro padrão (o da identidade do Rush).
     pub fn default_dark() -> Theme {
         Theme::from_settings(&Settings::default(), true)
@@ -171,6 +215,9 @@ impl Theme {
     /// Monta o tema das configurações; `dark` é o tema efetivo (com
     /// "seguir o sistema" já resolvido).
     pub fn from_settings(s: &Settings, dark: bool) -> Theme {
+        if let Some(c) = contrast_colors() {
+            return Theme::high_contrast(c);
+        }
         let (top, bottom) = backdrop_colors(s, dark);
         let mid = mix(top, bottom, 0.5);
         // Tinta pelo brilho real do fundo: um fundo claro escolhido no tema
@@ -225,6 +272,7 @@ impl Theme {
             },
             on_accent,
             dark,
+            contrast: false,
         }
     }
 
@@ -357,7 +405,9 @@ impl Backdrop {
     /// Pinta o fundo em `px` (`fw`×`fh`, 0RGB).
     pub fn fill(&mut self, px: &mut [u32], fw: u32, fh: u32, th: &Theme, s: &Settings) {
         let a = &s.appearance;
-        let want_image = a.background == BackgroundKind::Image && self.load_wallpaper(&a.wallpaper);
+        let want_image = a.background == BackgroundKind::Image
+            && !th.contrast
+            && self.load_wallpaper(&a.wallpaper);
         let colors = [
             th.top.r,
             th.top.g,

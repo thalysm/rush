@@ -267,10 +267,170 @@
 
   // ------------------------------------------------ busca e retomada
 
+  // As linhas vêm prontas do navegador, com as regras da barra de endereço;
+  // aqui só se mostra e se escolhe.
+  var q = $('q');
+  var list = $('list');
+  var found = { text: '', items: [], offer: false };
+  var sel = -1;
+  var pasted = false;
+  var asked = 0;
+  var LINE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">';
+  var ART = {
+    search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>',
+    typed: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.500c5 5 5 12 0 17M12 3.500c-5 5-5 12 0 17"/>',
+    tab: '<rect x="4" y="5" width="16" height="14" rx="2.500"/><path d="M4 9.500h16"/>',
+    bookmark: '<path d="M12 4l2.500 5.200 5.500.8-4 3.900 1 5.600-5-2.700-5 2.700 1-5.600-4-3.900 5.500-.8z"/>',
+    history: '<circle cx="12" cy="12" r="8.500"/><path d="M12 7.500V12l3 2"/>'
+  };
+
+  function art(s) {
+    if (s.source === 'calc') return el('span', { class: 'eq', text: '=' });
+    var kind = { '@favoritos': 'bookmark', '@historico': 'history', '@abas': 'tab' }[s.url] || s.source;
+    var box = document.createElement('div');
+    box.innerHTML = LINE + (ART[kind] || ART.search) + '</svg>';
+    return box.firstChild;
+  }
+  function row(s, i) {
+    var below = { calc: s.note, scope: 'Digite ' + s.url + ' e um espaço', search: '', typed: '', remote: '' }[s.source];
+    if (below === undefined) below = s.shown;
+    var title = s.source === 'typed' || !s.title ? s.shown : s.title;
+    var tag = { tab: 'Ir para a aba', calc: 'Enter copia', scope: 'Tab' }[s.source];
+    var node = el('div', {
+      class: 'line', role: 'option', id: 'line' + i,
+      on: {
+        mousemove: function () { pick(i); },
+        click: function (e) {
+          if (e.target.closest('.x')) forget(i);
+          else go(i, e.ctrlKey);
+        }
+      }
+    }, [
+      art(s),
+      el('div', { class: 'what' }, [el('b', { text: title }), below && below !== title ? el('span', { text: below }) : null]),
+      tag && el('span', { class: 'tag', text: tag }),
+      s.source === 'history' && el('span', { class: 'x', text: '×', title: 'Remover do histórico' })
+    ]);
+    return node;
+  }
+  function draw() {
+    list.textContent = '';
+    found.items.forEach(function (s, i) { list.appendChild(row(s, i)); });
+    if (found.offer) {
+      var answer = function (yes) {
+        return function () { rushSettings.omniAsk(yes, q.value).then(got(q.value)); q.focus(); };
+      };
+      list.appendChild(el('div', { class: 'offer' }, [
+        el('span', { text: 'Mostrar sugestões do ' + prefs.engine + ' enquanto você digita?' }),
+        el('p', { text: 'O que for digitado aqui e na barra de endereço vai para o ' + prefs.engine + ', sem cookies.' }),
+        el('div', {}, [
+          el('button', { class: 'btn small primary', type: 'button', text: 'Ativar', on: { click: answer(true) } }),
+          el('button', { class: 'btn small', type: 'button', text: 'Agora não', on: { click: answer(false) } })
+        ])
+      ]));
+    }
+    list.hidden = !found.items.length && !found.offer;
+    q.setAttribute('aria-expanded', String(!list.hidden));
+    mark();
+  }
+  function mark() {
+    [].forEach.call(list.querySelectorAll('.line'), function (n, i) {
+      var on = i === Math.max(sel, 0);
+      n.classList.toggle('on', on);
+      n.setAttribute('aria-selected', String(on));
+    });
+    q.setAttribute('aria-activedescendant', list.hidden ? '' : 'line' + Math.max(sel, 0));
+  }
+  function pick(i) {
+    if (i === sel) return;
+    sel = i;
+    mark();
+  }
+  function close() {
+    asked++;
+    found = { text: '', items: [], offer: false };
+    sel = -1;
+    draw();
+  }
+  function got(text, keep) {
+    var n = ++asked;
+    return function (r) {
+      if (n !== asked || !r.ok || q.value !== text) return;
+      found = { text: text, items: r.value.items, offer: r.value.offer };
+      sel = keep === undefined ? -1 : Math.min(keep, found.items.length - 1);
+      draw();
+    };
+  }
+  function look() {
+    if (!q.value.trim()) {
+      pasted = false;
+      rushSettings.omni('', false);
+      return close();
+    }
+    rushSettings.omni(q.value, pasted).then(got(q.value));
+  }
+  function forget(i) {
+    rushSettings.omniForget(found.items[i].url, q.value).then(got(q.value, i));
+  }
+  function go(i, newTab) {
+    var s = found.items[i];
+    if (s.source === 'calc') {
+      return rushSettings.omniCopy(found.text).then(function (r) {
+        var tag = r.ok && list.querySelectorAll('.line')[i].querySelector('.tag');
+        if (tag) tag.textContent = 'Copiado';
+      });
+    }
+    if (s.source === 'scope') {
+      q.value = s.url + ' ';
+      q.focus();
+      return look();
+    }
+    rushSettings.omniGo(s, newTab);
+    if (newTab || s.source === 'tab') close();
+  }
+  q.addEventListener('paste', function () { pasted = true; });
+  q.addEventListener('input', look);
+  q.addEventListener('keydown', function (e) {
+    var n = found.items.length;
+    var back = e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey);
+    if (e.isComposing || !n) return;
+    if (e.key === 'Tab' && !back) {
+      var scopes = found.items.filter(function (s) { return s.source === 'scope'; });
+      var s = sel < 0 ? scopes.length === 1 && scopes[0] : found.items[sel];
+      if (s && s.source === 'scope') {
+        e.preventDefault();
+        return go(found.items.indexOf(s));
+      }
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      pick((Math.max(sel, 0) + (back ? n - 1 : 1)) % n);
+    } else if (e.key === 'Escape') {
+      close();
+    } else if (e.key === 'Delete' && e.shiftKey && sel >= 0 && found.items[sel].source === 'history') {
+      e.preventDefault();
+      forget(sel);
+    }
+  });
+  if (window.rushSettings) {
+    // As sugestões do buscador entram no fim: nada muda de lugar.
+    rushSettings.on('omni', function (d) {
+      if (list.hidden || d.text !== q.value.trim() || d.text !== found.text.trim()) return;
+      if (sel >= 0 && found.items[sel].source === 'remote') return;
+      found.items = found.items.filter(function (s) { return s.source !== 'remote'; }).concat(d.items);
+      draw();
+    });
+  }
+  document.addEventListener('mousedown', function (e) {
+    if (!list.hidden && !e.target.closest('.finder')) close();
+  });
+
   $('search').addEventListener('submit', function (e) {
     e.preventDefault();
-    var text = $('q').value.trim();
-    if (text) rushSettings.search(text);
+    var text = q.value;
+    if (!text.trim()) return;
+    if (found.items.length && found.text === text) go(Math.max(sel, 0));
+    else rushSettings.search(text);
   });
   $('resume').addEventListener('click', function () { rushSettings.resume(); });
 

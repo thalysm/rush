@@ -511,6 +511,8 @@ pub struct Inh {
     pub accent_color: Option<Color>,
     /// `color-scheme`, já casado com a preferência da pessoa: cores escuras.
     pub dark: bool,
+    /// `forced-color-adjust: none`: fora do alto contraste.
+    pub own_colors: bool,
     pub caret_color: Option<Color>,
     /// `quotes` (`None` = `auto`: aspas do idioma, “ ” e ‘ ’).
     pub quotes: Option<QuotePairs>,
@@ -889,6 +891,7 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
     match name {
         "accent-color" => inh!(accent_color),
         "color-scheme" => inh!(dark),
+        "forced-color-adjust" => inh!(own_colors),
         "caret-color" => inh!(caret_color),
         "quotes" => inh!(quotes),
         "list-style-image" => inh!(list_style_image),
@@ -1061,6 +1064,13 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             if dark || s.inh.is_some() {
                 s.inh_mut().dark = dark;
             }
+            true
+        }
+        "forced-color-adjust" => {
+            if !matches!(&*kw, "auto" | "none" | "preserve-parent-color") {
+                return Some(false);
+            }
+            s.inh_mut().own_colors = kw != "auto";
             true
         }
         "accent-color" => {

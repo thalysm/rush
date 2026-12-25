@@ -278,11 +278,23 @@ impl App {
             self.mods = old;
             return;
         }
-        let find = self.find.typing() && self.find_press(&key, None);
-        if !find && !self.picker_key(&key) && !self.fill_key(&key) && !self.shot_key(&key) {
+        // O menu aberto fica com o teclado, como em `x_key`.
+        let menu = self.x.menu.is_some();
+        if menu && key == Key::Named(NamedKey::Escape) {
+            self.x.menu = None;
+            self.redraw();
+        }
+        let taken = (menu && (self.x.menu.is_none() || self.menu_key(&key)))
+            || (self.find.typing() && self.find_press(&key, None));
+        if !taken && !self.picker_key(&key) && !self.fill_key(&key) && !self.shot_key(&key) {
             let action = self.cfg.keymap.lookup(c);
             if let Some(a) = action.filter(|a| !self.offer_shortcut(*a)) {
                 self.run_action(a);
+            } else if self.ring_key(&key) {
+            } else if self.url_focus {
+                let text = key.to_text().filter(|_| !c.ctrl);
+                self.url_press(&key, text);
+                self.redraw();
             } else if let Some(k) = key_name(&key) {
                 let text = if k.chars().count() == 1 && !c.ctrl {
                     k.clone()
@@ -314,6 +326,9 @@ impl App {
             "janela {i}: popup={} compacta={} {:?}",
             self.popup, self.compact, self.bounds
         );
+        if self.url_focus {
+            self.dump_omnibox();
+        }
         for (k, t) in self.tabs.iter().enumerate() {
             let mark = if k == self.tabs.active_index() {
                 '*'

@@ -70,6 +70,10 @@ impl Renderer {
             let (selected, edit) = js.web().menu_state(&mut p.page, target);
             text = selected;
             ask.edit = edit;
+            ask.wrong = ask
+                .edit
+                .filter(|e| e.write)
+                .and_then(|_| js.web().spell_word(&mut p.page));
             ask.media = node.and_then(|n| js.web().menu_media(&mut p.page, n));
         }
         if let Some(m) = ask.media.as_mut().filter(|m| m.url.len() > MAX_URL) {
@@ -127,6 +131,10 @@ impl Renderer {
             MenuCmd::PasteClip(c) => return self.paste_clip(&c),
             MenuCmd::Media { node, op } => {
                 self.run_js(|js, page| js.web().media_command(page, NodeId(node), op));
+                return;
+            }
+            MenuCmd::Replace(t) => {
+                self.run_js(|js, page| js.web().spell_replace(page, &t));
                 return;
             }
             MenuCmd::Image { id, node, pixels } => return self.menu_image(id, node, pixels),

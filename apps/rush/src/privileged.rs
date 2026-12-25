@@ -202,6 +202,10 @@ pub fn meta_json(m: &Meta) -> Json {
         e.set("key", Json::str(*k));
         e.set("name", Json::str(*name));
         e.set("url", Json::str(*url));
+        let mut search = settings::Settings::default().search;
+        search.engine = (*k).to_string();
+        let suggest = crate::omnibox::remote::template(&search).is_some();
+        e.set("suggest", Json::Bool(suggest));
         engines.push(e);
     }
     o.set("engines", Json::Arr(engines));
@@ -282,6 +286,15 @@ pub fn state_message(s: &Settings, theme: &Theme, meta: &Meta) -> String {
 }
 
 /// Resposta a um pedido (`id`) da página.
+/// Aviso sem pedido para a página (`rushSettings.on(name, cb)`).
+pub fn event(name: &str, data: Json) -> String {
+    Json::obj()
+        .with("type", "event")
+        .with("name", name)
+        .with("data", data)
+        .to_compact()
+}
+
 pub fn reply(id: f64, result: Result<Json, String>) -> String {
     let mut o = Json::obj();
     o.set("type", Json::str("reply"));

@@ -13,6 +13,7 @@ use rush_ipc::InputEvent;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::Ime;
 
+use super::urledit::Step;
 use super::App;
 
 #[derive(Default)]
@@ -39,7 +40,10 @@ impl App {
                     self.ime.preedit = text;
                     if self.url_focus && !self.ime.preedit.is_empty() {
                         // O provisório entra no lugar da seleção.
-                        self.url_delete_selection();
+                        if self.url_sel_range().is_some() {
+                            self.url_note(Step::Type);
+                            self.url_delete_selection();
+                        }
                     }
                     if self.url_focus {
                         self.update_autocomplete(false);
@@ -119,15 +123,6 @@ impl App {
         }
     }
 
-    /// Insere na barra de endereço, no lugar da seleção.
-    pub(super) fn url_insert(&mut self, text: &str) {
-        self.url_delete_selection();
-        self.url_text.insert_str(self.url_cursor, text);
-        self.url_cursor += text.len();
-        self.url_anchor = self.url_cursor;
-        self.update_autocomplete(true);
-    }
-
     /// Diz ao sistema onde está o cursor de texto da interface, para a lista
     /// de candidatos abrir ao lado.
     fn place_ime(&mut self) {
@@ -140,8 +135,8 @@ impl App {
             let w = self
                 .fonts
                 .advance(&self.url_text[..self.url_cursor], &f)
-                .min(g.url.w - 24.0);
-            Rect::new(g.url.x + 12.0 + w, g.url.y, 2.0, g.url.h)
+                .min(g.url.w - self.url_lead() - 12.0);
+            Rect::new(g.url.x + self.url_lead() + w, g.url.y, 2.0, g.url.h)
         } else {
             self.find_bar_rect().unwrap_or(g.url)
         };

@@ -13,6 +13,7 @@ mod container;
 mod cursor;
 mod ext;
 pub mod fields;
+mod forced;
 pub mod hidden;
 use rush_dom::fx;
 pub mod hit;
@@ -2365,6 +2366,7 @@ impl<'a> Cascade<'a> {
         }
         // Até a cor ser lida, `currentcolor` é a que veio do pai.
         rush_css::set_current(s.color);
+        let contrast = rush_css::forced_colors().is_some();
         for pass in 0..3 {
             for (at, (origin, layer, _, _, d)) in matched.iter().enumerate() {
                 // `font` define o tamanho na primeira volta e o peso, a
@@ -2375,7 +2377,9 @@ impl<'a> Cascade<'a> {
                 let group = match &*d.name {
                     // `direction` decide o lado das propriedades lógicas.
                     // `color-scheme`, as cores de sistema.
-                    "font-size" | "font" | "direction" | "color-scheme" => 0,
+                    "font-size" | "font" | "direction" | "color-scheme" | "forced-color-adjust" => {
+                        0
+                    }
                     // A cor vem antes de quem usa `currentcolor`.
                     "font-family" | "font-weight" | "font-style" | "line-height" | "color" => 1,
                     _ => 2,
@@ -2416,6 +2420,19 @@ impl<'a> Cascade<'a> {
                         .and_then(|_| matched[..at].iter().rev().find(back))
                         .filter(|m| !has_var(&m.4.value))
                         .map_or(&d.value, |m| &m.4.value)
+                };
+                let swapped;
+                let vals = if contrast && *origin >= HINTS && !s.inh().own_colors {
+                    match forced::swap(&d.name, vals) {
+                        forced::Swap::Keep => vals,
+                        forced::Swap::Skip => continue,
+                        forced::Swap::New(v) => {
+                            swapped = v;
+                            &swapped
+                        }
+                    }
+                } else {
+                    vals
                 };
                 let size = s.font_size;
                 if !anim::apply(s, &d.name, vals, parent_style) {
@@ -4707,8 +4724,9 @@ mod tests {
             });
         }
         let mut seen = 0;
-        for block in bare.split('{').skip(1) {
-            let body = block.split('}').next().unwrap_or("");
+        // O miolo de cada regra, também das que estão dentro de um `@media`.
+        for block in bare.split('}') {
+            let body = block.rsplit_once('{').map_or("", |b| b.1);
             for (name, value) in body.split(';').filter_map(|d| d.split_once(':')) {
                 let value = value.replace("!important", "");
                 assert!(

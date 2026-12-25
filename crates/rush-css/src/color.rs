@@ -228,6 +228,12 @@ pub fn set_current(c: Color) {
     CURRENT.with(|x| x.set(c));
 }
 
+/// `Canvas`, `LinkText`... (e os nomes antigos) e não uma cor de nome fixo.
+pub fn is_system_color(name: &str) -> bool {
+    let is = |n: &str| n.eq_ignore_ascii_case(name);
+    SYSTEM.iter().any(|(n, ..)| is(n)) || OLD_SYSTEM.iter().any(|(n, _)| is(n))
+}
+
 pub fn named_color(name: &str) -> Option<Color> {
     // Nenhum nome passa disto: palavra maior não é cor (e a maioria das
     // palavras que chegam aqui não é).
@@ -251,6 +257,9 @@ pub fn named_color(name: &str) -> Option<Color> {
     let old = OLD_SYSTEM.iter().find(|(n, _)| *n == low);
     let low = old.map_or(low, |o| o.1);
     let (_, light, dark) = SYSTEM.iter().find(|(n, ..)| *n == low)?;
+    if let Some(c) = crate::forced::forced_colors() {
+        return Some(Color::hex(crate::forced::system(&c, low)));
+    }
     Some(Color::hex(if DARK.with(|d| d.get()) {
         *dark
     } else {

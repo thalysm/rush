@@ -63,6 +63,7 @@ mod restore;
 mod scripts;
 mod select;
 mod sheets;
+mod spell;
 mod state;
 mod style_decl;
 pub mod subtle;

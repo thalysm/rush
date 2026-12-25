@@ -41,6 +41,8 @@ pub fn may_send(req: &Request) -> bool {
     }
     match req.op.as_str() {
         "hello" | "search" | "resume" => true,
+        // O campo de busca: ver `app/suggest.rs`.
+        "omni" | "omniGo" | "omniCopy" | "omniForget" | "omniAsk" => true,
         "set" => req.str("key").is_some_and(|k| k.starts_with("newtab.")),
         "call" => req.str("method").is_some_and(|m| m.starts_with("newtab.")),
         _ => false,
@@ -488,7 +490,7 @@ fn prefs(s: &Settings) -> Json {
         .with("shortcuts", Json::Bool(s.newtab.shortcuts))
         .with("resume", Json::Bool(s.newtab.resume))
         .with("engine", s.search_name())
-        .with("still", Json::Bool(s.appearance.reduced_motion))
+        .with("still", Json::Bool(s.still()))
 }
 
 /// Estado que a nova aba recebe: as opções dela e o tema.
@@ -521,7 +523,7 @@ fn render(s: &Settings, theme: &crate::theme::Theme, d: &Data) -> String {
         ("/*COLORS*/", colors(theme)),
         (
             "/*STILL*/",
-            if s.appearance.reduced_motion {
+            if s.still() {
                 "still".into()
             } else {
                 String::new()
@@ -741,7 +743,9 @@ mod tests {
         assert!(ok(r#"{"op":"hello"}"#));
         assert!(ok(r#"{"op":"call","method":"newtab.remove"}"#));
         assert!(ok(r#"{"op":"set","key":"newtab.shortcuts"}"#));
+        assert!(ok(r#"{"op":"omni","text":"a"}"#));
         for t in [
+            r#"{"op":"set","key":"search.suggest"}"#,
             r#"{"op":"set","key":"privacy.send_gpc"}"#,
             r#"{"op":"call","method":"history.query"}"#,
             r#"{"op":"permissions"}"#,

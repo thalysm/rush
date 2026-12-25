@@ -29,7 +29,8 @@ pub use live::{Anchor, Live, LiveStats, Update};
 pub use sprites::{fetch_sprites, SpriteRequest};
 
 pub use rush_css::{
-    prefers_dark, prefers_reduced_motion, set_prefers_dark, set_prefers_reduced_motion, FontDisplay,
+    forced_colors, prefers_dark, prefers_reduced_motion, set_forced_colors, set_prefers_dark,
+    set_prefers_reduced_motion, FontDisplay,
 };
 pub use rush_dom::{Change, Document};
 pub use rush_font::FaceDescriptor;

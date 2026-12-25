@@ -12,6 +12,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     FocusAddress,
+    NextArea,
+    PrevArea,
     NewTab,
     ReopenTab,
     CloseTab,
@@ -58,7 +60,19 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         Action::FocusAddress,
         "focus_address",
         "Ir para a barra de endereço",
-        &["Ctrl+L", "F6"],
+        &["Ctrl+L"],
+    ),
+    (
+        Action::NextArea,
+        "next_area",
+        "Próxima área da janela",
+        &["F6"],
+    ),
+    (
+        Action::PrevArea,
+        "prev_area",
+        "Área anterior da janela",
+        &["Shift+F6"],
     ),
     (Action::NewTab, "new_tab", "Nova aba", &["Ctrl+T"]),
     (

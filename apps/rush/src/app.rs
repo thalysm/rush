@@ -44,6 +44,7 @@ mod field;
 mod fill;
 mod findbar;
 mod finder;
+mod focus;
 mod forms;
 mod frames;
 mod fsnote;
@@ -63,8 +64,10 @@ mod script;
 mod sheet;
 mod shot;
 mod sidebar;
+mod suggest;
 mod tips;
 mod urlbar;
+mod urledit;
 mod wheel;
 mod windows;
 mod zoom;
@@ -127,6 +130,10 @@ pub enum UserEvent {
     FocusHost(u64),
     /// Resultado de uma thread da captura de tela.
     Shot(winit::window::WindowId, shot::ShotDone),
+    /// O buscador respondeu com sugestões.
+    Suggest(winit::window::WindowId, suggest::Answer),
+    /// Sugestões do corretor para o menu número tal.
+    Spelling(winit::window::WindowId, u32, Vec<String>),
     /// Outro processo do Rush (ou a barra de tarefas) pediu algo a este.
     Remote(crate::launch::Launch, crate::launch::Ack),
     /// Arrastaram algo de outro programa sobre a janela.
@@ -389,6 +396,8 @@ pub struct App {
     url_cursor: usize,
     url_anchor: usize,
     url_drag: bool,
+    url_ed: urledit::Edit,
+    sug: suggest::Waiting,
     /// HUD animada: ícones, abas e modo compacto (custo zero quando parada).
     ui_anim: hud::Hud,
     omni: urlbar::Omni,
@@ -492,6 +501,8 @@ impl App {
             url_cursor: 0,
             url_anchor: 0,
             url_drag: false,
+            url_ed: urledit::Edit::default(),
+            sug: suggest::Waiting::default(),
             ui_anim: hud::Hud::new(),
             omni: urlbar::Omni::default(),
             ime: ime::ImeState::default(),
@@ -575,7 +586,7 @@ impl App {
     /// A barra lateral flutuante está à mostra: pelo mouse na borda ou
     /// porque o campo de endereço (que mora nela) está em uso.
     fn peeking(&self) -> bool {
-        self.compact && (self.peek || self.url_focus)
+        self.compact && (self.peek || self.url_focus || self.x.ring.is_some())
     }
 
     /// Entra ou sai da tela cheia da janela.
@@ -1706,7 +1717,7 @@ impl App {
             }),
             ToBrowser::Reload => self.reload_tab(id),
             // Conferidos no `Host`, que os entrega com a origem da trava.
-            ToBrowser::Fill(_) | ToBrowser::NavigatePost { .. } => {}
+            ToBrowser::Fill(_) | ToBrowser::NavigatePost { .. } | ToBrowser::Spell(_) => {}
             ToBrowser::Stats(s) => {
                 if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
                     c.stats = s;
@@ -1899,6 +1910,8 @@ impl App {
 
     fn focus_url(&mut self) {
         self.url_focus = true;
+        self.x.ring = None;
+        self.url_ed.start();
         self.x.menu = None;
         let url = (!self.tabs.is_empty()).then(|| self.tabs.active().url());
         // Aba nova, com qualquer das páginas: nada a apagar antes de digitar.
@@ -1947,8 +1960,8 @@ impl App {
     fn url_index_at_x(&self, x: f32) -> usize {
         let g = self.geom();
         let f = g.m.font(13.0);
-        let pad = 12.0;
-        let inner = g.url.w - 2.0 * pad;
+        let pad = self.url_lead();
+        let inner = g.url.w - pad - 12.0;
         let before = self.fonts.advance(&self.url_text[..self.url_cursor], &f);
         let shift = (before - inner + 2.0).max(0.0);
         let rel = x - (g.url.x + pad - shift);
@@ -1981,120 +1994,6 @@ impl App {
             return;
         }
         crate::history::lock().record(url, title);
-    }
-
-    fn url_key(&mut self, ev: &KeyEvent) -> bool {
-        let ctrl = self.mods.control_key() || self.mods.super_key();
-        let shift = self.mods.shift_key();
-        // `Some(true)`: entrou texto; `Some(false)`: só saiu.
-        let mut changed: Option<bool> = None;
-        match &ev.logical_key {
-            Key::Named(NamedKey::Enter) => {
-                // Alt+Enter abre numa aba nova, como nos outros navegadores.
-                self.url_go(self.omni.sel, self.mods.alt_key());
-            }
-            Key::Named(NamedKey::Escape) => {
-                self.blur_url();
-                return false;
-            }
-            Key::Named(NamedKey::ArrowDown) => {
-                self.omni_move(true);
-            }
-            Key::Named(NamedKey::ArrowUp) => {
-                self.omni_move(false);
-            }
-            Key::Named(NamedKey::Backspace) => {
-                if !self.url_delete_selection() {
-                    if let Some((i, _)) =
-                        self.url_text[..self.url_cursor].char_indices().next_back()
-                    {
-                        self.url_text.replace_range(i..self.url_cursor, "");
-                        self.url_cursor = i;
-                        self.url_anchor = i;
-                    }
-                }
-                changed = Some(false);
-            }
-            Key::Named(NamedKey::Delete) => {
-                if !self.url_delete_selection() {
-                    if let Some(ch) = self.url_text[self.url_cursor..].chars().next() {
-                        let end = self.url_cursor + ch.len_utf8();
-                        self.url_text.replace_range(self.url_cursor..end, "");
-                    }
-                }
-                changed = Some(false);
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if shift {
-                    if let Some((i, _)) =
-                        self.url_text[..self.url_cursor].char_indices().next_back()
-                    {
-                        self.url_cursor = i;
-                    }
-                } else if let Some((a, _)) = self.url_sel_range() {
-                    self.url_cursor = a;
-                    self.url_anchor = a;
-                } else if let Some((i, _)) =
-                    self.url_text[..self.url_cursor].char_indices().next_back()
-                {
-                    self.url_cursor = i;
-                    self.url_anchor = i;
-                }
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if shift {
-                    if let Some(ch) = self.url_text[self.url_cursor..].chars().next() {
-                        self.url_cursor += ch.len_utf8();
-                    }
-                } else if let Some((_, b)) = self.url_sel_range() {
-                    self.url_cursor = b;
-                    self.url_anchor = b;
-                } else if let Some(ch) = self.url_text[self.url_cursor..].chars().next() {
-                    self.url_cursor += ch.len_utf8();
-                    self.url_anchor = self.url_cursor;
-                }
-            }
-            Key::Named(NamedKey::Home) => {
-                self.url_cursor = 0;
-                if !shift {
-                    self.url_anchor = 0;
-                }
-            }
-            Key::Named(NamedKey::End) => {
-                self.url_cursor = self.url_text.len();
-                if !shift {
-                    self.url_anchor = self.url_cursor;
-                }
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
-                self.url_anchor = 0;
-                self.url_cursor = self.url_text.len();
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => {
-                self.url_copy(false);
-                return false;
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => self.url_copy(true),
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => self.url_paste(),
-            _ => {
-                let Some(text) = ev.text.as_ref().filter(|_| !ctrl) else {
-                    return false;
-                };
-                let insert: String = text.chars().filter(|c| !c.is_control()).collect();
-                if insert.is_empty() {
-                    return false;
-                }
-                self.url_delete_selection();
-                self.url_text.insert_str(self.url_cursor, &insert);
-                self.url_cursor += insert.len();
-                self.url_anchor = self.url_cursor;
-                changed = Some(true);
-            }
-        }
-        if let Some(typing) = changed {
-            self.update_autocomplete(typing);
-        }
-        true
     }
 
     // ------------------------------------------------------------- input
@@ -2193,18 +2092,11 @@ impl App {
             return;
         }
         if self.url_drag && self.url_focus {
-            self.url_cursor = self.url_index_at_x(x);
-            self.redraw();
-            return;
+            return self.url_drag_to(x);
         }
         if let Some(ac_r) = self.autocomplete_rect() {
             if ac_r.contains(x, y) {
-                let sel = self.omni_row_at(y, ac_r);
-                if sel != self.omni.sel {
-                    self.omni.sel = sel;
-                    self.redraw();
-                }
-                return;
+                return self.omni_hover(x, y, ac_r);
             }
         }
         if self.bar_move(x) {
@@ -2280,6 +2172,7 @@ impl App {
 
     fn on_click(&mut self, button: MouseButton) {
         let (x, y) = self.mouse;
+        self.x.ring = None;
         if self.stop_autoscroll() {
             return;
         }
@@ -2299,10 +2192,7 @@ impl App {
         if button == MouseButton::Left {
             if let Some(ac_r) = self.autocomplete_rect() {
                 if ac_r.contains(x, y) {
-                    if let Some(i) = self.omni_row_at(y, ac_r) {
-                        self.url_go(Some(i), self.mods.control_key());
-                    }
-                    return;
+                    return self.omni_click(x, y, ac_r);
                 }
             }
             if self.find_click(x, y) {
@@ -2418,17 +2308,7 @@ impl App {
                 self.peek = false;
                 self.redraw();
             }
-            Hit::Url => {
-                if !self.url_focus {
-                    self.focus_url();
-                } else {
-                    let idx = self.url_index_at_x(x);
-                    self.url_cursor = idx;
-                    self.url_anchor = idx;
-                    self.url_drag = true;
-                    self.redraw();
-                }
-            }
+            Hit::Url => self.url_press_mouse(x, self.mods.shift_key()),
             Hit::Tab(i) => {
                 self.tabs.activate(i);
                 self.after_switch();
@@ -2542,6 +2422,9 @@ impl App {
         if self.shortcut_key(&ev) {
             return;
         }
+        if self.ring_key(&ev.logical_key) {
+            return;
+        }
         // Painel das ferramentas de desenvolvedor em foco: o teclado é dele.
         if self.devtools_key(&ev) {
             return;
@@ -2602,7 +2485,7 @@ impl App {
         }
 
         if self.url_focus {
-            if self.url_key(&ev) {
+            if self.url_press(&ev.logical_key, ev.text.as_deref()) {
                 self.redraw();
             }
             return;
@@ -2867,6 +2750,7 @@ impl App {
                     p.rrect(panel, 12.0, bg);
                 }
                 self.paint_sidebar(&mut p, &sg);
+                self.paint_ring(&mut p, &sg);
             }
         }
         if region.is_none() {
@@ -3099,9 +2983,10 @@ impl App {
         };
         p.rrect(url, 10.0, field);
         let f = m.font(13.0);
-        let pad = 12.0;
-        let inner = url.w - 2.0 * pad;
+        let pad = self.url_lead();
+        let inner = url.w - pad - 12.0;
         if self.url_focus {
+            self.paint_scope(p, url);
             let before = p.measure(&self.url_text[..self.url_cursor], f);
             let shift = (before - inner + 2.0).max(0.0);
             let phys = Rect::new(
@@ -3133,13 +3018,8 @@ impl App {
             }
             p.c.reset_clip();
             if self.url_text.is_empty() && self.ime.preedit.is_empty() {
-                p.text_in(
-                    url,
-                    url.x + pad,
-                    "Pesquise ou digite um endereço",
-                    f,
-                    th.dim,
-                );
+                let hint = p.ellipsize(&self.url_hint(), f, inner);
+                p.text_in(url, url.x + pad, &hint, f, th.dim);
             }
         } else if let Some(t) = tab {
             let page = crate::reader::original(t.url());
@@ -3344,6 +3224,8 @@ impl App {
             self.fs_note_deadline(),
             self.tip_deadline(),
             self.shot_deadline(),
+            self.suggest_deadline(),
+            self.spelling_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
             self.side_deadline(),
@@ -3405,6 +3287,8 @@ impl App {
             UserEvent::SavePage { tab, nav, path } => self.save_page_to(tab, nav, path),
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
             UserEvent::Shot(_, d) => self.on_shot_done(d),
+            UserEvent::Suggest(_, a) => self.on_suggest(a),
+            UserEvent::Spelling(_, n, list) => self.on_spelling(n, list),
             // Do conjunto das janelas, não de uma.
             UserEvent::Remote(..) | UserEvent::Script(_) => {}
         }
@@ -3483,6 +3367,7 @@ impl App {
                 if let Some(h) = self.win.as_ref().and_then(|w| window_hwnd(&w.window)) {
                     crate::passwords::note_window(h);
                 }
+                self.on_system_theme();
             }
             WindowEvent::Focused(false) => {
                 if self.page_dragging() {

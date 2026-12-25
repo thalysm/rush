@@ -418,11 +418,24 @@ fn media_feature(name: &str, tests: Tests, env: &MediaEnv) -> Tri {
             let now = if on { "reduce" } else { "no-preference" };
             words(tests, &["reduce", "no-preference"], &[now], on)
         }
-        "prefers-contrast" => none(&["no-preference", "more", "less", "custom"]),
+        "prefers-contrast" => {
+            let now = crate::forced_colors().map(|c| crate::forced::preference(&c));
+            let all = ["no-preference", "more", "less", "custom"];
+            words(
+                tests,
+                &all,
+                &[now.unwrap_or("no-preference")],
+                now.is_some(),
+            )
+        }
         "prefers-reduced-transparency" | "prefers-reduced-data" => {
             none(&["no-preference", "reduce"])
         }
-        "forced-colors" => none(&["none", "active"]),
+        "forced-colors" => {
+            let on = crate::forced_colors().is_some();
+            let now = if on { "active" } else { "none" };
+            words(tests, &["none", "active"], &[now], on)
+        }
         "inverted-colors" => none(&["none", "inverted"]),
         "hover" | "any-hover" => {
             let now = if touch || print { "none" } else { "hover" };
