@@ -278,11 +278,12 @@ impl Renderer {
         let Some((w, at)) = self.wheels.untold.take() else {
             return;
         };
+        let now = self.now();
         let Some(p) = self.page.as_mut() else { return };
         let latched = self.wheels.free.as_ref().and_then(|f| f.target);
         let target = latched
             .filter(|n| n.index() < p.page.doc.len() && p.page.doc.is_connected(*n))
-            .or_else(|| devtools::element_at(p, at.0, at.1));
+            .or_else(|| devtools::element_at(p, now, at.0, at.1));
         if let Some(f) = self.wheels.free.as_mut() {
             f.target = target;
         }

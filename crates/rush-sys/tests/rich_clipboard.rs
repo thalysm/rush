@@ -2,14 +2,13 @@
 //! `secret_clipboard.rs`: a área de transferência da pessoa não é tocada.
 #![cfg(windows)]
 
+mod comum;
+
 use rush_sys::clip::{dib_rgba, ClipImage};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::System::StationsAndDesktops::{
-    CreateWindowStationW, SetProcessWindowStation,
-};
 
 const LIMITS: (usize, usize) = (4096, 4096);
 
@@ -35,14 +34,7 @@ fn put(all: &[(Option<u32>, &[u8])]) {
 
 #[test]
 fn reads_what_other_programs_copy() {
-    // SAFETY: estação anônima nova, sem atributos; vale até o fim do
-    // processo de teste.
-    let ok = unsafe {
-        let st = CreateWindowStationW(std::ptr::null(), 0, 0x37F, std::ptr::null());
-        !st.is_null() && SetProcessWindowStation(st) != 0
-    };
-    if !ok {
-        eprintln!("sem permissão para criar a estação de janelas: teste pulado");
+    if !comum::own_station() {
         return;
     }
     assert!(!rush_sys::clipboard_offers());

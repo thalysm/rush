@@ -13,7 +13,6 @@ use rush_css::math::{
 use rush_css::{Declaration, PropertyRule, PseudoElement, StyleRule, Stylesheet, Value as Css};
 use rush_dom::{NodeData, NodeId};
 use rush_gfx::Color;
-use rush_style::anim::{AnimValue, Prop};
 
 use crate::computed::{color, num, px, value_of};
 use crate::state::State;
@@ -55,7 +54,8 @@ fn ensure_index(s: &mut State) {
     let all = std::iter::once((UA, ua_sheet()))
         .chain(s.sheets.iter().enumerate().map(|(i, s)| (i as u32, s)));
     for (si, sheet) in all {
-        for (ri, r) in sheet.rules.iter().enumerate() {
+        let rules = sheet.rules.iter().enumerate();
+        for (ri, r) in rules.filter(|(_, r)| !r.starting) {
             let at = (si, ri as u32);
             for d in &r.declarations {
                 match by_name.get_mut(&d.name) {
@@ -260,13 +260,21 @@ fn registered(s: &State, name: &str) -> Option<PropertyRule> {
     all.rfind(|p| &*p.name == name).cloned()
 }
 
+/// `v`, já sem `var()`, como valor da propriedade personalizada `name` em
+/// `t`; `None` se não segue a sintaxe dela.
+pub(crate) fn typed(s: &mut State, t: Target, name: &str, v: Vec<Css>) -> Option<Vec<Css>> {
+    let Some(syntax) = registered(s, name).and_then(|r| r.syntax) else {
+        return Some(v);
+    };
+    let u = crate::computed::units(s, t, "font-size");
+    syntax.compute(v, &mut |n, k| u.px(n, k))
+}
+
 /// O valor que uma animação dá agora a `name`.
 fn shown(s: &State, t: Target, name: &str) -> Option<Vec<Css>> {
-    let now = s.animated.get(&t.id).filter(|_| t.pseudo.is_none())?;
-    now.values.iter().find_map(|(p, _, v)| match (p, v) {
-        (Prop::Var(id), AnimValue::Tokens(Some(v))) if *id.name() == *name => Some(v.to_vec()),
-        _ => None,
-    })
+    let now = s.animated_vars.get(&crate::anims::key(t)?)?;
+    let own = now.iter().find(|(id, _)| *id.name() == *name);
+    own.map(|(_, v)| v.to_vec())
 }
 
 /// Valor (ainda em componentes) da propriedade personalizada `name`.
@@ -285,11 +293,10 @@ fn custom(s: &mut State, t: Target, name: &str, depth: u8, room: &mut usize) -> 
                 [k] if k.is_ident("unset") => {}
                 _ => {
                     let v = substitute_in(s, c, &v, depth + 1, room);
-                    let Some(syntax) = rule.as_ref().and_then(|r| r.syntax.as_ref()) else {
+                    if rule.as_ref().map_or(true, |r| r.syntax.is_none()) {
                         return v;
-                    };
-                    let u = crate::computed::units(s, c, "font-size");
-                    let v = v.and_then(|v| syntax.compute(v, &mut |n, k| u.px(n, k)));
+                    }
+                    let v = v.and_then(|v| typed(s, c, name, v));
                     // O que não segue a sintaxe vale `unset`.
                     if v.is_some() {
                         return v;
@@ -304,7 +311,7 @@ fn custom(s: &mut State, t: Target, name: &str, depth: u8, room: &mut usize) -> 
 
 /// Troca os `var()`; `None` se um deles não tem valor (a declaração é
 /// inválida no cálculo).
-fn substitute(s: &mut State, t: Target, v: &[Css]) -> Option<Vec<Css>> {
+pub(crate) fn substitute(s: &mut State, t: Target, v: &[Css]) -> Option<Vec<Css>> {
     substitute_in(s, t, v, 0, &mut { SUBST_MAX })
 }
 
@@ -510,6 +517,9 @@ fn part(from: &str, name: &str, v: &[Css]) -> Option<Vec<Css>> {
                     x.ident().is_some() && !is_easing(x) && !one_of(x, "allow-discrete normal")
                 })
             }),
+            "transition-behavior" => per_item(v, "normal", |i| {
+                pick(i, |x| one_of(x, "allow-discrete normal"))
+            }),
             _ => return None,
         }),
         "animation" | "-webkit-animation" => {
@@ -525,6 +535,8 @@ fn part(from: &str, name: &str, v: &[Css]) -> Option<Vec<Css>> {
                 "animation-direction" => per_item(v, "normal", |i| pick(i, |x| one_of(x, DIR))),
                 "animation-fill-mode" => per_item(v, "none", |i| pick(i, |x| one_of(x, FILL))),
                 "animation-play-state" => per_item(v, "running", |i| pick(i, |x| one_of(x, PLAY))),
+                // O atalho a zera, mas não a traz.
+                "animation-composition" => vec![Css::Ident("replace".into())],
                 "animation-name" => per_item(v, "none", |i| {
                     pick(i, |x| {
                         matches!(x, Css::Ident(_) | Css::Str(_))
@@ -1099,6 +1111,7 @@ fn info(name: &str) -> (&'static str, bool) {
         }
         "transition-timing-function" | "animation-timing-function" => "ease",
         "animation-play-state" => "running",
+        "animation-composition" => "replace",
         "text-size-adjust" | "-webkit-text-size-adjust" => "auto",
         "-webkit-tap-highlight-color" => "rgba(0, 0, 0, 0.18)",
         "-webkit-box-orient" => "horizontal",
@@ -1591,9 +1604,15 @@ pub(crate) fn shorthand(s: &mut State, t: Target, name: &str) -> Option<String> 
             out.join(", ")
         }
         "transition" => {
-            let lists = ["property", "duration", "timing-function", "delay"]
-                .map(|k| layers(&get(&format!("transition-{k}"))));
-            timeline(&lists, &["", "0s", "ease", "0s"], &[1])
+            let lists = [
+                "property",
+                "duration",
+                "timing-function",
+                "delay",
+                "behavior",
+            ]
+            .map(|k| layers(&get(&format!("transition-{k}"))));
+            timeline(&lists, &["", "0s", "ease", "0s", "normal"], &[1])
         }
         "animation" => {
             let lists = [

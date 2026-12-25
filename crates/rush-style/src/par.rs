@@ -11,8 +11,8 @@ use std::sync::Arc;
 use rush_dom::{Document, NodeId};
 
 use crate::{
-    ancestor_bloom, element_bloom, Bloom, Cascade, ComputedStyle, Display, FxMap, HasMemo, Inherit,
-    RawVars, StyleMemo, Styles, Vars,
+    ancestor_bloom, element_bloom, Bloom, Cascade, ComputedStyle, FxMap, HasMemo, Inherit, RawVars,
+    StyleMemo, Styles, Vars,
 };
 
 /// Com menos que isto de trabalho, abrir threads custa mais do que ajuda.
@@ -291,7 +291,7 @@ impl Base<'_, '_> {
                 // Dentro de `display: none`: mesma entrada do pai.
                 if let (Some(at), true) = (
                     from_at,
-                    from_style.is_some_and(|s| s.display == Display::None),
+                    from_style.is_some_and(ComputedStyle::skips_children),
                 ) {
                     let style = self.entry(part, at);
                     let dirty = old != Some(&style);

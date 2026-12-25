@@ -27,11 +27,7 @@ pub struct Hidden {
 
 /// `id` está dentro de um elemento com `display: none`?
 pub fn is_hidden(doc: &Document, styles: &Styles, id: NodeId) -> bool {
-    let none = |p| {
-        styles
-            .get(p)
-            .is_some_and(|s: &ComputedStyle| s.display == Display::None)
-    };
+    let none = |p| styles.get(p).is_some_and(ComputedStyle::skips_children);
     parent_element(doc, id).is_some_and(none)
 }
 

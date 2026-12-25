@@ -35,10 +35,7 @@ impl Renderer {
 
     /// Pede o menu do que está em `(x, y)`: a página já pôde cancelar.
     pub(super) fn ask_menu(&mut self, x: f32, y: f32) {
-        let node = self
-            .page
-            .as_ref()
-            .and_then(|p| devtools::element_at(p, x, y));
+        let node = self.node_at(x, y);
         self.ask_menu_for(node, x, y);
     }
 

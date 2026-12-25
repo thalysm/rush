@@ -2192,7 +2192,7 @@ impl<'a> Lay<'a> {
             l.blend = s.blend;
             if s.will_animate || sticky {
                 // Camada do motor: achada pelo dono, nunca desfeita.
-                l.owner = node.0 + 1;
+                l.owner = self.public(node).0 + 1;
             }
             if let Some(f) = &s.filter {
                 l.filters = f.to_vec();
@@ -2662,6 +2662,15 @@ impl<'a> Lay<'a> {
             ..Force::default()
         };
         self.block_ex(node, x, y, cb_w, force)
+    }
+
+    /// Como quem pediu o layout conhece `node`: um pseudo-elemento só tem nó
+    /// na cópia do documento usada aqui.
+    fn public(&self, node: NodeId) -> NodeId {
+        if (node.0 as usize) < self.orig_nodes {
+            return node;
+        }
+        self.st.parts.get(&node).copied().unwrap_or(node)
     }
 
     /// O motor quer saber onde ficou a caixa de `node`?
@@ -3143,7 +3152,7 @@ impl<'a> Lay<'a> {
                 let (r, b) = (end[0].max(pad.right()), end[1].max(pad.bottom()));
                 self.links.push(LinkArea {
                     spill: true,
-                    ..LinkArea::of(node, Rect::new(bx, y, r - bx, b - y))
+                    ..LinkArea::of(self.public(node), Rect::new(bx, y, r - bx, b - y))
                 });
             }
         }
@@ -3286,7 +3295,7 @@ impl<'a> Lay<'a> {
         }
         // Caixa pedida pelo motor (hover, animações; ver `ComputedStyle::anchor`).
         if self.wants_box(node, s) {
-            self.links.push(LinkArea::of(node, rect));
+            self.links.push(LinkArea::of(self.public(node), rect));
         }
         // Deslocamentos visuais: `position: relative` e `translate`.
         let (mut dx, mut dy) = (0.0, 0.0);

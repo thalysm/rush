@@ -1050,9 +1050,9 @@ impl Page {
         all
     }
 
-    /// Chaves de imagens dos `nodes` ([`Live::image_nodes`]) que estão próximos da faixa vertical
-    /// `[y_min, y_max]` do documento (para LRU e re-decodificação), das mais
-    /// perto de `view` para as mais longe. `place` diz onde cada caixa
+    /// Chaves de imagens dos `nodes` ([`Live::image_nodes`]) que estão
+    /// próximos da faixa vertical `[y_min, y_max]` do documento (para LRU e
+    /// re-decodificação), das mais perto de `view` para as mais longe. `place` diz onde cada caixa
     /// aparece (um carrossel anda por transformação).
     pub fn viewport_image_keys(
         &self,
@@ -1117,8 +1117,7 @@ impl Page {
         anchors: &rush_dom::NodeMap<Anchor>,
         loader: &dyn ResourceLoader,
         exclude: &HashSet<String>,
-        y_min: f32,
-        y_max: f32,
+        (y_min, y_max): (f32, f32),
     ) -> Vec<ImageRequest> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();

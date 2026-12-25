@@ -21,6 +21,7 @@
 //!   [`WebRuntime::run_animation_frame`], [`WebRuntime::click`]...), e
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
 
+mod anim_text;
 mod anims;
 mod autofill;
 mod autofocus;
@@ -535,6 +536,14 @@ impl WebRuntime {
         }
     }
 
+    /// Para o relógio da página: daqui em diante ele só anda por
+    /// [`WebRuntime::advance_clock`]. É como os testes não dependem da carga
+    /// da máquina.
+    pub fn hold_clock(&mut self) {
+        let s = self.st_mut();
+        s.held_ms = Some(s.now() - s.skew_ms);
+    }
+
     /// Recolhe as respostas de rede já chegadas (viram tarefas).
     fn poll_network(&mut self) {
         let s = self.st_mut();
@@ -588,6 +597,10 @@ impl WebRuntime {
             }
             if with(|s| std::mem::take(&mut s.after_layout_pending)) {
                 dom::call_hook(rt, "afterLayout", &[]);
+            }
+            with(anims::alone);
+            if with(|s| std::mem::take(&mut s.moved_pending) && s.geo_watch) {
+                dom::call_hook(rt, "boxesMoved", &[]);
             }
             let timed = with(|s| {
                 let fresh = s.loader.take_timings();
@@ -701,6 +714,7 @@ impl WebRuntime {
     /// Um quadro: callbacks de `requestAnimationFrame` (e de ócio, se
     /// houver tempo). No máximo um a cada [`FRAME_MS`] do relógio da página.
     pub fn run_animation_frame(&mut self, page: &mut Page) {
+        anims::alone(self.st_mut());
         let s = self.st();
         let now = s.now();
         let moves = s.motion.wake(now).is_some_and(|t| t <= now);
@@ -716,9 +730,9 @@ impl WebRuntime {
                 motion::step(rt);
                 checkpoint(rt);
             }
-            let (cbs, now) = with(|s| {
+            let cbs = with(|s| {
                 s.stats.frames += 1;
-                (std::mem::take(&mut s.raf), s.now())
+                std::mem::take(&mut s.raf)
             });
             for (_, r) in cbs {
                 let f = rt.rooted(r);
@@ -781,6 +795,9 @@ impl WebRuntime {
         let frame = now.max(s.last_frame + s.frame_ms - 0.5);
         if !s.raf.is_empty() || !s.idle.is_empty() {
             t = Some(t.map_or(frame, |x| x.min(frame)));
+        }
+        if let Some(due) = s.anims.alone_due() {
+            t = Some(t.map_or(due, |x| x.min(due)));
         }
         if let Some(m) = s.motion.wake(frame) {
             t = Some(t.map_or(m, |x| x.min(m)));
@@ -850,6 +867,8 @@ impl WebRuntime {
         let epoch = page.doc.epoch();
         let s = self.st_mut();
         s.boxes = Some((epoch, boxes));
+        s.boxes_own = false;
+        s.anim_boxes = false;
         geom::set_box_scrolls(s, scrolls);
         s.sync_layout_sheets_gen = s.sheets_gen;
         s.after_layout_pending = true;
@@ -927,17 +946,43 @@ impl WebRuntime {
         imgs::take_again(self.st_mut())
     }
 
-    /// Valores animados neste quadro, para o `getComputedStyle`.
-    pub fn set_animated(&mut self, animated: rush_dom::NodeMap<rush_style::anim::Shown>) {
-        let vars: rush_style::registered::Animated = animated
-            .iter()
-            .filter_map(|(n, shown)| Some((*n, shown.vars()?)))
-            .collect();
-        let s = self.st_mut();
-        if *s.animated_vars != vars {
-            s.animated_vars = vars.into();
-        }
-        s.animated = animated;
+    /// Põe em dia a cópia que a página tem das animações do motor (`now`: a
+    /// linha do tempo dele). Antes de rodar scripts.
+    pub fn sync_tracks(&mut self, live: &mut rush_engine::live::Live, now: f64) {
+        anims::sync(self.st_mut(), live, now);
+    }
+
+    /// Leva ao motor o que o script fez com as animações. Depois de rodar.
+    /// `true`: algo mudou.
+    pub fn give_tracks(&mut self, live: &mut rush_engine::live::Live, now: f64) -> bool {
+        anims::give(self.st_mut(), live, now)
+    }
+
+    /// O embutidor soltou o motor (aba escondida): as animações seguem pelo
+    /// relógio da página até o próximo [`WebRuntime::sync_tracks`].
+    pub fn engine_gone(&mut self) {
+        anims::engine_gone(self.st_mut());
+    }
+
+    /// Há alguma animação em curso?
+    pub fn has_tracks(&self) -> bool {
+        !self.st().anims.tracks.is_empty()
+    }
+
+    /// As animações e transições do CSS em curso, para os eventos.
+    pub fn anim_effects(&self) -> Vec<rush_engine::live::Effect> {
+        anims::effects(self.st())
+    }
+
+    /// Quando a página tem de rodar por causa das animações que segura em
+    /// objetos, na linha do tempo do motor.
+    pub fn next_anim_due(&self) -> Option<f64> {
+        self.st().anims.next_due()
+    }
+
+    /// Há observadores de geometria: camadas em movimento os acordam.
+    pub fn watches_geometry(&self) -> bool {
+        self.st().geo_watch
     }
 
     /// Que eventos de animação a página ouve (`now`: a linha do tempo do
@@ -952,25 +997,6 @@ impl WebRuntime {
         s.tasks.extend(events.into_iter().map(Task::Anim));
     }
 
-    /// As animações e transições do CSS em curso, para o `getAnimations()`.
-    pub fn set_effects(&mut self, effects: Vec<rush_engine::live::Effect>, now: f64) {
-        anims::sync(self.st_mut(), effects, now);
-    }
-
-    /// Comandos da página para as animações do CSS (`pause()`, `finish()`...).
-    pub fn take_anim_commands(&mut self) -> Vec<(NodeId, u64, rush_engine::live::Control)> {
-        self.st_mut().anims.take_commands()
-    }
-
-    pub fn has_anim_commands(&self) -> bool {
-        self.st().anims.has_commands()
-    }
-
-    /// Fim da próxima animação que a página acompanha por objeto.
-    pub fn next_anim_end(&self) -> Option<f64> {
-        self.st().anims.next_end()
-    }
-
     /// As caixas do último [`WebRuntime::layout`] valem para o documento
     /// atual (o alvo dos cliques depende delas).
     pub fn boxes_current(&self, page: &Page) -> bool {
@@ -983,13 +1009,19 @@ impl WebRuntime {
     /// O embutidor aplicou as mudanças do documento sem mexer no layout
     /// (só opacidade, transformação, cores): as caixas que ele deu por
     /// [`WebRuntime::set_boxes`] seguem valendo para o documento atual.
-    pub fn boxes_unchanged(&mut self, page: &Page) {
+    /// `false`: a página trocou essas caixas pelas de um layout dela, e
+    /// precisa das do motor de novo.
+    pub fn boxes_unchanged(&mut self, page: &Page) -> bool {
         let epoch = page.doc.epoch();
         let s = self.st_mut();
+        if s.boxes_own {
+            return false;
+        }
         if let Some((e, _)) = s.boxes.as_mut() {
             *e = epoch;
         }
         edit::map_unchanged(s, epoch);
+        true
     }
 
     /// Algum script usou geometria (`getBoundingClientRect`, observadores):
@@ -1078,6 +1110,7 @@ impl WebRuntime {
         {
             let s = self.st_mut();
             s.boxes = Some((epoch, boxes));
+            s.boxes_own = true;
             let stuck = rush_layout::sticky::Stuck::new(&page.doc, &tree.sticky);
             s.stuck = std::cell::RefCell::new(stuck.into());
             s.spills = tree.spills.iter().copied().collect();
@@ -2449,7 +2482,7 @@ fn run_task(rt: &mut Runtime, task: Task) {
             }
         }
         Task::Anim(e) => anims::fire(rt, &e),
-        Task::AnimDone(id, finished) => anims::done(rt, id, finished),
+        Task::AnimDue(id) => anims::due(rt, id),
         Task::Frame(n) => with(|s| frames::open_now(s, n)),
         Task::Cues(n) => tracks::run(rt, n),
         Task::Pip => pip::run(rt),
@@ -2650,8 +2683,10 @@ pub(crate) fn hit_tests_in(
     rush_style::hit::hits_at(
         doc,
         styles,
-        &mut boxes.iter().map(|(&n, b)| (n, to_hit(n, b))),
-        &|n| boxes.get(&n).map(|b| to_hit(n, b)),
+        &mut boxes
+            .iter()
+            .map(|(&n, b)| (n, to_hit(n, &geom::placed(s, n, *b)))),
+        &|n| Some(to_hit(n, &geom::placed(s, n, *boxes.get(&n)?))),
         (x, y),
         s.scroll,
     )

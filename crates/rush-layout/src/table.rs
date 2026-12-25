@@ -655,7 +655,7 @@ impl<'a> Lay<'a> {
         }
         self.layer = layer;
         if self.wants_box(node, s) {
-            self.links.push(LinkArea::of(node, rect));
+            self.links.push(LinkArea::of(self.public(node), rect));
         }
     }
 

@@ -37,10 +37,6 @@
   }
   function emeQueue(f) { N.postTask(f); }
   function emeFire(t, e) { dispatch(t, e); }
-  function trusted(C, type, init) {
-    trustedFlag = true;
-    try { return new C(type, init); } finally { trustedFlag = false; }
-  }
 
   // Eventos.
   var MediaKeyMessageEvent = eventClass('MediaKeyMessageEvent', Event, { messageType: 'license-request', message: null });
