@@ -110,6 +110,11 @@ fn only_scripts_with_the_nonce_run() {
     assert_eq!(t.eval("ran.join()"), "inline,dentro.js");
     assert!(!t.asked("fora.js"));
     t.eval("p.click(); 0");
+    // O `nonce` é de todo elemento, não só de quem carrega código.
+    assert_eq!(
+        t.eval("p.nonce = 'z'; [p.nonce, p.getAttribute('nonce'), document.scripts[0].nonce, document.createElement('x-y').nonce === '', document.createElementNS('http://www.w3.org/2000/svg', 'g').nonce === ''].join()"),
+        "z,z,n,true,true"
+    );
     // Criado por script: a mesma regra.
     t.eval(
         "for (const [n, s] of [['', 'x.js'], ['n', 'y.js']]) { const e = document.createElement('script');\

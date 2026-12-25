@@ -63,10 +63,17 @@ const REFLECT: &[(&str, &[Entry])] = &[
             ("accessKey", "accesskey", Text),
             ("autofocus", "autofocus", Bool),
             ("inert", "inert", Bool),
+            ("nonce", "nonce", Text),
             ("inputMode", "inputmode", Enum(&[("none", "none"), ("text", "text"), ("tel", "tel"), ("url", "url"), ("email", "email"), ("numeric", "numeric"), ("decimal", "decimal"), ("search", "search")], Some(""), "")),
             ("enterKeyHint", "enterkeyhint", Enum(&[("enter", "enter"), ("done", "done"), ("go", "go"), ("next", "next"), ("previous", "previous"), ("search", "search"), ("send", "send")], Some(""), "")),
             ("popover", "popover", Enum(&[("", "auto"), ("auto", "auto"), ("hint", "hint"), ("manual", "manual")], None, "manual")),
             ("autocapitalize", "autocapitalize", Enum(&[("", ""), ("off", "none"), ("none", "none"), ("on", "sentences"), ("sentences", "sentences"), ("words", "words"), ("characters", "characters")], Some(""), "sentences")),
+        ],
+    ),
+    (
+        "SVGElement",
+        &[
+            ("nonce", "nonce", Text),
         ],
     ),
     (
@@ -261,7 +268,6 @@ const REFLECT: &[(&str, &[Entry])] = &[
             ("as", "as", Enum(&[("audio", "audio"), ("document", "document"), ("embed", "embed"), ("fetch", "fetch"), ("font", "font"), ("image", "image"), ("json", "json"), ("manifest", "manifest"), ("object", "object"), ("report", "report"), ("script", "script"), ("sharedworker", "sharedworker"), ("style", "style"), ("track", "track"), ("video", "video"), ("worker", "worker"), ("xslt", "xslt")], Some(""), "")),
             ("crossOrigin", "crossorigin", Enum(CORS, None, "anonymous")),
             ("integrity", "integrity", Text),
-            ("nonce", "nonce", Text),
             ("hreflang", "hreflang", Text),
             ("disabled", "disabled", Bool),
             ("fetchPriority", "fetchpriority", Enum(PRIORITY, Some("auto"), "auto")),
@@ -282,7 +288,6 @@ const REFLECT: &[(&str, &[Entry])] = &[
             ("noModule", "nomodule", Bool),
             ("crossOrigin", "crossorigin", Enum(CORS, None, "anonymous")),
             ("integrity", "integrity", Text),
-            ("nonce", "nonce", Text),
             ("charset", "charset", Text),
             ("referrerPolicy", "referrerpolicy", Enum(REFERRER, Some(""), "")),
             ("fetchPriority", "fetchpriority", Enum(PRIORITY, Some("auto"), "auto")),
@@ -293,7 +298,6 @@ const REFLECT: &[(&str, &[Entry])] = &[
     (
         "HTMLStyleElement",
         &[
-            ("nonce", "nonce", Text),
             ("media", "media", Text),
             ("type", "type", Text),
         ],
