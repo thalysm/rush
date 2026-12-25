@@ -35,25 +35,25 @@ Este documento registra o plano de execução para tornar o navegador Rush funci
 ## Fase 1 — Navegação Confiável (Fim do "Fica só no Loading")
 
 ### Tarefas
-1. **[apps/rush/src/host.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/host.rs)**: adicionar `nav_gen: AtomicU64` em `Shared` (incrementada em `Host::commit`); cancelar imediatamente pedidos `ToBrowser::Fetch` / `FetchStream` obsoletos e limpar `streams`/`sockets` da navegação anterior.
-2. **[apps/rush/src/renderer.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/renderer.rs)**: em `Renderer::commit`, descartar `self.page = None` imediatamente (parando `PageJs` antigo) e ignorar/cancelar respostas obsoletas do `IpcLoader` (`nav < self.nav`).
-3. **[apps/rush/src/webfonts.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/webfonts.rs)**: reduzir `FONT_BUDGET` de `2500 ms` para `350 ms` (fontes atrasadas entram via `Fetch::Late`).
-4. **[crates/rush-engine/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-engine/src/lib.rs)**: paralelizar `collect_stylesheets` com `std::thread::scope` (máximo 6 threads).
-5. **[apps/rush/src/app.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/app.rs)**: em `on_fetched`, chamar `self.sync_visibility()` antes de `h.commit(...)` quando `swap == true`, e resetar `self.page_valid = false` na aba ativa quando trocar de host.
-6. **[crates/rush-ipc/src/msg.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-ipc/src/msg.rs)** & **[apps/rush/src/app.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/app.rs)**: adicionar `ToRenderer::Stop` e `ToBrowser::HistoryPush(String)` (mantendo `ToBrowser::Url` como replace), conectar `Esc` / clique no reload durante `tab.loading` para parar carregamento, e empilhar `history.pushState` em `tab.history`.
-7. **[apps/rush/tests/isolation.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/tests/isolation.rs)**: adicionar teste de integração de navegação rápida `A -> B -> C -> Voltar` sem travar.
+1. **[apps/rush/src/host.rs](../apps/rush/src/host.rs)**: adicionar `nav_gen: AtomicU64` em `Shared` (incrementada em `Host::commit`); cancelar imediatamente pedidos `ToBrowser::Fetch` / `FetchStream` obsoletos e limpar `streams`/`sockets` da navegação anterior.
+2. **[apps/rush/src/renderer.rs](../apps/rush/src/renderer.rs)**: em `Renderer::commit`, descartar `self.page = None` imediatamente (parando `PageJs` antigo) e ignorar/cancelar respostas obsoletas do `IpcLoader` (`nav < self.nav`).
+3. **[apps/rush/src/webfonts.rs](../apps/rush/src/webfonts.rs)**: reduzir `FONT_BUDGET` de `2500 ms` para `350 ms` (fontes atrasadas entram via `Fetch::Late`).
+4. **[crates/rush-engine/src/lib.rs](../crates/rush-engine/src/lib.rs)**: paralelizar `collect_stylesheets` com `std::thread::scope` (máximo 6 threads).
+5. **[apps/rush/src/app.rs](../apps/rush/src/app.rs)**: em `on_fetched`, chamar `self.sync_visibility()` antes de `h.commit(...)` quando `swap == true`, e resetar `self.page_valid = false` na aba ativa quando trocar de host.
+6. **[crates/rush-ipc/src/msg.rs](../crates/rush-ipc/src/msg.rs)** & **[apps/rush/src/app.rs](../apps/rush/src/app.rs)**: adicionar `ToRenderer::Stop` e `ToBrowser::HistoryPush(String)` (mantendo `ToBrowser::Url` como replace), conectar `Esc` / clique no reload durante `tab.loading` para parar carregamento, e empilhar `history.pushState` em `tab.history`.
+7. **[apps/rush/tests/isolation.rs](../apps/rush/tests/isolation.rs)**: adicionar teste de integração de navegação rápida `A -> B -> C -> Voltar` sem travar.
 
 ---
 
 ## Fase 2 — Interação Completa com a Página (Foco, Teclado, Formulários e Mouse)
 
 ### Tarefas
-1. **[crates/rush-ipc/src/msg.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-ipc/src/msg.rs)**, **[apps/rush/src/convert.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/convert.rs)** & **[apps/rush/src/isolated.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/isolated.rs)**: expandir `InputEvent` com `MouseDown`, `MouseUp`, `Wheel { dx, dy, smooth }`, `KeyDown { key, code, text, mods, repeat }`, `KeyUp`, `Paste(String)`, `ClipboardReq(ClipboardOp)` e `ToBrowser::ClipboardWrite(String)`.
-2. **[crates/rush-webapi/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-webapi/src/lib.rs)** & **[crates/rush-webapi/src/dom.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-webapi/src/dom.rs)**:
+1. **[crates/rush-ipc/src/msg.rs](../crates/rush-ipc/src/msg.rs)**, **[apps/rush/src/convert.rs](../apps/rush/src/convert.rs)** & **[apps/rush/src/isolated.rs](../apps/rush/src/isolated.rs)**: expandir `InputEvent` com `MouseDown`, `MouseUp`, `Wheel { dx, dy, smooth }`, `KeyDown { key, code, text, mods, repeat }`, `KeyUp`, `Paste(String)`, `ClipboardReq(ClipboardOp)` e `ToBrowser::ClipboardWrite(String)`.
+2. **[crates/rush-webapi/src/lib.rs](../crates/rush-webapi/src/lib.rs)** & **[crates/rush-webapi/src/dom.rs](../crates/rush-webapi/src/dom.rs)**:
    - Atualizar `s.focused` no `mouse_down`, disparar `blur`/`focusout` e `focus`/`focusin`.
    - Edição de `<input>`/`<textarea>` com seleção `(sel_start, sel_end)`, inserção de texto, `Backspace`/`Delete`/`Arrow*`/`Home`/`End`, `Ctrl+A`/`C`/`V`/`X`, disparo de `input` compatível com React.
    - `Enter` -> `submit` em `<form>`; `Tab`/`Shift+Tab`; `checkbox`/`radio`; `<label>`; `<input type="range">`; `<select>`.
-3. **[apps/rush/src/app.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/app.rs)**, **[apps/rush/src/renderer.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/renderer.rs)** & **[crates/rush-layout/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-layout/src/lib.rs)**:
+3. **[apps/rush/src/app.rs](../apps/rush/src/app.rs)**, **[apps/rush/src/renderer.rs](../apps/rush/src/renderer.rs)** & **[crates/rush-layout/src/lib.rs](../crates/rush-layout/src/lib.rs)**:
    - Encaminhar `Pressed`/`Released`, `ev.text`, `dx`, clipboard nativo, arraste da barra de rolagem.
    - Bloquear rolagem padrão quando campo de texto estiver focado.
    - Renderizar `:focus`/`:focus-visible`/`:focus-within`, caret no campo focado e máscara `•` em `type="password"`.
@@ -63,33 +63,33 @@ Este documento registra o plano de execução para tornar o navegador Rush funci
 ## Fase 3 — Animações 60+ FPS, Hover Rápido e WAAPI
 
 ### Tarefas
-1. Coalescing de `InputEvent::MouseMove` e acumulação de `InputEvent::Wheel` por turno em [apps/rush/src/renderer.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/renderer.rs).
-2. Log granular de mutações DOM em [crates/rush-webapi/src/state.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-webapi/src/state.rs) (`StyleAttr`, `Attr`, `Subtree`, `Full` até 64 entradas) para `apply_dom_changes` usar `invalidate_attr`/`invalidate_subtree` (< 1 ms) e `rebuild_due()` de `16 ms` com interação recente (< 500 ms).
+1. Coalescing de `InputEvent::MouseMove` e acumulação de `InputEvent::Wheel` por turno em [apps/rush/src/renderer.rs](../apps/rush/src/renderer.rs).
+2. Log granular de mutações DOM em [crates/rush-webapi/src/state.rs](../crates/rush-webapi/src/state.rs) (`StyleAttr`, `Attr`, `Subtree`, `Full` até 64 entradas) para `apply_dom_changes` usar `invalidate_attr`/`invalidate_subtree` (< 1 ms) e `rebuild_due()` de `16 ms` com interação recente (< 500 ms).
 3. Compartilhar geometria (`boxes`) da `LayoutTree` do `Live` com `PageJs`/`WebRuntime` eliminando layout duplicado.
-4. Preparar `box-shadow` / `--tw-shadow*` no `HoverIndex` ([crates/rush-style/src/anim.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-style/src/anim.rs), [crates/rush-engine/src/live.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-engine/src/live.rs)) para patch sem relayout.
-5. Implementar WAAPI real via `requestAnimationFrame` em [crates/rush-webapi/src/prelude.js](file:///c:/Users/thaly/Documents/rush/crates/rush-webapi/src/prelude.js).
-6. Cachear degradê de fundo da janela em [apps/rush/src/app.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/app.rs) e paralelizar faixas de rasterização grande (`> 512×512`) em [crates/rush-paint/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-paint/src/lib.rs).
+4. Preparar `box-shadow` / `--tw-shadow*` no `HoverIndex` ([crates/rush-style/src/anim.rs](../crates/rush-style/src/anim.rs), [crates/rush-engine/src/live.rs](../crates/rush-engine/src/live.rs)) para patch sem relayout.
+5. Implementar WAAPI real via `requestAnimationFrame` em [crates/rush-webapi/src/prelude.js](../crates/rush-webapi/src/prelude.js).
+6. Cachear degradê de fundo da janela em [apps/rush/src/app.rs](../apps/rush/src/app.rs) e paralelizar faixas de rasterização grande (`> 512×512`) em [crates/rush-paint/src/lib.rs](../crates/rush-paint/src/lib.rs).
 
 ---
 
 ## Fase 4 — Gerenciamento Estrito de Memória
 
 ### Fase 4A (Imagens & Paint Cache)
-1. `decode_scaled` com resize bilinear rápido (`FilterType::Triangle`) em [crates/rush-image/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-image/src/lib.rs).
-2. Reduzir `MAX_LAYER_PX` para `4 << 20` e aplicar teto LRU de `16 MiB` em [crates/rush-paint/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-paint/src/lib.rs) e [crates/rush-paint/src/cache.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-paint/src/cache.rs).
+1. `decode_scaled` com resize bilinear rápido (`FilterType::Triangle`) em [crates/rush-image/src/lib.rs](../crates/rush-image/src/lib.rs).
+2. Reduzir `MAX_LAYER_PX` para `4 << 20` e aplicar teto LRU de `16 MiB` em [crates/rush-paint/src/lib.rs](../crates/rush-paint/src/lib.rs) e [crates/rush-paint/src/cache.rs](../crates/rush-paint/src/cache.rs).
 
 ### Fase 4B (LRU de Imagens, JS GC & Tab Discarding)
-1. `target_px` por caixa de layout (`256..=1024`), teto LRU de `48 MiB` em `Page::images`, eviction imediata ao ocultar aba (`Visibility(false)`) com re-decodificação ao reexibir, e lazy-loading por viewport em [crates/rush-engine/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-engine/src/lib.rs) e [apps/rush/src/renderer.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/renderer.rs).
+1. `target_px` por caixa de layout (`256..=1024`), teto LRU de `48 MiB` em `Page::images`, eviction imediata ao ocultar aba (`Visibility(false)`) com re-decodificação ao reexibir, e lazy-loading por viewport em [crates/rush-engine/src/lib.rs](../crates/rush-engine/src/lib.rs) e [apps/rush/src/renderer.rs](../apps/rush/src/renderer.rs).
 2. Descartar `String` de `script_cache` pós-compilação e rodar GC + `rush_sys::trim_memory()` em segundo plano/ociosidade.
-3. *Tab discarding* automático em [apps/rush/src/app.rs](file:///c:/Users/thaly/Documents/rush/apps/rush/src/app.rs) (tetos conforme a memória do computador; ver "Abas que dormem" no ADR 0005).
+3. *Tab discarding* automático em [apps/rush/src/app.rs](../apps/rush/src/app.rs) (tetos conforme a memória do computador; ver "Abas que dormem" no ADR 0005).
 
 ---
 
 ## Fase 5 — Compatibilidade Web Moderna
 
 ### Fase 5A (Grid & Shadow DOM)
-1. `justify-items`, `justify-self`, `place-items`/`place-self` (2 valores) e sobreposição explícita `grid-area` (`1/1`) em [crates/rush-style/src/apply.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-style/src/apply.rs) e [crates/rush-layout/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-layout/src/lib.rs).
-2. Renderização de `ShadowRoot` + `<slot>` com `<style>` com escopo em [crates/rush-style/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-style/src/lib.rs) e [crates/rush-layout/src/lib.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-layout/src/lib.rs).
+1. `justify-items`, `justify-self`, `place-items`/`place-self` (2 valores) e sobreposição explícita `grid-area` (`1/1`) em [crates/rush-style/src/apply.rs](../crates/rush-style/src/apply.rs) e [crates/rush-layout/src/lib.rs](../crates/rush-layout/src/lib.rs).
+2. Renderização de `ShadowRoot` + `<slot>` com `<style>` com escopo em [crates/rush-style/src/lib.rs](../crates/rush-style/src/lib.rs) e [crates/rush-layout/src/lib.rs](../crates/rush-layout/src/lib.rs).
 
 ### Fase 5B (Web APIs Complementares)
 1. `document.elementFromPoint` / `elementsFromPoint` usando `hit_test` real.
@@ -102,7 +102,7 @@ Este documento registra o plano de execução para tornar o navegador Rush funci
 
 1. Barra de endereços com seleção (`Ctrl+A`/`C`/`V`, duplo clique), histórico local em `%LOCALAPPDATA%\Rush\history.jsonl` com autocomplete e busca direta.
 2. Menu de contexto em links (*Abrir em nova aba*, *Copiar link*), `Ctrl+F`, zoom por aba (`Ctrl+Plus`/`Minus`/`0`), `Ctrl+Shift+T`, `Ctrl+1..9`.
-3. Favicons (`<link rel="icon">` em 16–32 px), downloads (`Content-Disposition: attachment` na pasta `Downloads`) e teto LRU de `256 MB` no cache de disco em [crates/rush-net/src/cache.rs](file:///c:/Users/thaly/Documents/rush/crates/rush-net/src/cache.rs).
+3. Favicons (`<link rel="icon">` em 16–32 px), downloads (`Content-Disposition: attachment` na pasta `Downloads`) e teto LRU de `256 MB` no cache de disco em [crates/rush-net/src/cache.rs](../crates/rush-net/src/cache.rs).
 
 
 ## Verificação Final (Workspace Completo)
