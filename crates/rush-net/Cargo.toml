@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 rush-engine.workspace = true
+rush-csp.workspace = true
 native-tls.workspace = true
 brotli-decompressor.workspace = true
 url.workspace = true

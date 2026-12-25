@@ -191,6 +191,7 @@ impl Session {
         };
         let at = res.as_ref().map_or(url, |r| r.url.as_str()).to_string();
         self.tree.reset(&at, &headers);
+        self.host.protect(&headers, String::new());
         self.host.set_fresh(fresh);
         if fresh {
             self.tree.load_fresh();

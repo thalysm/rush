@@ -73,6 +73,11 @@ pub fn unsafe_headers(req: &Request) -> Vec<String> {
 
 /// O pedido precisa de pré-voo?
 pub fn needs_preflight(req: &Request) -> bool {
+    // Os cabeçalhos de um `EventSource` são do navegador, não da página.
+    let own = |k: &String| matches!(k.as_str(), "accept" | "cache-control" | "last-event-id");
+    if req.destination == rush_engine::Destination::EventSource && req.method == "GET" {
+        return !unsafe_headers(req).iter().all(own);
+    }
     !simple_method(&req.method) || !unsafe_headers(req).is_empty()
 }
 
@@ -325,5 +330,17 @@ mod tests {
         );
         let names: Vec<&str> = f.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, vec!["content-type", "x-open"]);
+    }
+
+    #[test]
+    fn an_event_source_asks_without_a_preflight() {
+        let mut r = Request::get("https://b.test/s")
+            .with_header("Accept", "text/event-stream")
+            .with_header("Last-Event-ID", "7");
+        assert!(needs_preflight(&r));
+        r.destination = rush_engine::Destination::EventSource;
+        assert!(!needs_preflight(&r));
+        r.headers.push(("x-outro".into(), "1".into()));
+        assert!(needs_preflight(&r), "só os cabeçalhos dele");
     }
 }

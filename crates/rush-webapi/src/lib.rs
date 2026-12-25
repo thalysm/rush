@@ -29,6 +29,7 @@ mod cng;
 mod compose;
 mod computed;
 mod crypto;
+mod csp;
 mod ctxmenu;
 pub mod debugger;
 mod devtools;
@@ -340,8 +341,10 @@ impl WarmRuntime {
         page.doc.scripted = true;
         rush_css::set_scripting(true);
         let base = page.sheets.len();
+        let blocked = std::mem::take(&mut page.blocked);
         let page_encoding = page.encoding;
         let s = w.st_mut();
+        s.denied = blocked;
         debug_assert_eq!(s.doc.len(), 1, "o prelúdio criou nós no documento vazio");
         s.nodes.forget_document();
         s.sync_styles = None;
@@ -408,6 +411,9 @@ impl WebRuntime {
     fn exit(&mut self, page: &mut Page) {
         self.rt.debug_end_turn();
         let mut s = state::uninstall();
+        if s.policy.pending() && !s.tasks.iter().any(|t| matches!(t, Task::Violations)) {
+            s.tasks.push_back(Task::Violations);
+        }
         edit::publish(&mut s);
         typed::refresh(&mut s);
         sheets::ensure(&mut s);
@@ -444,7 +450,7 @@ impl WebRuntime {
         if !iframes.is_empty() {
             let base = s.base_url();
             for (n, html) in iframes {
-                let sub = Page::from_html(&base, &html, &*s.loader);
+                let sub = Page::from_srcdoc(&base, &html, &*s.loader);
                 page.frames.insert(
                     n,
                     rush_layout::FrameDoc {
@@ -2293,12 +2299,16 @@ fn setup(rt: &mut Runtime) {
     let n = rt.new_object();
     window::install(rt, n);
     frames::install(rt, n);
+    csp::install(rt, n);
     nodes::install(rt, n);
     sheets::install(rt, n);
     ranges::install(rt, n);
     edit::install(rt, n);
     modules::install_loader(rt);
     let wasm_ctx = wasm::install(rt);
+    if let Some(c) = &wasm_ctx {
+        wasm::guard(c, csp::may_wasm);
+    }
     with(|s| s.wasm = wasm_ctx);
 
     if let Err(e) = rt.install_extras_ready(EXTRAS_CODE) {
@@ -2364,6 +2374,7 @@ pub(crate) fn route_done(s: &mut State, d: net::Done) {
 
 fn run_task(rt: &mut Runtime, task: Task) {
     match task {
+        Task::Violations => csp::deliver(rt),
         Task::MediaCheck(id) => with(|s| mse::update_ready(s, id)),
         Task::Eme => eme::run_hook(rt),
         Task::Notify(f, n) => {
@@ -2492,7 +2503,15 @@ pub(crate) fn report_error(rt: &mut Runtime, e: &JsError) {
             s.stats.errors.push(msg);
         }
     });
-    dom::call_hook(rt, "errorEvent", &[e.value]);
+    // Um erro no próprio aviso (sem pilha para chamar a página, por exemplo)
+    // só vai para o console: avisar de novo não teria fim.
+    thread_local! {
+        static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !REPORTING.with(|r| r.replace(true)) {
+        dom::call_hook(rt, "errorEvent", &[e.value]);
+        REPORTING.with(|r| r.set(false));
+    }
 }
 
 fn set_mods(rt: &mut Runtime, init: Value, m: Modifiers) {

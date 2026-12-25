@@ -270,7 +270,7 @@ fn shown(s: &State, t: Target, name: &str) -> Option<Vec<Css>> {
 }
 
 /// Valor (ainda em componentes) da propriedade personalizada `name`.
-fn custom(s: &mut State, t: Target, name: &str, depth: u8) -> Option<Vec<Css>> {
+fn custom(s: &mut State, t: Target, name: &str, depth: u8, room: &mut usize) -> Option<Vec<Css>> {
     let rule = registered(s, name);
     let mut cur = Some(t);
     while let Some(c) = cur {
@@ -284,7 +284,7 @@ fn custom(s: &mut State, t: Target, name: &str, depth: u8) -> Option<Vec<Css>> {
                 [k] if k.is_ident("inherit") => up = true,
                 [k] if k.is_ident("unset") => {}
                 _ => {
-                    let v = substitute(s, c, &v, depth + 1);
+                    let v = substitute_in(s, c, &v, depth + 1, room);
                     let Some(syntax) = rule.as_ref().and_then(|r| r.syntax.as_ref()) else {
                         return v;
                     };
@@ -304,24 +304,39 @@ fn custom(s: &mut State, t: Target, name: &str, depth: u8) -> Option<Vec<Css>> {
 
 /// Troca os `var()`; `None` se um deles não tem valor (a declaração é
 /// inválida no cálculo).
-fn substitute(s: &mut State, t: Target, v: &[Css], depth: u8) -> Option<Vec<Css>> {
+fn substitute(s: &mut State, t: Target, v: &[Css]) -> Option<Vec<Css>> {
+    substitute_in(s, t, v, 0, &mut { SUBST_MAX })
+}
+
+/// Pedaços lidos numa troca, no máximo: variáveis que citam outras várias
+/// vezes se multiplicam a cada nível (o mesmo teto de `rush-style`).
+const SUBST_MAX: usize = 1 << 16;
+
+fn substitute_in(
+    s: &mut State,
+    t: Target,
+    v: &[Css],
+    depth: u8,
+    room: &mut usize,
+) -> Option<Vec<Css>> {
     if depth > 24 {
         return None;
     }
     let mut out = Vec::with_capacity(v.len());
     for x in v {
+        *room = room.checked_sub(1)?;
         match x {
             Css::Func(f, a) if f.eq_ignore_ascii_case("var") => {
                 let name = a.first()?.ident()?.to_string();
-                match custom(s, t, &name, depth) {
+                match custom(s, t, &name, depth, room) {
                     Some(v) => out.extend(v),
                     None => {
                         let i = a.iter().position(|x| *x == Css::Comma)?;
-                        out.extend(substitute(s, t, &a[i + 1..], depth + 1)?);
+                        out.extend(substitute_in(s, t, &a[i + 1..], depth + 1, room)?);
                     }
                 }
             }
-            Css::Func(f, a) => out.push(Css::Func(f.clone(), substitute(s, t, a, depth)?)),
+            Css::Func(f, a) => out.push(Css::Func(f.clone(), substitute_in(s, t, a, depth, room)?)),
             _ => out.push(x.clone()),
         }
     }
@@ -331,7 +346,7 @@ fn substitute(s: &mut State, t: Target, v: &[Css], depth: u8) -> Option<Vec<Css>
 /// Texto de uma propriedade personalizada: o da página, ou, na registrada,
 /// o do tipo dela.
 pub(crate) fn custom_text(s: &mut State, t: Target, name: &str) -> String {
-    let Some(v) = custom(s, t, name, 0) else {
+    let Some(v) = custom(s, t, name, 0, &mut { SUBST_MAX }) else {
         return String::new();
     };
     match registered(s, name).and_then(|r| r.syntax) {
@@ -1284,7 +1299,7 @@ pub(crate) fn longhand(s: &mut State, t: Target, name: &str, u: &Units) -> Strin
     let (_, inherited) = info(name);
     let names = sources(name);
     let found = winner(s, t, &names).and_then(|(from, v, _)| {
-        let v = substitute(s, t, &v, 0)?;
+        let v = substitute(s, t, &v)?;
         Some((from, v))
     });
     let from_parent = |s: &mut State| match t.parent(s) {

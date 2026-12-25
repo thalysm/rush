@@ -235,6 +235,8 @@ pub(super) struct Extras {
     /// "O Rush fechou sem avisar" (`rescue.rs`).
     pub offer_restore: bool,
     pub rescue_hover: Option<super::rescue::Act>,
+    /// Downloads pedidos pela página (`saves.rs`).
+    pub saves: super::saves::Saves,
     /// Roda e botões laterais do mouse (`wheel.rs`).
     pub wheel: super::wheel::WheelUi,
     /// O cartão do zoom (`zoom.rs`).
@@ -269,6 +271,7 @@ impl Extras {
             picker: Default::default(),
             offer_restore: false,
             rescue_hover: None,
+            saves: Default::default(),
             wheel: Default::default(),
             zoom: Default::default(),
             hover: None,
@@ -825,11 +828,13 @@ impl App {
         url: String,
         filename: Option<String>,
     ) {
-        let referrer = self
-            .tabs
-            .get(id)
-            .map(|t| t.url().to_string())
-            .filter(|u| u.starts_with("http"));
+        let Some(page) = self.tabs.get(id).map(|t| t.url().to_string()) else {
+            return;
+        };
+        if !downloads::allowed(&page, &url) || !self.download_passes(id, &page) {
+            return;
+        }
+        let referrer = page.starts_with("http").then_some(page);
         // Numa thread: o "salvar como" (se ligado) é modal.
         let _ = std::thread::Builder::new()
             .name("rush-download-start".into())
@@ -1602,7 +1607,6 @@ impl App {
                 if let Some(s) = self.x.site.as_mut() {
                     internal_api::clear_site(&self.loader, &bare_host(&s.url));
                     // Com porta, a origem não é só `esquema://host`.
-                    crate::storage::shared_storage().remove_origin(&s.origin);
                     permissions::lock().reset_origin(&s.origin);
                     s.cleared = true;
                     self.refresh_site_panel();

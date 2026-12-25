@@ -571,6 +571,7 @@ fn replace_impl(rt: &mut Runtime, this: Value, args: &[Value], all: bool) -> NRe
                 &mut out,
             )?;
         }
+        rt.check_str_len(out.len())?;
         last = p + n.len();
     }
     out.extend_from_slice(&h[last..]);
@@ -593,9 +594,10 @@ fn repeat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         return Err(rt.range_error(&format!("Invalid count value: {d}")));
     }
     let len = rt.heap.str_len(s);
-    if (len as f64) * n > (1u64 << 29) as f64 {
-        return Err(rt.range_error("Invalid string length"));
+    if len == 0 {
+        return Ok(Value::String(s));
     }
+    rt.check_str_len(((len as f64) * n) as usize)?;
     let u = rt.heap.str(s).to_units();
     let mut out = Vec::with_capacity(len * n as usize);
     for _ in 0..n as usize {
@@ -611,9 +613,7 @@ fn pad(rt: &mut Runtime, this: Value, args: &[Value], at_start: bool) -> NResult
     if max <= len as f64 {
         return Ok(Value::String(s));
     }
-    if max > (1u64 << 29) as f64 {
-        return Err(rt.range_error("Invalid string length"));
-    }
+    rt.check_str_len(max as usize)?;
     let f = arg(args, 1);
     let fill = if f.is_undefined() {
         vec![b' ' as u16]
@@ -649,7 +649,9 @@ fn pad_end(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn concat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let mut out = units(rt, this)?;
     for &a in args {
-        out.extend(arg_units(rt, a)?);
+        let u = arg_units(rt, a)?;
+        rt.check_str_len(out.len() + u.len())?;
+        out.extend(u);
     }
     Ok(rt.units_value(out))
 }

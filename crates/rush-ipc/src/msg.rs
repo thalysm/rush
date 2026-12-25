@@ -20,7 +20,7 @@ use crate::spell::{SpellAsk, SpellReply};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -34,6 +34,8 @@ pub const MAX_PANIC: usize = 32 << 10;
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
+/// Políticas de segurança por documento.
+pub const MAX_POLICIES: usize = 64;
 /// A maior palavra do `cursor` do CSS tem 13 letras.
 const MAX_CURSOR: usize = 16;
 /// Cabeçalhos por pedido ou resposta.
@@ -206,6 +208,13 @@ pub struct Commit {
     pub body: Vec<u8>,
     /// Falha da navegação: o renderer mostra a página de erro.
     pub error: Option<String>,
+    /// Políticas de segurança (CSP) do documento; `true`: só avisam.
+    pub policy: Vec<(bool, String)>,
+    /// O endereço que `'self'` quer dizer, se o do documento não tem site
+    /// (`srcdoc`, `blob:`, `data:`); vazio: o do documento.
+    pub owner: String,
+    /// `Referrer-Policy` (0: nenhuma dita).
+    pub referrer: u8,
 }
 
 /// Pedido de rede do renderer (espelho de `rush_engine::Request`). As
@@ -223,13 +232,16 @@ pub struct FetchRequest {
     pub referrer: Option<String>,
     pub origin: Option<String>,
     pub destination: u8,
+    /// `Referrer-Policy` do pedido (0: nenhuma dita).
+    pub referrer_policy: u8,
 }
 
 pub const MODE_MAX: u8 = 3;
 pub const CREDENTIALS_MAX: u8 = 2;
 pub const REDIRECT_MAX: u8 = 2;
 pub const CACHE_MAX: u8 = 5;
-pub const DESTINATION_MAX: u8 = 6;
+pub const DESTINATION_MAX: u8 = 7;
+pub const REFERRER_MAX: u8 = 8;
 pub const KIND_MAX: u8 = 3;
 
 /// Resposta de rede (espelho de `rush_engine::Response`).
@@ -864,6 +876,8 @@ pub enum ToBrowser {
         url: String,
         filename: Option<String>,
     },
+    /// Pedaço de um arquivo feito pela página, para Downloads.
+    Save(crate::save::SaveChunk),
     GetStorage {
         id: u32,
         url: String,
@@ -1078,6 +1092,7 @@ fn put_req(e: &mut Enc, req: &FetchRequest) {
     e.opt_str(req.referrer.as_deref());
     e.opt_str(req.origin.as_deref());
     e.u8(req.destination);
+    e.u8(req.referrer_policy);
 }
 
 fn get_req(d: &mut Dec) -> Result<FetchRequest> {
@@ -1104,6 +1119,7 @@ fn get_req(d: &mut Dec) -> Result<FetchRequest> {
         referrer: d.opt_str(MAX_URL)?,
         origin: d.opt_str(MAX_URL)?,
         destination: small(d, DESTINATION_MAX)?,
+        referrer_policy: small(d, REFERRER_MAX)?,
     })
 }
 
@@ -1151,6 +1167,13 @@ impl ToRenderer {
                 e.str(&c.content_type);
                 e.bytes(&c.body);
                 e.opt_str(c.error.as_deref());
+                e.len(c.policy.len());
+                for (report_only, p) in &c.policy {
+                    e.bool(*report_only);
+                    e.str(p);
+                }
+                e.str(&c.owner);
+                e.u8(c.referrer);
                 e.finish()
             }
             ToRenderer::Resize { view, surface } => {
@@ -1615,6 +1638,14 @@ impl ToRenderer {
                 content_type: d.str(1024)?,
                 body: d.bytes(MAX_BODY)?.to_vec(),
                 error: d.opt_str(MAX_TEXT)?,
+                policy: {
+                    let n = d.count(MAX_POLICIES, 5)?;
+                    (0..n)
+                        .map(|_| Ok((d.bool()?, d.str(MAX_TEXT)?)))
+                        .collect::<Result<_>>()?
+                },
+                owner: d.str(MAX_URL)?,
+                referrer: small(&mut d, REFERRER_MAX)?,
             }),
             3 => {
                 let view = get_view(&mut d)?;
@@ -2200,6 +2231,11 @@ impl ToBrowser {
                 e.opt_str(filename.as_deref());
                 e.finish()
             }
+            ToBrowser::Save(c) => {
+                let mut e = Enc::new(190);
+                crate::save::put(&mut e, c);
+                e.finish()
+            }
             ToBrowser::GetStorage { id, url } => {
                 let mut e = Enc::new(28);
                 e.u32(*id);
@@ -2763,6 +2799,7 @@ impl ToBrowser {
                 url: d.str(MAX_URL)?,
                 filename: d.opt_str(MAX_TEXT)?,
             },
+            190 => ToBrowser::Save(crate::save::get(&mut d)?),
             28 => ToBrowser::GetStorage {
                 id: d.u32()?,
                 url: d.str(MAX_URL)?,

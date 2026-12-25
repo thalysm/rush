@@ -194,6 +194,58 @@ fn iframes_open_reload_and_close() {
     assert_eq!(page.frames.values().filter(|f| f.live.is_some()).count(), 2);
 }
 
+/// `srcdoc` com script vira um quadro com processo e JavaScript; sem script,
+/// ou com os scripts proibidos, fica dentro da página.
+#[test]
+fn srcdoc_with_a_script_is_a_live_frame() {
+    let (_, mut web) = open(
+        "https://a.test/",
+        "<body><iframe srcdoc='<p>oi<SCRIPT>x=1</SCRIPT>'></iframe><iframe srcdoc='<p>oi'></iframe>\
+         <iframe sandbox=allow-same-origin srcdoc='<script>x=1</script>'></iframe>",
+        FrameSelf::root(),
+    );
+    let out = web.take_frame_out();
+    let [FrameOut::Open {
+        source: FrameSource::Inline { url, body, .. },
+        ..
+    }] = &out[..]
+    else {
+        panic!("{out:?}")
+    };
+    assert_eq!(url, "about:srcdoc");
+    assert!(String::from_utf8_lossy(body).ends_with("<SCRIPT>x=1</SCRIPT>"));
+}
+
+/// `a.click()` baixa, e o arquivo de um `blob:` é o do clique, mesmo que a
+/// página revogue a URL em seguida.
+#[test]
+fn a_click_from_script_downloads() {
+    let (mut page, mut web) = open("https://a.test/", "<body>", FrameSelf::root());
+    eval(
+        &mut page,
+        &mut web,
+        "a=document.createElement('a');a.download=' notas.csv ';\
+         a.href=URL.createObjectURL(new Blob(['a,b'],{type:'text/csv'}));a.click();\
+         URL.revokeObjectURL(a.href);a.download='';a.href='https://a.test/x.zip';a.click()",
+    );
+    let nav = web.take_nav_requests();
+    let [NavRequest::Download {
+        name,
+        made: Some(m),
+        ..
+    }, NavRequest::Download {
+        url,
+        name: None,
+        made: None,
+    }] = &nav[..]
+    else {
+        panic!("{nav:?}")
+    };
+    assert_eq!(name.as_deref(), Some("notas.csv"));
+    assert_eq!((&m.0[..], m.1.as_str()), (&b"a,b"[..], "text/csv"));
+    assert_eq!(url, "https://a.test/x.zip");
+}
+
 #[test]
 fn messages_and_ports_cross_both_ways() {
     let (mut pa, mut a) = open(

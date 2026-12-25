@@ -446,7 +446,10 @@ impl App {
     /// Apaga cookies, cache ou histórico.
     pub(super) fn clear_data(&mut self, what: &str) {
         match what {
-            "cookies" => self.loader.net.clear_cookies(),
+            "cookies" => {
+                self.loader.net.clear_cookies();
+                crate::site_data::clear(None, None);
+            }
             "cache" => self.loader.net.clear_cache(),
             "history" => {
                 crate::history::lock().remove_range(0, u64::MAX);

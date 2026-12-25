@@ -512,6 +512,21 @@ fn navigate(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(js_str(rt, &href))
 }
 
+/// `N.download(url, nome)`: `click()` da página num link com `download`.
+fn download(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let url = str_arg(rt, args, 0)?;
+    let name = str_arg(rt, args, 1)?.trim().to_string();
+    let made = rush_engine::blob::get(&url).map(|b| (b.bytes, b.content_type));
+    with(|s| {
+        s.nav_requests.push(NavRequest::Download {
+            url,
+            name: (!name.is_empty()).then_some(name),
+            made,
+        });
+    });
+    Ok(Value::Undefined)
+}
+
 fn reload(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     with(|s| s.nav_requests.push(NavRequest::Reload));
     Ok(Value::Undefined)
@@ -842,12 +857,14 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let last = o.next();
     let sync = last == Some("sync");
     let stream = last == Some("stream");
-    req.initiator = match o.next() {
-        Some("xhr") => "xmlhttprequest",
-        Some("eventsource") => "other",
-        _ => "fetch",
+    (req.initiator, req.destination) = match o.next() {
+        Some("xhr") => ("xmlhttprequest", Destination::Fetch),
+        Some("eventsource") => ("other", Destination::EventSource),
+        _ => ("fetch", Destination::Fetch),
     };
-    req.destination = Destination::Fetch;
+    req.asker.referrer = rush_csp::Referrer::parse(o.next().unwrap_or(""));
+    // `integrity` tem espaços entre os valores: é o resto do texto.
+    req.asker.integrity = o.collect::<Vec<_>>().join(" ");
     let doc_href = doc.href();
     req.origin = rush_engine::origin_of(&doc_href);
     req.referrer = Some(doc_href);
@@ -1453,6 +1470,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("formEncoding", form_encoding, 1),
         ("encodeAs", encode_as, 2),
         ("locHref", loc_href, 0),
+        ("download", download, 2),
         ("navigate", navigate, 2),
         ("openTab", open_tab, 3),
         ("dialog", crate::dialogs::dialog, 3),

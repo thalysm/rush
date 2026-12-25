@@ -29,9 +29,9 @@ use rush_core::{FrameClock, SmoothScroll};
 use rush_engine::live::{Prepared, StyleSeed};
 use rush_engine::Change;
 use rush_engine::{
-    BodySink, Destination, FetchTiming, FetchedImage, ImageStore, Live, Page, Request, Resource,
-    ResourceLoader, Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update,
-    WebFont,
+    BodySink, Destination, FetchTiming, FetchedImage, Guarded, ImageStore, Live, Page, Request,
+    Resource, ResourceLoader, Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun,
+    Update, WebFont,
 };
 use rush_gfx::{Color, DisplayItem, Rect};
 use rush_ipc::{
@@ -39,6 +39,7 @@ use rush_ipc::{
     IRect, InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
     WsEventMsg,
 };
+use rush_net::csp::{Policy, Referrer};
 use rush_paint::Canvas;
 use rush_text::{DocFonts, Fonts};
 use rush_webapi::{DomMutation, MediaCmd, Modifiers, PickedFileData};
@@ -581,6 +582,7 @@ mod late;
 mod over;
 mod pdf;
 mod reading;
+mod save;
 mod savepage;
 pub(crate) mod share;
 mod shot;
@@ -672,6 +674,7 @@ struct Warm {
     nav: u64,
     url: String,
     privileged: bool,
+    guard: Arc<Guarded>,
     js: WarmJs,
 }
 
@@ -733,6 +736,9 @@ struct Renderer {
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
+    /// A mesma porta, com a política de segurança (CSP) do documento: tudo
+    /// o que a página pede passa por aqui.
+    guard: Arc<Guarded>,
     /// Também medem o texto para o JS (`rush_text::DocFonts`).
     fonts: Rc<Fonts>,
     cfg: Config,
@@ -941,6 +947,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         pdf: None,
         out,
         tx,
+        guard: guard(&loader, "about:blank"),
         loader,
         fonts,
         cfg: Config {
@@ -2021,6 +2028,28 @@ impl Renderer {
         let url = c.url.clone();
         let error = c.error.clone();
         let is_error = error.is_some();
+        let privileged = !is_error && crate::privileged::is_privileged(&url);
+        let ready = self
+            .warm
+            .take()
+            .filter(|w| w.nav == nav && w.url == url && w.privileged == privileged);
+        self.guard = match &ready {
+            Some(w) => w.guard.clone(),
+            None => guard(
+                &self.loader,
+                if c.owner.is_empty() { &url } else { &c.owner },
+            ),
+        };
+        // Os leitores (imagem, texto, PDF) são nossos: a política do arquivo
+        // não vale para eles.
+        if !is_error && rush_engine::is_markup(&c.content_type, &c.body) {
+            for (report_only, p) in &c.policy {
+                self.guard.rules().add(p, *report_only);
+            }
+            if let Some(p) = Referrer::from_code(c.referrer) {
+                self.guard.rules().set_referrer(p);
+            }
+        }
         let js = self.wants_js(&url, is_error, pdf::is_pdf(&c.content_type));
         self.late_js = false;
         let plan = LoadPlan {
@@ -2041,30 +2070,32 @@ impl Renderer {
         } else if let Ok(mut d) = self.loader.doc.lock() {
             *d = None;
         }
-        let loader = self.loader.clone();
+        let loader = (self.loader.clone(), self.guard.clone());
         let platform = self.platform.clone();
         let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new().name("rush-load".into()).spawn({
-            let url = url.clone();
-            move || load(nav, url, error, loader, &platform, tx, plan)
-        });
+        let spawned = std::thread::Builder::new()
+            .name("rush-load".into())
+            // Estilo e layout descem a árvore da página; os 2 MB de costume
+            // não chegam para uma árvore funda.
+            .stack_size(16 << 20)
+            .spawn({
+                let url = url.clone();
+                move || load(nav, url, error, loader, &platform, tx, plan)
+            });
         if spawned.is_err() {
             eprintln!("rush --renderer: não foi possível criar a thread de carga");
         }
         // Enquanto a outra thread lê o HTML e o CSS, esta não tem o que
         // fazer: o ambiente JS leva mais de 100 ms para nascer.
         // Se o pedido foi anunciado ([`Self::expect`]), já nasceu.
-        let ready = self.warm.take();
         if js && !late::can_wait(&url, is_error) {
-            let privileged = !is_error && crate::privileged::is_privileged(&url);
-            let warm = ready
-                .filter(|w| w.nav == nav && w.url == url && w.privileged == privileged)
-                .unwrap_or_else(|| Warm {
-                    nav,
-                    js: self.warm_js(&url, nav, privileged),
-                    url,
-                    privileged,
-                });
+            let warm = ready.unwrap_or_else(|| Warm {
+                nav,
+                js: self.warm_js(&url, nav, privileged),
+                url,
+                privileged,
+                guard: self.guard.clone(),
+            });
             self.platform
                 .bind(warm.js.platform_inbox(), warm.js.waker());
             self.warm = Some(warm);
@@ -2084,11 +2115,13 @@ impl Renderer {
             return;
         }
         let privileged = crate::privileged::is_privileged(&url);
+        let guard = guard(&self.loader, &url);
         self.warm = Some(Warm {
             nav,
-            js: self.warm_js(&url, nav, privileged),
+            js: self.warm_js_with(&url, nav, privileged, guard.clone()),
             url,
             privileged,
+            guard,
         });
         crate::navlog::mark(|| "renderer: ambiente JS adiantado".into());
     }
@@ -2098,19 +2131,23 @@ impl Renderer {
     /// que sempre rodam. As de erro do navegador seguem a preferência (o
     /// script delas é nosso: "Avançado").
     fn wants_js(&self, url: &str, error: bool, pdf: bool) -> bool {
-        (self.cfg.js && (error || !url.starts_with("about:")))
-            || (!error && crate::privileged::is_privileged(url))
-            || pdf
+        // `srcdoc` num quadro é conteúdo do site, com os scripts dele.
+        let page = !url.starts_with("about:") || (url == "about:srcdoc" && self.frames.inner());
+        (self.cfg.js && (error || page)) || (!error && crate::privileged::is_privileged(url)) || pdf
     }
 
     fn warm_js(&self, url: &str, nav: u64, privileged: bool) -> WarmJs {
+        self.warm_js_with(url, nav, privileged, self.guard.clone())
+    }
+
+    fn warm_js_with(&self, url: &str, nav: u64, privileged: bool, guard: Arc<Guarded>) -> WarmJs {
         let tx = Mutex::new(self.tx.clone());
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Ok(t) = tx.lock() {
                 let _ = t.send(Event::Js);
             }
         });
-        let loader: Arc<dyn ResourceLoader> = self.loader.clone();
+        let loader: Arc<dyn ResourceLoader> = guard;
         let fonts = DocFonts::new(self.fonts.clone(), webfonts::owner(0, nav));
         WarmJs::new(
             url,
@@ -2508,7 +2545,7 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         let mut reqs = p.page.image_requests_unseen(
             p.live.as_ref().map(Live::styles),
-            &*self.loader,
+            &*self.guard,
             &p.requested_images,
         );
         reqs.retain(|r| !r.lazy);
@@ -2521,7 +2558,7 @@ impl Renderer {
         }
         p.pending_images += 1;
         let nav = self.nav;
-        let loader = self.loader.clone();
+        let loader = self.guard.clone();
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new()
             .name("rush-dyn-images".into())
@@ -2628,6 +2665,10 @@ impl Renderer {
                         WindowOp::Navigate(u) => Op::Navigate(u),
                     },
                 },
+                NavRequest::Download { url, name, made } => {
+                    save::send(&self.out, url, name, made);
+                    continue;
+                }
                 _ => continue,
             };
             self.out.send(&m);
@@ -3438,10 +3479,8 @@ impl Renderer {
         let download = p.page.doc.element(link).and_then(|e| e.attr("download"));
         if let Some(name) = download.filter(|_| plain) {
             let name = name.trim();
-            self.out.send(&ToBrowser::Download {
-                url: resolved,
-                filename: (!name.is_empty()).then(|| name.to_string()),
-            });
+            let name = (!name.is_empty()).then(|| name.to_string());
+            save::send(&self.out, resolved, name, None);
             return;
         }
         let disposition = if middle || m.ctrl || m.meta {
@@ -4050,7 +4089,7 @@ impl Renderer {
         let lazy_reqs = p.page.viewport_image_requests(
             live.styles(),
             live.anchors(),
-            &*self.loader,
+            &*self.guard,
             &p.requested_images,
             y_min,
             y_max,
@@ -4063,7 +4102,7 @@ impl Renderer {
         if !restore_tasks.is_empty() || !missing.is_empty() {
             p.pending_images += 1;
             let nav = self.nav;
-            let loader = self.loader.clone();
+            let loader = self.guard.clone();
             let tx = self.tx.clone();
             let spawned = std::thread::Builder::new()
                 .name("rush-view-images".into())
@@ -4580,6 +4619,11 @@ struct LoadPlan {
     units: Vec<(rush_gfx::FontSpec, rush_style::FontUnits)>,
 }
 
+/// A porta de rede de um documento novo; `base`: o que `'self'` quer dizer.
+fn guard(loader: &Arc<IpcLoader>, base: &str) -> Arc<Guarded> {
+    Guarded::new(loader.clone(), Policy::new(base))
+}
+
 /// Thread de carga de uma navegação: monta o documento (as folhas de
 /// estilo vêm pelo IPC), depois fontes (até o prazo do primeiro desenho) e
 /// imagens.
@@ -4587,7 +4631,7 @@ fn load(
     nav: u64,
     url: String,
     error: Option<String>,
-    loader: Arc<IpcLoader>,
+    (ipc, loader): (Arc<IpcLoader>, Arc<Guarded>),
     platform: &Arc<IpcPlatform>,
     tx: Sender<Event>,
     plan: LoadPlan,
@@ -4598,7 +4642,7 @@ fn load(
     let is_error = error.is_some();
     let mut pdf = None;
     if !is_error {
-        if let Ok(mut d) = loader.doc.lock() {
+        if let Ok(mut d) = ipc.doc.lock() {
             if let Some(d) = d.as_mut().filter(|d| pdf::is_pdf(&d.content_type)) {
                 d.content_type = "text/html; charset=utf-8".into();
                 pdf = Some(std::mem::replace(
@@ -5057,6 +5101,7 @@ mod tests {
             out,
             tx,
             loader: loader.clone(),
+            guard: guard(&loader, "about:blank"),
             fonts,
             cfg: Config {
                 js: with_js,

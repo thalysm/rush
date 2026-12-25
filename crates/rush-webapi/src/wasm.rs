@@ -79,6 +79,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Ctx {
+    /// A política da página deixa compilar? (`None`: não há política.)
+    may_compile: Option<fn() -> bool>,
     store: Store,
     entries: Vec<Entry>,
     /// Endereço do `Rc` de memória/tabela/global/tag → entrada (para que o
@@ -118,6 +120,11 @@ impl Drop for CtxGuard {
         // `thread_local` já se foi.
         let _ = CTXS.try_with(|c| c.borrow_mut().remove(&self.0));
     }
+}
+
+/// Quem decide se a página pode compilar WebAssembly.
+pub(crate) fn guard(ctx: &CtxGuard, may_compile: fn() -> bool) {
+    with_ctx(ctx.0, |c| c.may_compile = Some(may_compile));
 }
 
 fn with_ctx<T>(id: u32, f: impl FnOnce(&mut Ctx) -> T) -> T {
@@ -612,6 +619,13 @@ fn validate(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 /// `W.compile(bytes, proto)` → `WebAssembly.Module`.
 fn compile(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let ctx = ctx_id(rt);
+    if with_ctx(ctx, |c| c.may_compile).is_some_and(|ok| !ok()) {
+        return Err(compile_error(
+            rt,
+            ctx,
+            "Refused to compile WebAssembly because of the page's Content Security Policy",
+        ));
+    }
     let b = bytes_arg(rt, arg(args, 0))?;
     match CompiledModule::new(&b) {
         Ok(m) => Ok(new_entry(rt, ctx, Obj::Module(m), Some(arg(args, 1)))),

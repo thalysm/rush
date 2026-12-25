@@ -48,3 +48,28 @@ fn code_nested_too_deep_is_a_syntax_error() {
         assert_eq!(run(8, src), "SyntaxError", "{open}");
     }
 }
+
+/// Tetos que evitam que a página derrube o processo: sempre uma exceção.
+#[test]
+fn values_out_of_reach_are_exceptions() {
+    for (src, want) in [
+        ("let x = []; for (let i = 0; i < 1e6; i++) x = [x]; x.flat(Infinity)", "RangeError"),
+        ("let x = []; for (let i = 0; i < 1e6; i++) x = [x]; class A extends Array {} A.from(x).flat(1/0)", "RangeError"),
+        ("[[1, [2, [3]]]].flat(Infinity).join()", "1,2,3"),
+        ("let s = 'x'; for (;;) s += s", "RangeError"),
+        ("let s = 'x'.repeat(2 ** 28); ''.concat(s, s, s)", "RangeError"),
+        ("let s = 'x'.repeat(2 ** 20); Array(1000).fill(s).join('')", "RangeError"),
+        ("let s = 'x'.repeat(2 ** 20); s.replaceAll('x', s)", "RangeError"),
+        ("let s = 'x'.repeat(2 ** 20); s.replace(/x/g, s)", "RangeError"),
+        ("let s = 'x'.repeat(2 ** 20); s.replace(s, '$&'.repeat(1000))", "RangeError"),
+        ("'x'.repeat(2 ** 30)", "RangeError"),
+        ("''.repeat(2 ** 50) + 'ok'", "ok"),
+        ("new RegExp('('.repeat(1e5) + ')'.repeat(1e5))", "SyntaxError"),
+        ("new RegExp('[a'.repeat(1e5) + ']'.repeat(1e5), 'v')", "SyntaxError"),
+        ("new RegExp('('.repeat(500) + 'a' + ')'.repeat(500)).exec('a').length", "501"),
+    ] {
+        let src: &'static str =
+            Box::leak(format!("try {{ eval({src:?}) }} catch (e) {{ e.name }}").into_boxed_str());
+        assert_eq!(run(16, src), want, "{src}");
+    }
+}

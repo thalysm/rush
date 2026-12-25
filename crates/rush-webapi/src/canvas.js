@@ -1,8 +1,13 @@
   // ----------------------------------------------------------- Canvas 2D
+  // Acima do maior canvas não há o que ler; pedir a memória derrubaria a página.
+  function checkArea(w, h) {
+    if (w * h > 16384 * 16384) throw new RangeError('Out of memory at ImageData creation');
+  }
   function ImageData(a, b, c) {
     if (typeof a === 'number') {
       var w = a | 0, h = b | 0;
       if (!(w > 0 && h > 0)) throw new DOMException('tamanho inválido', 'IndexSizeError');
+      checkArea(w, h);
       this.width = w;
       this.height = h;
       this.data = new Uint8ClampedArray(w * h * 4);
@@ -219,8 +224,14 @@
       return new ImageData(w, h);
     },
     getImageData: function (x, y, w, h) {
-      var b = N.canvasGetImageData(N.nodeId(this.canvas), Number(x), Number(y), Number(w), Number(h));
-      return new ImageData(new Uint8ClampedArray(b), Number(w), Number(h));
+      x |= 0; y |= 0; w |= 0; h |= 0;
+      if (!w || !h) throw new DOMException("Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source " + (w ? 'height' : 'width') + ' is 0.', 'IndexSizeError');
+      // Medida negativa: o retângulo para o outro lado.
+      if (w < 0) { x += w; w = -w; }
+      if (h < 0) { y += h; h = -h; }
+      checkArea(w, h);
+      var b = N.canvasGetImageData(N.nodeId(this.canvas), x, y, w, h);
+      return new ImageData(new Uint8ClampedArray(b), w, h);
     },
     putImageData: function (im, dx, dy, ox, oy, ow, oh) {
       if (!im || !im.data) return;

@@ -26,6 +26,7 @@ rush-reader = { path = "crates/rush-reader" }
 rush-font = { path = "crates/rush-font" }
 rush-unicode = { path = "crates/rush-unicode" }
 rush-engine = { path = "crates/rush-engine" }
+rush-csp = { path = "crates/rush-csp" }
 rush-core = { path = "crates/rush-core" }
 rush-webapi = { path = "crates/rush-webapi" }
 rush-canvas = { path = "crates/rush-canvas" }

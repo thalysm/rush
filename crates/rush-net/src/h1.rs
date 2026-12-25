@@ -162,7 +162,10 @@ impl H1 {
             if (100..200).contains(&head.status) && head.status != 101 {
                 continue;
             }
-            let framing = framing_of(&head, method);
+            let framing = framing_of(&head, method).map_err(|why| RecvErr {
+                err: io::Error::new(io::ErrorKind::InvalidData, why),
+                nothing: false,
+            })?;
             return Ok((head, framing));
         }
     }
@@ -268,29 +271,33 @@ pub enum Framing {
     Close,
 }
 
-fn framing_of(head: &Head, method: &str) -> Framing {
+fn framing_of(head: &Head, method: &str) -> Result<Framing, &'static str> {
     if method == "HEAD" || matches!(head.status, 101 | 204 | 304) || head.status < 200 {
-        return Framing::Empty;
+        return Ok(Framing::Empty);
     }
     let te = head
         .get("transfer-encoding")
         .unwrap_or_default()
         .to_ascii_lowercase();
     if te.rsplit(',').next().is_some_and(|c| c.trim() == "chunked") {
-        return Framing::Chunked;
+        return Ok(Framing::Chunked);
     }
     if !te.is_empty() {
-        return Framing::Close;
+        return Ok(Framing::Close);
     }
-    match head.get("content-length").and_then(|v| {
-        v.split(',')
-            .next()
-            .and_then(|n| n.trim().parse::<u64>().ok())
-    }) {
-        Some(0) => Framing::Empty,
-        Some(n) => Framing::Length(n),
-        None => Framing::Close,
+    let told = head.get("content-length").unwrap_or_default();
+    let mut sizes = told.split(',').map(str::trim);
+    let first = sizes.next().unwrap_or_default();
+    // Dois tamanhos: não dá para saber onde a resposta acaba (e a próxima
+    // começa).
+    if sizes.any(|s| s != first) {
+        return Err("a resposta diz dois tamanhos diferentes");
     }
+    Ok(match first.parse::<u64>() {
+        Ok(0) => Framing::Empty,
+        Ok(n) => Framing::Length(n),
+        Err(_) => Framing::Close,
+    })
 }
 
 /// A conexão pode servir outro pedido depois desta resposta?
@@ -465,10 +472,20 @@ mod tests {
         let h = parse_head("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: 1\r\n  dois\r\n").unwrap();
         assert_eq!(h.status, 200);
         assert_eq!(h.get("x-a").as_deref(), Some("1 dois"));
-        assert_eq!(framing_of(&h, "GET"), Framing::Length(5));
-        assert_eq!(framing_of(&h, "HEAD"), Framing::Empty);
+        assert_eq!(framing_of(&h, "GET"), Ok(Framing::Length(5)));
+        assert_eq!(framing_of(&h, "HEAD"), Ok(Framing::Empty));
         let c = parse_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked").unwrap();
-        assert_eq!(framing_of(&c, "GET"), Framing::Chunked);
+        assert_eq!(framing_of(&c, "GET"), Ok(Framing::Chunked));
+        let sized = |v: &str| {
+            framing_of(
+                &parse_head(&format!("HTTP/1.1 200 OK\r\n{v}")).unwrap(),
+                "GET",
+            )
+        };
+        let twice = sized("Content-Length: 5\r\nContent-Length: 5");
+        assert_eq!(twice, Ok(Framing::Length(5)));
+        assert!(sized("Content-Length: 5\r\nContent-Length: 6").is_err());
+        assert!(sized("Content-Length: 5, 6").is_err());
         let old = parse_head("HTTP/1.0 200 OK\r\nContent-Length: 1").unwrap();
         assert!(!keep_alive(&old, Framing::Length(1)));
         assert!(parse_head("lixo").is_err());

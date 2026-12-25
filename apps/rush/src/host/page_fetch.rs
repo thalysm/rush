@@ -27,7 +27,12 @@ pub fn police(lock: Option<&str>, mut req: Request) -> Result<Request, String> {
         "http" | "https" => {}
         // `fetch` não lê arquivos nem de uma página que é um arquivo (como
         // nos outros navegadores): um HTML baixado leria o disco.
-        "file" if req.destination == Destination::Fetch => {
+        "file"
+            if matches!(
+                req.destination,
+                Destination::Fetch | Destination::EventSource
+            ) =>
+        {
             return Err("fetch não lê arquivos do computador".into())
         }
         "file" if lock.starts_with("file:") && same_machine(lock, &req.url) => {}
@@ -157,7 +162,8 @@ impl ResourceLoader for MediaLoader {
 mod tests {
     use super::*;
 
-    const ALL: [Destination; 6] = [
+    const ALL: [Destination; 7] = [
+        Destination::EventSource,
         Destination::Style,
         Destination::Script,
         Destination::Font,
@@ -210,7 +216,9 @@ mod tests {
             assert_eq!(r.origin.as_deref(), Some("null"), "{lock}");
         }
         assert!(ask(lock, "file:///C:/estilo.css", Destination::Style).is_ok());
-        assert!(ask(lock, "file:///C:/segredo.txt", Destination::Fetch).is_err());
+        for d in [Destination::Fetch, Destination::EventSource] {
+            assert!(ask(lock, "file:///C:/segredo.txt", d).is_err());
+        }
         assert!(ask(lock, "file://outra/x.png", Destination::Image).is_err());
         assert!(ask("file://srv/a.html", "file://srv/x.png", Destination::Image).is_ok());
     }

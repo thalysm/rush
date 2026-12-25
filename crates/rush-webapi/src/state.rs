@@ -9,7 +9,7 @@
 //! de novo: um empréstimo nunca atravessa uma chamada ao JS.
 
 use std::cell::RefCell;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -315,6 +315,8 @@ pub(crate) enum Task {
     Eme,
     /// Reavalia o `readyState` de um elemento MSE (depois de uma busca: o
     /// `seeking` fica `true` até aqui, como no navegador).
+    /// Avisar a página do que a política barrou.
+    Violations,
     MediaCheck(NodeId),
     /// Evento simples (sem dados extras).
     Event {
@@ -472,6 +474,8 @@ pub(crate) enum ScriptStatus {
 }
 
 pub(crate) struct ScriptRec {
+    /// `integrity` do elemento.
+    pub integrity: String,
     pub node: NodeId,
     pub module: bool,
     pub mode: ScriptMode,
@@ -534,6 +538,13 @@ pub enum NavRequest {
         url: String,
         content_type: String,
         body: Vec<u8>,
+    },
+    /// `click()` num link com `download`. `made`: os bytes de um `blob:`,
+    /// guardados já, porque a página costuma revogar a URL logo depois.
+    Download {
+        url: String,
+        name: Option<String>,
+        made: Option<(std::sync::Arc<[u8]>, String)>,
     },
     /// `window.open` (`id`: como a página chama a janela nova).
     Window {
@@ -616,6 +627,16 @@ pub(crate) struct State {
     pub sheets: Vec<Stylesheet>,
     pub url: Url,
     pub loader: Arc<dyn ResourceLoader>,
+    /// Política de segurança (CSP) do documento.
+    pub policy: Arc<rush_csp::Policy>,
+    /// `<script>` e `<style>` que ela barrou.
+    pub denied: HashSet<NodeId>,
+    /// Relatórios já mandados.
+    pub reported: HashSet<String>,
+    /// Nonce de um script aceito: vale para os módulos que ele importa.
+    pub script_nonce: String,
+    /// `document.write` em curso: o que entra conta como vindo do HTML.
+    pub writing: bool,
     pub(crate) fonts: crate::fontset::FontSet,
     /// Pedidos terminados que o JS ainda não viu (`performance`).
     pub(crate) timings: Vec<rush_engine::FetchTiming>,
@@ -940,12 +961,20 @@ pub(crate) struct State {
 
 impl State {
     pub fn new(url: Url, loader: Arc<dyn ResourceLoader>) -> State {
+        let policy = loader
+            .policy()
+            .unwrap_or_else(|| Arc::new(rush_csp::Policy::new(&url.href())));
         State {
             wasm: None,
             doc: Document::new(),
             sheets: Vec::new(),
             url,
             loader,
+            policy,
+            denied: HashSet::new(),
+            reported: HashSet::new(),
+            script_nonce: String::new(),
+            writing: false,
             timings: Vec::new(),
             fonts: Default::default(),
             wrappers: Vec::new(),
@@ -1188,6 +1217,7 @@ impl State {
             .and_then(|b| self.doc.element(b))
             .and_then(|e| e.attr("href"))
             .and_then(|h| crate::url::resolve(&href, h))
+            .filter(|u| self.policy.allows_base(u))
             .unwrap_or(href)
     }
 
@@ -1211,6 +1241,36 @@ impl State {
         self.request_prio(url, purpose, crate::net::PRIO_HIGH)
     }
 
+    /// Quem pede um módulo ou uma pré-carga, para a política da página.
+    pub fn module_asker(&self) -> rush_csp::Asker {
+        rush_csp::Asker {
+            nonce: self.script_nonce.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Pede um script para o elemento descrito por `asker`.
+    pub fn request_script(&mut self, url: &str, asker: rush_csp::Asker, prio: u8) -> u32 {
+        let doc = self.url.href();
+        let dest = rush_engine::Destination::Script;
+        let mut req = rush_engine::Request::subresource(url, dest, Some(&doc));
+        req.asker = asker;
+        let purpose = Purpose::Prefetch(url.to_string());
+        self.send(req, prio, purpose)
+    }
+
+    /// Pede uma folha para o `<link>` `id`.
+    pub fn request_link(&mut self, url: &str, id: NodeId) -> u32 {
+        let doc = self.url.href();
+        let dest = rush_engine::Destination::Style;
+        let mut req = rush_engine::Request::subresource(url, dest, Some(&doc));
+        if let Some(e) = self.doc.element(id) {
+            req.asker = rush_engine::asker_of(e, false);
+        }
+        let purpose = Purpose::Sheet(url.to_string());
+        self.send(req, crate::net::PRIO_HIGH, purpose)
+    }
+
     /// [`State::request`] com prioridade na fila de rede.
     pub fn request_prio(&mut self, url: &str, purpose: Purpose, prio: u8) -> u32 {
         let dest = match purpose {
@@ -1222,7 +1282,10 @@ impl State {
             }
         };
         let doc = self.url.href();
-        let req = rush_engine::Request::subresource(url, dest, Some(&doc));
+        let mut req = rush_engine::Request::subresource(url, dest, Some(&doc));
+        if dest == rush_engine::Destination::Script {
+            req.asker = self.module_asker();
+        }
         self.send(req, prio, purpose)
     }
 

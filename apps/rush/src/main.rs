@@ -62,6 +62,7 @@ mod savepage;
 mod session;
 mod settings;
 mod shortcuts;
+mod site_data;
 mod site_zoom;
 mod sleep;
 mod spell;

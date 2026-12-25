@@ -89,6 +89,7 @@ pub fn clear_data(
     }
     if cookies {
         c.cookies = loader.net.clear_cookies_where(since_ms, None);
+        crate::site_data::clear(from, None);
     }
     if cache {
         c.cache = loader.net.clear_cache_where(since_ms, None);
@@ -100,16 +101,15 @@ pub fn clear_data(
     c
 }
 
-/// Apaga tudo de um site: cookies, cache, `localStorage`, permissões e zoom.
+/// Apaga tudo de um site: cookies, cache, o que ele guardou, permissões e zoom.
 pub fn clear_site(loader: &AppLoader, host: &str) -> (usize, usize) {
     let cookies = loader.net.clear_cookies_where(None, Some(host));
     let cache = loader.net.clear_cache_where(None, Some(host));
     crate::favicons::forget(Some(host));
+    crate::site_data::clear(None, Some(host));
     let mut p = permissions::lock();
     for scheme in ["https", "http"] {
-        let origin = format!("{scheme}://{host}");
-        crate::storage::shared_storage().remove_origin(&origin);
-        p.reset_origin(&origin);
+        p.reset_origin(&format!("{scheme}://{host}"));
     }
     drop(p);
     crate::site_zoom::forget(host);

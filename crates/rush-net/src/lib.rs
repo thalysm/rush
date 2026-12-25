@@ -33,7 +33,8 @@ pub mod certs;
 mod conn;
 mod cookies;
 mod cors;
-pub mod csp;
+/// Content-Security-Policy, `integrity` e `nosniff`.
+pub use rush_csp as csp;
 mod date;
 mod doh;
 mod h1;
@@ -118,7 +119,7 @@ fn clock_for(d: Destination) -> http::Clock {
     let (total, stall, probe) = match d {
         Destination::Document | Destination::Iframe => (300, 120, 10),
         // `fetch` pode ser uma consulta lenta ou *long polling*.
-        Destination::Fetch => (300, 300, 60),
+        Destination::Fetch | Destination::EventSource => (300, 300, 60),
         _ => (120, 60, 5),
     };
     let s = Duration::from_secs;
@@ -159,25 +160,35 @@ fn site_of(url: &str) -> Option<(String, String)> {
 }
 
 /// `document.referrer` de um documento de `to` aberto por `from`.
-pub fn referrer_for(from: &str, to: &str) -> String {
+pub fn referrer_for(from: &str, to: &str, policy: csp::Referrer) -> String {
     let to = Url::parse(to).ok();
-    to.and_then(|to| referrer_value(Some(from), &to))
+    to.and_then(|to| referrer_value(Some(from), policy, &to))
         .unwrap_or_default()
 }
 
-/// `Referer` pela política `strict-origin-when-cross-origin`.
-fn referrer_value(referrer: Option<&str>, target: &Url) -> Option<String> {
+/// `Referer` de um pedido (Referrer Policy § 8.3).
+fn referrer_value(referrer: Option<&str>, policy: csp::Referrer, target: &Url) -> Option<String> {
+    use csp::Referrer as P;
     let mut r = Url::parse(referrer?).ok()?;
     if !matches!(r.scheme(), "http" | "https") {
         return None;
     }
-    if r.scheme() == "https" && target.scheme() == "http" {
-        return None;
-    }
+    let down = r.scheme() == "https" && target.scheme() == "http";
+    let same = r.origin() == target.origin();
+    let whole = match policy {
+        P::NoReferrer => return None,
+        P::NoReferrerWhenDowngrade | P::StrictOrigin | P::StrictOriginWhenCrossOrigin if down => {
+            return None
+        }
+        P::SameOrigin if !same => return None,
+        P::SameOrigin | P::NoReferrerWhenDowngrade | P::UnsafeUrl => true,
+        P::Origin | P::StrictOrigin => false,
+        P::OriginWhenCrossOrigin | P::StrictOriginWhenCrossOrigin => same,
+    };
     r.set_fragment(None);
     let _ = r.set_username("");
     let _ = r.set_password(None);
-    if r.origin() == target.origin() {
+    if whole {
         Some(r.to_string())
     } else {
         Some(format!("{}/", r.origin().ascii_serialization()))
@@ -614,6 +625,11 @@ pub struct CookieInfo {
 }
 
 /// Site (domínio registrável) de um host; IPs e `localhost` ficam iguais.
+/// `host` faz parte do site de `of` (o mesmo domínio registrável)?
+pub fn host_in_site(host: &str, of: &str) -> bool {
+    in_site(host, &site_of_host(of))
+}
+
 fn site_of_host(host: &str) -> String {
     let h = host.trim().trim_start_matches('.').to_ascii_lowercase();
     if psl::is_ip(&h) || !h.contains('.') {
@@ -712,6 +728,21 @@ enum Src {
 }
 
 /// Uma resposta com o corpo por ler.
+/// `X-Content-Type-Options: nosniff`: a resposta é do tipo que o pedido usa?
+fn sniffs(req: &Request, resp: &Response) -> Result<(), String> {
+    let kind = match req.destination {
+        Destination::Style => csp::Kind::Style,
+        Destination::Script => csp::Kind::Script,
+        _ => return Ok(()),
+    };
+    let head = |k: &str| resp.header(k).unwrap_or_default();
+    let ty = head("content-type");
+    match csp::nosniff_ok(kind, &head("x-content-type-options"), &ty) {
+        true => Ok(()),
+        false => Err(format!("{}: o tipo '{ty}' não serve (nosniff)", req.url)),
+    }
+}
+
 struct Fetched {
     resp: Response,
     src: Src,
@@ -1055,7 +1086,11 @@ impl Inner {
         if !origin_hdr.is_empty() && ((cur.mode == RequestMode::Cors && tainted) || unsafe_method) {
             h.push(("origin".into(), origin_hdr.into()));
         }
-        if let Some(r) = referrer_value(cur.referrer.as_deref(), url) {
+        if let Some(r) = referrer_value(
+            cur.referrer.as_deref(),
+            cur.asker.referrer.unwrap_or_default(),
+            url,
+        ) {
             h.push(("referer".into(), r));
         }
         if url.scheme() == "https" {
@@ -1152,6 +1187,10 @@ impl Inner {
                 None
             };
             let Some(location) = location else {
+                if let Err(e) = sniffs(&cur, &fetched.resp) {
+                    fetched.discard(self);
+                    return Err(e);
+                }
                 let mut f = fetched;
                 f.resp.url = cur.url.clone();
                 f.resp.redirected = redirected;
@@ -1168,6 +1207,10 @@ impl Inner {
                 return Ok(f);
             };
             let status = fetched.resp.status;
+            let told = fetched.resp.header("referrer-policy");
+            if let Some(p) = told.and_then(|p| csp::Referrer::header(&p)) {
+                cur.asker.referrer = Some(p);
+            }
             fetched.discard(self);
             match cur.redirect {
                 RedirectMode::Error => {
@@ -1234,6 +1277,12 @@ impl Inner {
             {
                 next = tracking::strip(&next).unwrap_or(next);
             }
+            if req.mode == RequestMode::SameOrigin && cross_now(&next) {
+                return Err(format!(
+                    "pedido same-origin redirecionado para outra origem: {}",
+                    req.url
+                ));
+            }
             cur.url = next;
             if let Some(check) = self.redirect_check.get() {
                 check(&cur)?;
@@ -1273,7 +1322,11 @@ impl Inner {
         if !names.is_empty() {
             h.push(("access-control-request-headers".into(), names.join(",")));
         }
-        if let Some(r) = referrer_value(req.referrer.as_deref(), &url) {
+        if let Some(r) = referrer_value(
+            req.referrer.as_deref(),
+            req.asker.referrer.unwrap_or_default(),
+            &url,
+        ) {
             h.push(("referer".into(), r));
         }
         if url.scheme() == "https" {
@@ -2193,17 +2246,43 @@ mod tests {
 
     #[test]
     fn referrer_policy() {
+        use csp::Referrer as P;
+        let sent = |p: P, to: &str| referrer_for("https://u:s@a.com/p?q#f", to, p);
+        let (same, cross, down) = ("https://a.com/x", "https://b.com/", "http://b.com/");
+        let (full, origin) = ("https://a.com/p?q", "https://a.com/");
+        for (p, want) in [
+            (P::NoReferrer, ["", "", ""]),
+            (P::NoReferrerWhenDowngrade, [full, full, ""]),
+            (P::SameOrigin, [full, "", ""]),
+            (P::Origin, [origin, origin, origin]),
+            (P::StrictOrigin, [origin, origin, ""]),
+            (P::OriginWhenCrossOrigin, [full, origin, origin]),
+            (P::StrictOriginWhenCrossOrigin, [full, origin, ""]),
+            (P::UnsafeUrl, [full, full, full]),
+        ] {
+            assert_eq!([same, cross, down].map(|to| sent(p, to)), want, "{p:?}");
+        }
         let t = |s: &str| Url::parse(s).unwrap();
         assert_eq!(
-            referrer_value(Some("https://a.com/p?q#f"), &t("https://a.com/x")).as_deref(),
+            referrer_value(
+                Some("https://a.com/p?q#f"),
+                P::default(),
+                &t("https://a.com/x")
+            )
+            .as_deref(),
             Some("https://a.com/p?q")
         );
         assert_eq!(
-            referrer_value(Some("https://a.com/p?q"), &t("https://b.com/x")).as_deref(),
+            referrer_value(
+                Some("https://a.com/p?q"),
+                P::default(),
+                &t("https://b.com/x")
+            )
+            .as_deref(),
             Some("https://a.com/")
         );
         assert_eq!(
-            referrer_value(Some("https://a.com/p"), &t("http://a.com/x")),
+            referrer_value(Some("https://a.com/p"), P::default(), &t("http://a.com/x")),
             None
         );
     }

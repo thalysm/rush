@@ -233,3 +233,67 @@ fn tabelas_e_formularios() {
         ],
     );
 }
+
+/// Valores extremos viram exceção (ou o que a Web IDL manda), nunca queda.
+#[test]
+fn extreme_values_do_not_crash() {
+    check(
+        "<!doctype html><body><canvas id=c></canvas><select id=s><option>a</select>",
+        "var t = document.createTextNode('abcdef'), c = document.getElementById('c').getContext('2d');
+         var s = document.getElementById('s');
+         var tenta = f => { try { return String(f()) } catch (e) { return e.name } };",
+        &[
+            ("t.substringData(1, Infinity)", ""),
+            ("t.substringData(1, -1)", "bcdef"),
+            ("t.substringData(1, 1e300)", ""),
+            ("t.substringData(-4294967295, 2)", "bc"),
+            ("tenta(() => t.substringData(7, 1))", "IndexSizeError"),
+            ("tenta(() => t.deleteData(-1, 1))", "IndexSizeError"),
+            ("t.replaceData(4, -1, 'x'), t.data", "abcdx"),
+            ("tenta(() => c.getImageData(0, 0, 1e5, 1e5))", "RangeError"),
+            ("tenta(() => new ImageData(1e5, 1e5))", "RangeError"),
+            ("tenta(() => c.getImageData(0, 0, 0, 5))", "IndexSizeError"),
+            ("var d = c.getImageData(5, 5, -3, -2); d.width + 'x' + d.height + ' ' + d.data.length", "3x2 24"),
+            ("s.length = 1e6, s.length", "1"),
+            ("s.length = 20000, s.options.length + ' ' + s.options[19999].parentNode.id", "20000 s"),
+            ("s.length = 2, s.options.length + s.options[0].text", "2a"),
+        ],
+    );
+}
+
+/// Pilha esgotada dentro das reações de elementos personalizados: o erro é
+/// avisado uma vez por nível, e avisar não esgota a pilha de novo.
+#[test]
+fn reentrant_custom_elements_end_in_an_error() {
+    let run = || {
+        rush_webapi::set_stack_budget(12 << 20);
+        check(
+            "<!doctype html><body>",
+            "var erros = 0; onerror = () => { erros++; throw 1 };",
+            &[
+                (
+                    "let n = 0;
+                     customElements.define('x-c', class extends HTMLElement {
+                       connectedCallback() { if (n++ < 1e5) document.body.append(document.createElement('x-c')) }
+                     });
+                     document.body.append(document.createElement('x-c')); n > 50 && n < 1e5",
+                    "true",
+                ),
+                // Lá no fundo pode não sobrar pilha nem para avisar; aqui em
+                // cima, o aviso volta a chegar.
+                ("reportError(1); erros > 0", "true"),
+                (
+                    "let k = 0;
+                     customElements.define('x-n', class extends HTMLElement {
+                       constructor() { super(); if (k++ < 1e5) document.createElement('x-n') }
+                     });
+                     document.createElement('x-n'); k > 50 && k < 1e5",
+                    "true",
+                ),
+                ("1 + 1", "2"),
+            ],
+        );
+    };
+    let t = std::thread::Builder::new().stack_size(32 << 20);
+    t.spawn(run).unwrap().join().unwrap();
+}

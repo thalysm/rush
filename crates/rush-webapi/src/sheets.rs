@@ -248,7 +248,7 @@ fn request_sheet(s: &mut State, id: NodeId, url: &str) {
     }
     if !asked {
         s.pending_sheets += 1;
-        s.request(url, Purpose::Sheet(url.to_string()));
+        s.request_link(url, id);
     }
 }
 
@@ -281,12 +281,13 @@ fn sync_linked(s: &mut State, id: NodeId) {
     let style = s.doc.is_tag(id, "style");
     let media = s.doc.element(id).and_then(|e| e.attr("media"));
     let media = media.map(str::to_string).filter(|m| !m.trim().is_empty());
+    let edited = s.cssom.edited.contains(&id);
     let whole = |css: std::sync::Arc<str>| LinkedCss { css, whole: true };
     let new: Option<LinkedCss> = if !s.doc.is_connected(id) || !s.doc.in_shadow_tree(id) {
         None
-    } else if s.cssom.disabled.contains(&id) {
+    } else if s.cssom.disabled.contains(&id) || (s.denied.contains(&id) && !edited) {
         style.then(|| whole("".into()))
-    } else if s.cssom.edited.contains(&id) {
+    } else if edited {
         let css = rules_text(s, id);
         let css = imported(s, id, &css) + &css;
         Some(whole(rush_css::with_media(&css, media.as_deref()).into()))
@@ -346,6 +347,7 @@ pub(crate) fn text_changed(s: &mut State, style: NodeId) {
 
 /// Um `<style>` entrou no documento ou mudou.
 pub(crate) fn style_connected(s: &mut State, id: NodeId) {
+    crate::csp::screen_style(s, id);
     if s.doc.in_shadow_tree(id) {
         s.cssom.check.push(id);
     }
@@ -444,18 +446,21 @@ pub(crate) fn link_changed(s: &mut State, id: NodeId, entered: bool) {
             {
                 // Trocou o `media` da folha de impressão: falta o arquivo.
                 s.pending_sheets += 1;
-                s.request(&url, Purpose::Sheet(url.clone()));
+                s.request_link(&url, id);
             }
         }
         _ if again => {}
         LinkKind::Script => {
-            crate::scripts::prefetch(s, &url);
+            let by = s.doc.element(id).map(|e| rush_engine::asker_of(e, false));
+            crate::scripts::prefetch(s, &url, by.unwrap_or_default());
             match s.script_cache.get(&url) {
                 Some(Some(r)) => {
                     let ok = r.is_ok();
                     link_event(s, id, ok);
                 }
-                _ => s.link_waiters.push((id, url)),
+                Some(None) => s.link_waiters.push((id, url)),
+                // A política da página não deixou nem pedir.
+                None => link_event(s, id, false),
             }
         }
         LinkKind::Other(dest) => {
@@ -463,7 +468,10 @@ pub(crate) fn link_changed(s: &mut State, id: NodeId, entered: bool) {
             s.link_waiters.push((id, url.clone()));
             if !asked {
                 let page = s.url.href();
-                let req = rush_engine::Request::subresource(&url, dest, Some(&page));
+                let mut req = rush_engine::Request::subresource(&url, dest, Some(&page));
+                if let Some(e) = s.doc.element(id) {
+                    req.asker = rush_engine::asker_of(e, false);
+                }
                 s.send(req, crate::net::PRIO_PRELOAD, Purpose::Preload(url));
             }
         }
@@ -587,6 +595,7 @@ fn rebuild(s: &mut State) {
             }
         }
         match url {
+            None if s.denied.contains(&n) => {}
             None => {
                 let text = s.doc.text_content(n);
                 if !text.trim().is_empty() {
@@ -886,28 +895,26 @@ pub(crate) fn sync_shadow(s: &mut State, root: NodeId) {
 
 /// Texto da folha de um `<style>`/`<link>` como carregada.
 fn source_text(id: NodeId) -> Option<String> {
-    let (url, loader, base) = with(|s| {
-        if !s.doc.is_tag(id, "link") {
-            return (None, s.loader.clone(), String::new());
-        }
-        let base = s.base_url();
-        let u = s
-            .doc
-            .element(id)
-            .and_then(|e| e.attr("href"))
-            .and_then(|h| crate::url::resolve(&base, h));
-        (u, s.loader.clone(), base)
+    let (req, loader) = with(|s| {
+        let link = s.doc.element(id).filter(|e| &*e.tag == "link");
+        let req = link.and_then(|e| {
+            let base = s.base_url();
+            let url = crate::url::resolve(&base, e.attr("href")?)?;
+            let dest = rush_engine::Destination::Style;
+            let mut req = rush_engine::Request::subresource(&url, dest, Some(&base));
+            req.asker = rush_engine::asker_of(e, false);
+            Some(req)
+        });
+        (req, s.loader.clone())
     });
-    match url {
+    match req {
         // A folha já veio uma vez: sai do cache HTTP.
-        Some(u) => {
-            let req =
-                rush_engine::Request::subresource(&u, rush_engine::Destination::Style, Some(&base));
+        Some(req) => {
             let res = loader.request(&req).ok()?;
             res.ok()
                 .then(|| rush_engine::decode_text(&res.body, &res.content_type()))
         }
-        None => Some(with(|s| s.doc.text_content(id))),
+        None => with(|s| (!s.denied.contains(&id)).then(|| s.doc.text_content(id))),
     }
 }
 

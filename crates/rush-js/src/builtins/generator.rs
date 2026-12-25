@@ -98,6 +98,7 @@ fn dynamic_function(rt: &mut Runtime, args: &[Value], prefix: &str) -> NResult {
         params.join(","),
         body
     );
+    rt.may_eval(&body)?;
     let code = rt.compile_script(&src, "anonymous")?;
     rt.run_code(code)
 }

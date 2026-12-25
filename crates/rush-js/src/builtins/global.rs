@@ -95,6 +95,7 @@ fn eval(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         return Ok(arg(args, 0));
     };
     let src = rt.heap.str(s).to_rust();
+    rt.may_eval(&src)?;
     let code = rt.compile_script(&src, "eval")?;
     rt.run_code(code)
 }

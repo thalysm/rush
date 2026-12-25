@@ -227,6 +227,7 @@ pub fn run_for_shot(
                 NavRequest::Load { url, .. } => url,
                 NavRequest::Post { url, .. } => url,
                 NavRequest::Window { url, .. } => url,
+                NavRequest::Download { url, .. } => url,
                 NavRequest::WindowOp { op, .. } => format!("({op:?})"),
                 NavRequest::Reload => "(reload)".into(),
             });
@@ -583,9 +584,9 @@ impl PageJs {
                     out.navigate = Some((url, false));
                     out.post = Some(rush_ipc::PostBody { content_type, body });
                 }
-                w @ (NavRequest::Window { .. } | NavRequest::WindowOp { .. }) => {
-                    out.windows.push(w)
-                }
+                w @ (NavRequest::Window { .. }
+                | NavRequest::WindowOp { .. }
+                | NavRequest::Download { .. }) => out.windows.push(w),
                 NavRequest::Reload => out.reload = true,
             }
         }

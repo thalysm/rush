@@ -259,7 +259,10 @@
   eventClass('TransitionEvent', Event, { propertyName: '', elapsedTime: 0, pseudoElement: '' });
   eventClass('SubmitEvent', Event, { submitter: null });
   eventClass('ToggleEvent', Event, { oldState: '', newState: '' });
-  eventClass('SecurityPolicyViolationEvent', Event, { blockedURI: '', violatedDirective: '' });
+  eventClass('SecurityPolicyViolationEvent', Event, {
+    documentURI: '', referrer: '', blockedURI: '', effectiveDirective: '', violatedDirective: '', originalPolicy: '',
+    sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0
+  });
   eventClass('ClipboardEvent', Event, { clipboardData: null });
   eventClass('MediaQueryListEvent', Event, { media: '', matches: false });
 
@@ -401,11 +404,7 @@
       if (code != null && !(!own && BODY_HANDLERS[type] && t === D.body)) {
         var f = null;
         try {
-          if (own) f = new Function('event', 'source', 'lineno', 'colno', 'error', 'with (document) {' + code + '\n}');
-          else
-          // O código enxerga o elemento, o formulário e o documento, como
-          // manda o HTML (`onclick="submit()"`, `onchange="value = ''"`).
-          f = new Function('event', 'with (this.ownerDocument || document) with (this.form || {}) with (this) {' + code + '\n}');
+          f = N.handler(code, own);
         } catch (err) { reportException(err); }
         if (!hs) { hs = Object.create(null); def(t, '__on', hs); }
         hs[type] = f;
@@ -532,8 +531,15 @@
   function reportException(err) {
     if (errorEvent(err)) N.error('Uncaught ' + errText(err), err);
   }
-  // Dispara `error` na janela; `true` se ninguém cancelou.
+  // Dispara `error` na janela; `true` se ninguém cancelou. O erro de quem
+  // trata um erro só vai para o console (HTML, "in error reporting mode").
+  var reporting = false;
   function errorEvent(err) {
+    if (reporting) return true;
+    reporting = true;
+    try { return fireError(err); } finally { reporting = false; }
+  }
+  function fireError(err) {
     var e, at = null;
     // Onde o erro nasceu: a primeira linha da pilha.
     try { at = err && typeof err.stack === 'string' ? /\(?(\S+?):(\d+):(\d+)\)?$/m.exec(err.stack) : null; } catch (x) { /* `stack` da página */ }
@@ -855,7 +861,7 @@
       // Roda como um script da página; o valor não vira documento.
       var code = p[0].slice(11);
       try { code = decodeURIComponent(code.replace(/%(?![0-9a-f]{2})/gi, '%25')); } catch (e) { /* fica como está */ }
-      setTimeout(function () { (0, G.eval)(code); }, 0);
+      setTimeout(function () { N.runUrl(code); }, 0);
       return;
     }
     if (p && p[9] && p[0].split('#')[0] === cur[0].split('#')[0]) { setHash(cur[0], p[0], replace); return; }
@@ -1508,9 +1514,10 @@
     if (this.mode === 'navigate') throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.");
     this._v.cache = init.cache || (bi && bi.cache) || 'default';
     this._v.redirect = init.redirect || (bi && bi.redirect) || 'follow';
-    this._v.referrer = 'about:client';
-    this._v.referrerPolicy = init.referrerPolicy || '';
-    this._v.integrity = init.integrity || '';
+    // Vazio é "sem Referer"; o endereço que a página escolher não muda nada.
+    this._v.referrer = (init.referrer === undefined ? bi && bi.referrer : init.referrer) === '' ? '' : 'about:client';
+    this._v.referrerPolicy = init.referrerPolicy || (bi && bi.referrerPolicy) || '';
+    this._v.integrity = String(init.integrity || (bi && bi.integrity) || '');
     this._v.keepalive = !!init.keepalive;
     if (init.body != null && (this.method === 'GET' || this.method === 'HEAD')) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
     var raw = init.body !== undefined ? init.body : base && base._body;
@@ -1525,7 +1532,9 @@
     if (b.type && !this.headers.has('content-type')) this.headers.set('content-type', b.type);
     def(this, '_i', {
       url: this.url, method: this.method, headers: this.headers, signal: this.signal,
-      credentials: this.credentials, mode: this.mode, cache: this.cache, redirect: this.redirect
+      credentials: this.credentials, mode: this.mode, cache: this.cache, redirect: this.redirect,
+      referrer: this.referrer, referrerPolicy: this.referrerPolicy,
+      integrity: this.integrity
     });
   }
   slots(Request.prototype, 'url method headers signal credentials mode cache redirect referrer referrerPolicy integrity keepalive destination duplex isHistoryNavigation');
@@ -1615,7 +1624,7 @@
   // tipo, bytesLocais)`. Devolve o id do pedido (0 para `blob:`).
   function rawFetch(o, cb) {
     if (o.url.indexOf('blob:') === 0) {
-      var blob = blobUrls[o.url];
+      var blob = N.mayConnect(o.url) && blobUrls[o.url];
       var deliver = function () {
         if (!blob) cb('blob inexistente');
         else cb(null, 200, 'OK', o.url, blob.type ? 'content-type: ' + blob.type + '\r\ncontent-length: ' + blob.size + '\r\n' : '', 0, false, 'basic', blob._b);
@@ -1631,7 +1640,7 @@
     o.headers.forEach(function (p) { flat.push(p[0], p[1]); });
     var body = null;
     if (o.body) body = o.body.bytes ? o.body.bytes : o.body.text;
-    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', last, o.by || 'fetch'].join(' ');
+    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', last, o.by || 'fetch', o.referrerPolicy || '-', o.integrity || ''].join(' ');
     return [flat, body, opts];
   }
 
@@ -1643,7 +1652,7 @@
   // pedido (0 para `blob:`).
   function rawStream(o, cb) {
     if (o.url.indexOf('blob:') === 0) {
-      var blob = blobUrls[o.url];
+      var blob = N.mayConnect(o.url) && blobUrls[o.url];
       setTimeout(function () {
         if (!blob) { cb('error', 'blob inexistente'); return; }
         cb('head', 200, 'OK', o.url, (blob.type ? 'content-type: ' + blob.type + '\r\n' : '') + 'content-length: ' + blob.size + '\r\n', false, 'basic');
@@ -1675,7 +1684,9 @@
         id = rawStream({
           url: ri.url, method: ri.method, headers: ri.headers._h,
           body: req._nobody ? null : req._bt,
-          mode: ri.mode, credentials: ri.credentials, redirect: ri.redirect, cache: ri.cache
+          mode: ri.mode, credentials: ri.credentials, redirect: ri.redirect, cache: ri.cache,
+          referrerPolicy: ri.referrer === '' ? 'no-referrer' : ri.referrerPolicy,
+          integrity: ri.integrity
         }, function (kind, a, b, c, d, e, f) {
           if (kind === 'head') {
             if (settled) return;
@@ -2285,7 +2296,8 @@
         return;
       case 'a':
       case 'area':
-        if (byUser || el.hasAttribute('download')) return;
+        if (byUser) return;
+        if (el.hasAttribute('download')) { if (el.href) N.download(el.href, el.getAttribute('download')); return; }
         var to = el.getAttribute('target') || '';
         if (!to || to.toLowerCase() === '_self') navTo(el.href, false);
         else if (N.targetNavigate(el.href, to)) return;
@@ -3441,6 +3453,12 @@
     rejection: function (promise, reason) {
       var e = trusted(G.PromiseRejectionEvent, 'unhandledrejection', { cancelable: true, promise: promise, reason: reason });
       if (dispatch(G, e)) N.error('Uncaught (in promise) ' + errText(reason), reason);
+    },
+    violation: function (doc, blocked, directive, policy, sample, how) {
+      dispatch(D, trusted(G.SecurityPolicyViolationEvent, 'securitypolicyviolation', {
+        bubbles: true, composed: true, documentURI: doc, referrer: D.referrer || '', blockedURI: blocked,
+        effectiveDirective: directive, violatedDirective: directive, originalPolicy: policy, sample: sample, disposition: how
+      }));
     },
     exception: reportException,
     errorEvent: errorEvent,

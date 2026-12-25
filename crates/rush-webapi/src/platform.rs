@@ -303,8 +303,13 @@ fn eval_global(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 /// Busca síncrona (o `importScripts` do Service Worker).
 fn fetch_sync(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let url = str_arg(rt, args, 0)?;
-    let loader = with(|s| s.loader.clone());
-    match loader.fetch_subresource(&url) {
+    let (loader, doc) = with(|s| (s.loader.clone(), s.url.href()));
+    let dest = rush_engine::Destination::Script;
+    let req = rush_engine::Request::subresource(&url, dest, Some(&doc));
+    match loader
+        .request(&req)
+        .map(rush_engine::Response::into_resource)
+    {
         Ok(r) if (200..300).contains(&r.status) => {
             let text = String::from_utf8_lossy(&r.body).to_string();
             let a = js_str(rt, &r.url);

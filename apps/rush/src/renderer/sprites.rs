@@ -17,7 +17,7 @@ impl Renderer {
         }
         p.requested_images
             .extend(reqs.iter().map(SpriteRequest::key));
-        let (nav, loader, tx) = (self.nav, self.loader.clone(), self.tx.clone());
+        let (nav, loader, tx) = (self.nav, self.guard.clone(), self.tx.clone());
         let fetch = move || {
             let send = |got| {
                 let _ = tx.send(Event::Sprite { nav, got });

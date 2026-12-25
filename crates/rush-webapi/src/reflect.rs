@@ -261,6 +261,7 @@ const REFLECT: &[(&str, &[Entry])] = &[
             ("as", "as", Enum(&[("audio", "audio"), ("document", "document"), ("embed", "embed"), ("fetch", "fetch"), ("font", "font"), ("image", "image"), ("json", "json"), ("manifest", "manifest"), ("object", "object"), ("report", "report"), ("script", "script"), ("sharedworker", "sharedworker"), ("style", "style"), ("track", "track"), ("video", "video"), ("worker", "worker"), ("xslt", "xslt")], Some(""), "")),
             ("crossOrigin", "crossorigin", Enum(CORS, None, "anonymous")),
             ("integrity", "integrity", Text),
+            ("nonce", "nonce", Text),
             ("hreflang", "hreflang", Text),
             ("disabled", "disabled", Bool),
             ("fetchPriority", "fetchpriority", Enum(PRIORITY, Some("auto"), "auto")),
@@ -281,6 +282,7 @@ const REFLECT: &[(&str, &[Entry])] = &[
             ("noModule", "nomodule", Bool),
             ("crossOrigin", "crossorigin", Enum(CORS, None, "anonymous")),
             ("integrity", "integrity", Text),
+            ("nonce", "nonce", Text),
             ("charset", "charset", Text),
             ("referrerPolicy", "referrerpolicy", Enum(REFERRER, Some(""), "")),
             ("fetchPriority", "fetchpriority", Enum(PRIORITY, Some("auto"), "auto")),
@@ -291,6 +293,7 @@ const REFLECT: &[(&str, &[Entry])] = &[
     (
         "HTMLStyleElement",
         &[
+            ("nonce", "nonce", Text),
             ("media", "media", Text),
             ("type", "type", Text),
         ],

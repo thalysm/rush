@@ -911,3 +911,62 @@ fn broadcast_reaches_same_origin_only() {
     // Sem origem, nada.
     assert!(h.call(99, "idb.databases", vec![]).is_err());
 }
+
+/// Tudo, um site ou um período: some da memória e do disco, e quem está
+/// aberto continua podendo guardar.
+#[test]
+fn clearing_leaves_nothing_in_memory_or_on_disk() {
+    let dir = tmp("limpa");
+    let fill = |h: &H, c: ClientId| {
+        setup(h, c);
+        h.ok(c, "cache.open", vec!["c".into()]);
+    };
+    let folders = || {
+        ["idb", "cache"]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(dir.join(d)).into_iter().flatten())
+            .count()
+    };
+    let has = |h: &H, o: &str| h.svc.inspect(o) != h.svc.inspect("https://nunca.test");
+    {
+        let h = H::new(Some(dir.clone()));
+        let _a = h.client(1, "https://a.test");
+        let _b = h.client(2, "https://b.test");
+        fill(&h, 1);
+        fill(&h, 2);
+        let of = |o: &str| o == "https://a.test";
+        let pick = Pick {
+            of: Some(&of),
+            ..Pick::default()
+        };
+        h.svc.clear(&pick);
+        assert!(!has(&h, "https://a.test") && has(&h, "https://b.test"));
+        assert_eq!(folders(), 2);
+        fill(&h, 1);
+        assert!(has(&h, "https://a.test"));
+    }
+    // Outra execução: a lista de nomes ainda diz de quem são as pastas.
+    let h = H::new(Some(dir.clone()));
+    let of = |o: &str| o.ends_with("a.test");
+    h.svc.clear(&Pick {
+        of: Some(&of),
+        ..Pick::default()
+    });
+    assert_eq!(folders(), 2);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    h.svc.clear(&Pick {
+        since: Some(later),
+        ..Pick::default()
+    });
+    assert!(has(&h, "https://b.test"), "nada mudou nesse período");
+    // Sem a lista (dados de uma versão antiga), "tudo" ainda é tudo.
+    drop(h);
+    std::fs::remove_file(dir.join("origins.txt")).unwrap();
+    let h = H::new(Some(dir.clone()));
+    h.svc.clear(&Pick::default());
+    assert_eq!(folders(), 0);
+    h.svc.freeze();
+    let _b = h.client(3, "https://b.test");
+    assert!(h.call(3, "cache.open", vec!["c".into()]).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

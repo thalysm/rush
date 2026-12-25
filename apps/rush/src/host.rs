@@ -30,12 +30,15 @@ use rush_ipc::{
     read_message, write_message, Commit, FetchRequest, Frame, Surface, ToBrowser, ToRenderer,
     Viewport, WsEventMsg,
 };
+use rush_net::csp::Referrer;
 
 use crate::convert;
 use crate::internal::AppLoader;
 use crate::platform::{self, Route};
 
+mod disposition;
 mod page_fetch;
+pub use disposition::percent;
 pub use page_fetch::police;
 use page_fetch::{document_origin, same_document, token, MediaLoader};
 
@@ -389,6 +392,9 @@ pub struct Host {
     pub sandbox: String,
     /// Tempo para criar o processo (ms).
     pub spawn_ms: f64,
+    /// Políticas do próximo documento ([`Host::protect`]): as CSP, o dono e
+    /// a do `Referer`.
+    protect: (Vec<(bool, String)>, String, u8),
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -513,6 +519,7 @@ impl Host {
             site: String::new(),
             sandbox,
             spawn_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            protect: Default::default(),
         })
     }
 
@@ -617,9 +624,25 @@ impl Host {
             .and_then(rush_sys::Child::cpu_time)
     }
 
+    /// Os cabeçalhos do próximo [`commit`](Self::commit) que dizem o que o
+    /// documento pode (CSP, `Referrer-Policy`), e o endereço que `'self'` quer
+    /// dizer neles (vazio: o do documento).
+    pub fn protect(&mut self, headers: &[(String, String)], owner: String) {
+        let mut policy = rush_net::csp::Policy::from_headers(headers);
+        policy.truncate(rush_ipc::MAX_POLICIES);
+        for (_, p) in &mut policy {
+            // Uma que não cabe na mensagem não pode sumir: fecha tudo.
+            if p.len() > rush_ipc::MAX_TEXT {
+                *p = "default-src 'none'".into();
+            }
+        }
+        self.protect = (policy, owner, Referrer::code(referrer_of(headers)));
+    }
+
     /// Entrega o documento buscado pelo navegador (ou o erro da busca) e
     /// trava o processo na origem dele.
     pub fn commit(&mut self, nav: u64, url: &str, res: Result<Resource, String>) {
+        let (policy, owner, referrer) = std::mem::take(&mut self.protect);
         let (final_url, commit) = match res {
             Ok(r) => (
                 r.url.clone(),
@@ -630,6 +653,9 @@ impl Host {
                     content_type: r.content_type,
                     body: r.body,
                     error: None,
+                    policy,
+                    owner,
+                    referrer,
                 },
             ),
             Err(e) => (
@@ -641,6 +667,9 @@ impl Host {
                     content_type: String::new(),
                     body: Vec::new(),
                     error: Some(e.chars().take(4000).collect()),
+                    policy: Vec::new(),
+                    owner: String::new(),
+                    referrer: 0,
                 },
             ),
         };
@@ -1307,8 +1336,10 @@ pub fn orb_should_strip(req: &Request, res: &Response) -> bool {
     let html = mime == "text/html";
     let xml = (mime == "text/xml" || mime == "application/xml" || mime.ends_with("+xml"))
         && !mime.contains("svg");
-    let opaque_fetch = matches!(req.destination, Destination::Fetch)
-        && res.kind == rush_engine::ResponseType::Opaque;
+    let opaque_fetch = matches!(
+        req.destination,
+        Destination::Fetch | Destination::EventSource
+    ) && res.kind == rush_engine::ResponseType::Opaque;
     json || ((html || xml) && nosniff) || opaque_fetch
 }
 
@@ -1874,33 +1905,6 @@ pub struct NavFetch {
     pub headers: Vec<(String, String)>,
 }
 
-/// Extrai `Some(Some(nome))` ou `Some(None)` quando `Content-Disposition` é `attachment`.
-pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String>> {
-    let mut parts = value.split(';');
-    let disp = parts.next()?.trim();
-    if !disp.eq_ignore_ascii_case("attachment") {
-        return None;
-    }
-    let mut name: Option<String> = None;
-    for part in parts {
-        let p = part.trim();
-        if let Some((k, v)) = p.split_once('=') {
-            let k = k.trim();
-            let v = v.trim().trim_matches('"');
-            if k.eq_ignore_ascii_case("filename*") {
-                let decoded = v.split("''").nth(1).unwrap_or(v);
-                if !decoded.is_empty() {
-                    name = Some(decoded.to_string());
-                    break;
-                }
-            } else if k.eq_ignore_ascii_case("filename") && !v.is_empty() && name.is_none() {
-                name = Some(v.to_string());
-            }
-        }
-    }
-    Some(name)
-}
-
 /// Busca o documento de uma navegação (no navegador, nunca no renderer),
 /// detectando respostas `Content-Disposition: attachment` para download.
 /// `on_download`: avisada assim que se sabe que é um arquivo, antes de ele
@@ -1934,6 +1938,14 @@ pub fn fetch_document_or_download(
         attachment: false,
         headers: Vec::new(),
     })
+}
+
+/// `Referrer-Policy` de uma resposta.
+pub fn referrer_of(headers: &[(String, String)]) -> Option<Referrer> {
+    let told = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("referrer-policy"));
+    told.rev().find_map(|(_, v)| Referrer::header(v))
 }
 
 /// Um formulário enviado por `POST` pela aba. `from`: endereço e origem de
@@ -2080,7 +2092,7 @@ impl BodySink for NavSink<'_> {
         head.body = Vec::new();
         let attachment = resp
             .header("content-disposition")
-            .and_then(|v| parse_content_disposition_attachment(&v));
+            .and_then(|v| disposition::attachment(&v));
         let ok = (200..300).contains(&resp.status);
         let renderable =
             crate::downloads::renderable_mime(&resp.header("content-type").unwrap_or_default());

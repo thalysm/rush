@@ -188,6 +188,9 @@ impl ContainerQuery {
     /// Lê o que vem depois de `@container`; `None` se a sintaxe não vale (a
     /// regra inteira cai).
     pub fn parse(t: &[Token]) -> Option<ContainerQuery> {
+        if crate::too_deep(t) {
+            return None;
+        }
         let t = trim(t);
         let (name, rest) = match t.first()? {
             Token::Ident(n) if !n.eq_ignore_ascii_case("not") => {
@@ -634,6 +637,9 @@ fn is_word(t: Option<&Token>, w: &str) -> bool {
 }
 
 fn query(t: &[Token]) -> Option<MediaQuery> {
+    if crate::too_deep(t) {
+        return None;
+    }
     let mut rest = t;
     let (mut not, mut only) = (false, false);
     if let Some(Token::Ident(k)) = rest.first() {

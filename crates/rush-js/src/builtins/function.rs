@@ -63,6 +63,7 @@ fn function_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         params.join(","),
         body
     );
+    rt.may_eval(&body)?;
     let code = rt.compile_script(&src, "anonymous")?;
     rt.run_code(code)
 }

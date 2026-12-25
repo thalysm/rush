@@ -613,7 +613,10 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
 /// Analisa uma lista de seletores separados por vírgula. Um inválido
 /// invalida a lista: `None`.
 pub fn parse_selector_list(tokens: &[Token]) -> Option<Vec<Selector>> {
-    split_commas(tokens).map(parse_selector).collect()
+    if crate::too_deep(tokens) {
+        return None;
+    }
+    split_commas(tokens).map(read_selector).collect()
 }
 
 pub(crate) fn split_commas(tokens: &[Token]) -> impl Iterator<Item = &[Token]> {
@@ -645,7 +648,13 @@ fn trim_ws(mut t: &[Token]) -> &[Token] {
     t
 }
 
+/// Analisa um seletor. Aninhado demais é inválido.
 pub fn parse_selector(tokens: &[Token]) -> Option<Selector> {
+    (!crate::too_deep(tokens)).then(|| read_selector(tokens))?
+}
+
+/// O mesmo sem conferir a fundura, para quem já conferiu.
+fn read_selector(tokens: &[Token]) -> Option<Selector> {
     let tokens = trim_ws(tokens);
     if tokens.is_empty() {
         return None;
@@ -980,11 +989,20 @@ fn compound_list(args: &[Token]) -> Option<Vec<Compound>> {
     Some(out)
 }
 
+/// A lista só com compostos, se nenhum seletor tem combinador (casar é mais
+/// barato). Quem chama lê os argumentos uma vez só: ler de novo a cada nível
+/// dobraria o trabalho de `:not(:not(...))`.
+fn simple(list: Vec<Selector>) -> Result<Vec<Compound>, Vec<Selector>> {
+    if list.iter().any(|s| s.compounds.len() != 1) {
+        return Err(list);
+    }
+    Ok(list.into_iter().flat_map(|s| s.compounds).collect())
+}
+
 fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
     let compounds = compound_list;
-    // Seletores complexos (com combinadores) só quando a forma simples falha.
     // Pseudo-elementos não valem dentro de pseudo-classes.
-    let plain = |p: &[Token]| parse_selector(p).filter(|s| s.pseudo_element().is_none());
+    let plain = |p: &[Token]| read_selector(p).filter(|s| s.pseudo_element().is_none());
     let complex = |args: &[Token]| -> Option<Vec<Selector>> {
         let parts: Vec<&[Token]> = split_commas(args).collect();
         let list: Vec<Selector> = parts.iter().filter_map(|p| plain(p)).collect();
@@ -994,17 +1012,23 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
     let forgiving =
         |args: &[Token]| -> Vec<Selector> { split_commas(args).filter_map(plain).collect() };
     Some(match name {
-        "not" => match compounds(args) {
-            Some(c) => Pseudo::Not(c),
-            None => Pseudo::NotMatches(complex(args)?),
+        "not" => match simple(complex(args)?) {
+            Ok(c) => Pseudo::Not(c),
+            Err(l) => Pseudo::NotMatches(l),
         },
         "host" => Pseudo::Host(Some(compounds(args)?)),
         "host-context" => Pseudo::HostContext(compounds(args)?),
         "where" => Pseudo::Where(forgiving(args)),
-        "is" | "matches" | "-webkit-any" => match compounds(args) {
-            Some(c) => Pseudo::Is(c),
-            None => Pseudo::Matches(forgiving(args)),
-        },
+        "is" | "matches" | "-webkit-any" => {
+            let l = forgiving(args);
+            if l.len() < split_commas(args).count() {
+                return Some(Pseudo::Matches(l));
+            }
+            match simple(l) {
+                Ok(c) => Pseudo::Is(c),
+                Err(l) => Pseudo::Matches(l),
+            }
+        }
         "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
             let args = trim_ws(args);
             // `An+B of S` (só nos `nth-*-child`).
@@ -1038,7 +1062,7 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
                     Some(Token::Delim('~')) => (Combinator::SubsequentSibling, &part[1..]),
                     _ => (Combinator::Descendant, part),
                 };
-                let s = parse_selector(rest).filter(|s| s.pseudo_element().is_none())?;
+                let s = read_selector(rest).filter(|s| s.pseudo_element().is_none())?;
                 list.push((comb, s));
             }
             Pseudo::Has(list)

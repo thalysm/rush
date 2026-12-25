@@ -57,6 +57,11 @@ pub fn note_activation(host: u64) {
     }
 }
 
+/// Quando foi o último gesto naquele processo.
+pub fn last_activation(host: u64) -> Option<Instant> {
+    activation().lock().ok()?.last.get(&host).copied()
+}
+
 /// Documento novo no processo: a ativação "pegajosa" recomeça.
 pub fn clear_activation(host: u64) {
     if let Ok(mut a) = activation().lock() {

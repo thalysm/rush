@@ -612,7 +612,7 @@ fn kind_of(d: Destination) -> Kind {
         Destination::Script => Kind::Script,
         Destination::Font => Kind::Font,
         Destination::Image => Kind::Image,
-        Destination::Fetch => Kind::Xhr,
+        Destination::Fetch | Destination::EventSource => Kind::Xhr,
         Destination::Other => Kind::Other,
     }
 }

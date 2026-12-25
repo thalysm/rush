@@ -42,6 +42,9 @@ enum Fmt {
     El(NodeId),
 }
 
+/// Elementos abertos que ainda descem um nível na árvore (o mesmo do Chrome).
+const MAX_DEPTH: usize = 512;
+
 /// Onde inserir: último filho de `parent`, ou antes de `before`.
 struct Place {
     parent: NodeId,
@@ -502,6 +505,18 @@ impl Builder {
         self.doc.insert_before(at.parent, node, at.before);
     }
 
+    /// Elemento que a pilha aberta pôs fundo demais: fica ao lado do pai em
+    /// vez de dentro dele, como no Chrome. Estilo, layout e pintura descem a
+    /// árvore, e 20.000 `<div>` abertos derrubavam a página.
+    fn put_element(&mut self, mut at: Place, el: NodeId) {
+        if self.stack.len() > MAX_DEPTH && at.before.is_none() {
+            if let Some(up) = self.doc.parent(at.parent) {
+                at.parent = up;
+            }
+        }
+        self.put(&at, el);
+    }
+
     fn insert_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -552,7 +567,7 @@ impl Builder {
             source: None,
             typed: None,
         }));
-        self.put(&at, el);
+        self.put_element(at, el);
         self.stack.push(el);
         el
     }

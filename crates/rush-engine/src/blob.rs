@@ -50,6 +50,10 @@ fn table() -> &'static Mutex<HashMap<String, Blob>> {
     T.get_or_init(Default::default)
 }
 
+/// Começo da URL dos bytes que um script deu a `new FontFace`: não são um
+/// pedido, e a política da página não os barra.
+pub const FONT_BYTES: &str = "blob:rush-font/";
+
 pub fn put(url: &str, bytes: Vec<u8>, content_type: &str) {
     if let Ok(mut t) = table().lock() {
         t.insert(

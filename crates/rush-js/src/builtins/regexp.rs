@@ -889,6 +889,8 @@ pub(crate) fn get_substitution(
             i += 1;
             continue;
         }
+        // Cada `$&` pode copiar o texto inteiro.
+        rt.check_str_len(out.len())?;
         let d = repl[i + 1];
         match d {
             0x24 => {
@@ -1070,6 +1072,7 @@ fn sym_replace(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
             if pos >= next {
                 acc.extend_from_slice(&su[next..pos]);
                 acc.extend_from_slice(&replacement);
+                rt.check_str_len(acc.len())?;
                 next = pos + matched.len();
             }
         }
@@ -1122,6 +1125,7 @@ fn replace_fast(
         }
         acc.extend_from_slice(&su[next..pos]);
         next = end;
+        rt.check_str_len(acc.len())?;
         if plain {
             acc.extend_from_slice(rep_units);
             continue;
@@ -1168,6 +1172,7 @@ fn replace_fast(
     if next < su.len() {
         acc.extend_from_slice(&su[next..]);
     }
+    rt.check_str_len(acc.len())?;
     Ok(rt.units_value(acc))
 }
 

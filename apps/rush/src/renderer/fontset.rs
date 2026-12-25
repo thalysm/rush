@@ -19,7 +19,7 @@ impl Renderer {
         if let Some(js) = p.js.as_mut() {
             js.web().fonts_loading(keys.iter().cloned());
         }
-        let (nav, loader, tx) = (self.nav, self.loader.clone(), self.tx.clone());
+        let (nav, loader, tx) = (self.nav, self.guard.clone(), self.tx.clone());
         let spawned = std::thread::Builder::new()
             .name("rush-dyn-fonts".into())
             .spawn(move || {

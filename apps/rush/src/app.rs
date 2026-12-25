@@ -60,6 +60,7 @@ mod panels;
 mod picker;
 mod reading;
 mod rescue;
+mod saves;
 mod script;
 mod sheet;
 mod shot;
@@ -1126,6 +1127,7 @@ impl App {
         }
         if let Some(h) = content.and_then(|c| c.host.as_mut()) {
             h.send(&entry);
+            h.protect(&headers, String::new());
             h.set_fresh(fresh);
             h.commit(seq, &url, result);
         }
@@ -1185,6 +1187,7 @@ impl App {
         }
         self.cfg.mark_session();
         self.x.popups.remove(&id);
+        self.forget_saves(id);
         self.x.cert_errors.remove(&id);
         self.fill_forget_tab(id);
         if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
@@ -1777,6 +1780,11 @@ impl App {
             ToBrowser::SavePdf { filename, data } => self.save_open_pdf(id, &filename, data),
             ToBrowser::Download { url, filename } => {
                 self.start_download_from_page(id, url, filename);
+            }
+            ToBrowser::Save(c) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_page_save(id, hid, c);
+                }
             }
             ToBrowser::PickFile {
                 id: pick_id,

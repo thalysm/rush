@@ -5,6 +5,9 @@ use std::hash::Hasher;
 
 use crate::lexer::FastHasher;
 
+/// Unidades de 16 bits num texto, no máximo (perto do limite do V8).
+pub(crate) const MAX_LEN: usize = (1 << 29) - 24;
+
 #[derive(Clone, Debug)]
 pub enum JsString {
     Latin1(Box<[u8]>),

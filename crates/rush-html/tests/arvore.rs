@@ -143,3 +143,33 @@ fn entidades_nomeadas() {
         ("&#x80;&#0;", "€\u{fffd}"),
     ]);
 }
+
+/// A árvore não passa de 512 níveis, sem perder nenhum elemento nem texto.
+#[test]
+fn arvore_tem_fundo() {
+    for tag in ["div", "span", "b", "svg", "ul><li"] {
+        let n = 20_000;
+        let d = parse(&format!(
+            "<!DOCTYPE html>{}fim",
+            format!("<{tag}>").repeat(n)
+        ));
+        let depth = |mut id: NodeId| {
+            let mut k = 0;
+            while let Some(p) = d.parent(id) {
+                id = p;
+                k += 1;
+            }
+            k
+        };
+        let all: Vec<NodeId> = d.descendants(NodeId::ROOT).collect();
+        let deepest = all.iter().map(|&id| depth(id)).max().unwrap();
+        assert!((500..=514).contains(&deepest), "{tag}: {deepest}");
+        assert!(all.len() > n, "{tag}");
+        assert_eq!(d.text_content(NodeId::ROOT), "fim", "{tag}");
+    }
+    // Fechar as tags volta ao nível certo.
+    let (open, close) = ("<div>".repeat(600), "</div>".repeat(600));
+    let d = parse(&format!("<!DOCTYPE html>{open}{close}<p id=x>"));
+    let p = d.descendants(NodeId::ROOT).find(|&n| d.is_tag(n, "p"));
+    assert!(d.is_tag(d.parent(p.unwrap()).unwrap(), "body"));
+}

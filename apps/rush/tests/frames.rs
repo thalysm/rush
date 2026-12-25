@@ -405,7 +405,8 @@ fn embedding_rules_are_enforced() {
     let pages: Vec<(&'static str, &'static str, &'static str)> = vec![
         (
             "/",
-            "Content-Security-Policy: frame-src http: data:\r\n",
+            // `file:`: a política deixa, quem recusa é o navegador.
+            "Content-Security-Policy: frame-src http: data: file:\r\n",
             concat!(
                 "<!doctype html><body>",
                 title_log!(),
@@ -543,7 +544,8 @@ fn dialogs_answer_the_script_and_a_sandboxed_frame_has_none() {
             "",
             "<body style='margin:0;height:100px' onclick=\"document.title=\
              [alert('a'),confirm('c'),prompt('p','x')].map(String).join('|')\">\
-             <iframe src='/f' sandbox='allow-scripts' style='position:absolute;top:200px'></iframe>\
+             <iframe src='/f' sandbox='allow-scripts' style='position:absolute;top:200px'\
+             onload=\"document.title='pronto'\"></iframe>\
              <script>addEventListener('beforeunload',function(e){alert('sai');e.preventDefault()});\
              onmessage=function(e){document.title=e.data}</script>",
         ),

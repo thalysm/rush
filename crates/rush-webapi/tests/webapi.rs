@@ -644,13 +644,15 @@ fn animation_frames_follow_the_page_clock() {
         &[],
     );
     settle(&mut page, &mut web);
+    // Um intervalo maior do que o tempo real que o teste leva.
+    web.set_frame_interval(1000.0);
     let before = eval(&mut page, &mut web, "frames_n");
     // Sem o relógio andar, nenhum quadro novo.
     for _ in 0..50 {
         web.run_animation_frame(&mut page);
     }
     let same = eval(&mut page, &mut web, "frames_n");
-    web.advance_clock(rush_webapi::FRAME_MS);
+    web.advance_clock(1000.0);
     web.run_animation_frame(&mut page);
     let after = eval(&mut page, &mut web, "frames_n");
     assert_eq!(before, same);

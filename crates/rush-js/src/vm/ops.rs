@@ -322,18 +322,29 @@ impl Runtime {
         })
     }
 
-    pub(crate) fn concat_strings(&mut self, a: StrRef, b: StrRef) -> Value {
-        if self.heap.str_len(a) == 0 {
-            return Value::String(b);
+    pub(crate) fn concat_strings(&mut self, a: StrRef, b: StrRef) -> JsResult<Value> {
+        let (la, lb) = (self.heap.str_len(a), self.heap.str_len(b));
+        if la == 0 {
+            return Ok(Value::String(b));
         }
-        if self.heap.str_len(b) == 0 {
-            return Value::String(a);
+        if lb == 0 {
+            return Ok(Value::String(a));
         }
+        self.check_str_len(la + lb)?;
         let s = self.heap.concat(a, b);
         if self.in_native {
             self.temp_roots.push(Value::String(s));
         }
-        Value::String(s)
+        Ok(Value::String(s))
+    }
+
+    /// `RangeError` se um texto de `len` unidades não cabe no motor. Sem isto
+    /// `s += s` num laço pede mais memória do que há, e o processo cai.
+    pub(crate) fn check_str_len(&mut self, len: usize) -> JsResult<()> {
+        if len > crate::string::MAX_LEN {
+            return Err(self.range_error("Invalid string length"));
+        }
+        Ok(())
     }
 
     /// Operador `+`.
@@ -342,7 +353,7 @@ impl Runtime {
             return Ok(Value::Number(x + y));
         }
         if let (Value::String(x), Value::String(y)) = (a, b) {
-            return Ok(self.concat_strings(x, y));
+            return self.concat_strings(x, y);
         }
         let mark = self.temp_roots.len();
         let r = self.add_slow(a, b);
@@ -359,7 +370,7 @@ impl Runtime {
             let sa = self.to_string(pa)?;
             self.temp_roots.push(Value::String(sa));
             let sb = self.to_string(pb)?;
-            return Ok(self.concat_strings(sa, sb));
+            return self.concat_strings(sa, sb);
         }
         if matches!(pa, Value::BigInt(_)) || matches!(pb, Value::BigInt(_)) {
             return self.bigint_binop(Op::Add, pa, pb);

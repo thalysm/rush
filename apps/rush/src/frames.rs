@@ -32,6 +32,7 @@ use rush_ipc::{
     Button, Disposition, DragIn, DragOver, IRect, InputEvent, PermissionKind, ToBrowser,
     ToRenderer, Viewport,
 };
+use rush_net::csp::{Policy, Referrer};
 
 use crate::adblock;
 use crate::host::{self, site_of, FrameLock, Host, HostEvent, NavFetch, Sink};
@@ -117,11 +118,32 @@ struct Doc {
     url: String,
     /// `None`: origem opaca.
     origin: Option<String>,
-    /// Políticas CSP dos cabeçalhos (`frame-src`).
-    csp: Vec<String>,
+    /// Políticas CSP dos cabeçalhos; `true`: só avisam.
+    policy: Vec<(bool, String)>,
+    referrer: Option<Referrer>,
+    /// O que `'self'` quer dizer nelas, se o documento herdou as de quem o
+    /// fez (`srcdoc`, `blob:`, `data:`).
+    owner: String,
     /// O renderer já está com este documento (mensagens de antes são do
     /// anterior).
     live: bool,
+}
+
+impl Doc {
+    /// O endereço de que as políticas do documento falam.
+    fn base(&self) -> &str {
+        match self.owner.as_str() {
+            "" => &self.url,
+            o => o,
+        }
+    }
+}
+
+fn csp_header(report_only: bool) -> &'static str {
+    match report_only {
+        true => "content-security-policy-report-only",
+        false => "content-security-policy",
+    }
 }
 
 struct Node {
@@ -245,6 +267,19 @@ fn own_address(s: &FrameSource) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+/// O documento de uma URL `data:`: está todo no endereço, não há o que buscar.
+fn data_document(url: &str) -> Result<FrameSource, String> {
+    let (content_type, body) = rush_engine::data_url(url).ok_or("endereço data: inválido")?;
+    if !crate::downloads::renderable_mime(&content_type) {
+        return Err("este tipo de arquivo não abre num quadro".into());
+    }
+    Ok(FrameSource::Inline {
+        url: url.to_string(),
+        content_type,
+        body,
+    })
 }
 
 /// Um quadro pode levar a página de cima embora? `same`: é da mesma origem
@@ -544,7 +579,9 @@ impl Frames {
             num,
             url: url.to_string(),
             origin: origin_of(url),
-            csp: header_all(headers, "content-security-policy"),
+            policy: Policy::from_headers(headers),
+            referrer: host::referrer_of(headers),
+            owner: String::new(),
             live: false,
         };
     }
@@ -791,7 +828,7 @@ impl Frames {
             source,
             sandbox,
             allow,
-            no_referrer,
+            referrer_policy,
         } = open
         else {
             return out;
@@ -853,7 +890,16 @@ impl Frames {
             n.granted = granted;
             n.allow = allow;
         }
-        self.load(env, root, id, parent, source, None, no_referrer, &mut out);
+        self.load(
+            env,
+            root,
+            id,
+            parent,
+            source,
+            None,
+            Referrer::from_code(referrer_policy),
+            &mut out,
+        );
         out
     }
 
@@ -867,7 +913,7 @@ impl Frames {
         from: u32,
         source: FrameSource,
         post: Option<PostBody>,
-        no_referrer: bool,
+        referrer: Option<Referrer>,
         out: &mut Vec<Effect>,
     ) {
         let nav = self.next_nav;
@@ -876,17 +922,25 @@ impl Frames {
             FrameSource::Url(u) | FrameSource::Inline { url: u, .. } => u.clone(),
         };
         let asker = self.doc(from).cloned().unwrap_or_default();
-        let blocked = own_address(&source).and_then(|()| self.refuse(id, &url, &asker));
+        let mut blocked = own_address(&source).and_then(|()| self.refuse(id, &url, &asker));
+        let mut source = source;
+        if matches!(&source, FrameSource::Url(u) if u.starts_with("data:")) {
+            match data_document(&url) {
+                Ok(s) => source = s,
+                Err(e) => blocked = blocked.and(Err(e)),
+            }
+        }
         let context = self.context(id, &url);
         let Some(n) = self.nodes.get_mut(&id) else {
             return;
         };
         n.nav = nav;
         n.loading = true;
-        n.referrer = match (no_referrer, url.as_str()) {
-            (true, _) => String::new(),
-            (false, "about:blank" | "about:srcdoc") => asker.url.clone(),
-            (false, u) => rush_net::referrer_for(&asker.url, u),
+        let policy = referrer.or(asker.referrer).unwrap_or_default();
+        n.referrer = match url.as_str() {
+            _ if policy == Referrer::NoReferrer => String::new(),
+            "about:blank" | "about:srcdoc" => asker.url.clone(),
+            u => rush_net::referrer_for(&asker.url, u, policy),
         };
         let js = n.granted.has(Allowed::SCRIPTS);
         let downloads = n.granted.has(Allowed::DOWNLOADS);
@@ -923,6 +977,9 @@ impl Frames {
             FrameSource::Url(_) => None,
         };
         if let Some((url, content_type, body)) = inline {
+            let told = asker
+                .referrer
+                .map(|p| ("referrer-policy".to_string(), p.name().to_string()));
             let doc = NavFetch {
                 resource: Resource {
                     url: url.clone(),
@@ -931,11 +988,18 @@ impl Frames {
                     body,
                 },
                 attachment: false,
-                headers: Vec::new(),
+                // A política de quem o fez vale para ele.
+                headers: asker
+                    .policy
+                    .iter()
+                    .map(|(report_only, p)| (csp_header(*report_only).into(), p.clone()))
+                    .chain(told)
+                    .collect(),
             };
             // `blob:`, `srcdoc` e `about:blank` têm a origem de quem os fez.
             if let Some(n) = self.nodes.get_mut(&id) {
                 n.doc.origin = asker.origin.clone();
+                n.doc.owner = asker.base().to_string();
             }
             self.commit(env, root, id, nav, &url, Ok(doc), out);
             return;
@@ -951,7 +1015,8 @@ impl Frames {
         req.mode = RequestMode::Navigate;
         req.credentials = Credentials::Include;
         req.origin = Some(asker.origin.clone().unwrap_or_else(|| "null".into()));
-        req.referrer = (!no_referrer && is_http(&asker.url)).then(|| asker.url.clone());
+        req.referrer = is_http(&asker.url).then(|| asker.url.clone());
+        req.asker.referrer = Some(policy);
         req.top_site = Some(context);
         if self.fresh {
             req.cache = rush_engine::CacheMode::Reload;
@@ -1066,7 +1131,7 @@ impl Frames {
 
     /// `frame-src` da página de fora deixa `url`?
     fn frame_src(&self, parent: &Doc, url: &str) -> Result<(), String> {
-        if rush_net::csp::allows_frame(&parent.csp, url, &parent.url) {
+        if rush_net::csp::allows_frame(&parent.policy, url, parent.base()) {
             Ok(())
         } else {
             Err(
@@ -1172,9 +1237,10 @@ impl Frames {
         let Some(n) = self.nodes.get_mut(&id) else {
             return;
         };
-        let csp = header_all(&headers, "content-security-policy");
+        let policy = Policy::from_headers(&headers);
         let mut allowed = n.granted;
-        for p in csp.iter().flat_map(|h| h.split(',')) {
+        let strict = policy.iter().filter(|(report_only, _)| !report_only);
+        for p in strict.flat_map(|(_, h)| h.split(',')) {
             if let Some(s) = rush_net::csp::Csp::parse(p).sandbox() {
                 allowed = allowed.and(Allowed::parse(&s));
             }
@@ -1203,13 +1269,19 @@ impl Frames {
             n.host = new_host(env, root, js);
             n.shown = false;
         }
+        let owner = match scheme {
+            "blob" | "about" | "data" if !failed => std::mem::take(&mut n.doc.owner),
+            _ => String::new(),
+        };
         n.allowed = allowed;
         n.failed = failed;
         n.doc = Doc {
             num: n.doc.num + 1,
             url: final_url,
             origin: origin.clone(),
-            csp,
+            policy,
+            referrer: host::referrer_of(&headers),
+            owner: owner.clone(),
             live: false,
         };
         n.videos.clear();
@@ -1239,6 +1311,7 @@ impl Frames {
         // A árvore vai antes do documento: os scripts dele já leem `parent`.
         self.send_tree(root);
         if let Some(h) = self.nodes.get_mut(&id).and_then(|n| n.host.as_mut()) {
+            h.protect(&headers, owner);
             h.set_fresh(self.fresh);
             h.commit(nav, url, res);
         }
@@ -1561,7 +1634,7 @@ impl Frames {
                 log(|| format!("quadro {to} não pode abrir {scheme}:"));
                 return;
             }
-            self.load(env, root, to, from, FrameSource::Url(url), post, false, out);
+            self.load(env, root, to, from, FrameSource::Url(url), post, None, out);
         }
     }
 
@@ -1627,7 +1700,10 @@ impl Frames {
 
     fn on_message(&mut self, env: &Env, root: &Host, id: u32, m: ToBrowser) -> Vec<Effect> {
         let mut out = Vec::new();
-        if let ToBrowser::Open { url, .. } | ToBrowser::OpenWindow { url, .. } = &m {
+        if let ToBrowser::Open { url, .. }
+        | ToBrowser::OpenWindow { url, .. }
+        | ToBrowser::Download { url, .. } = &m
+        {
             if self.doc(id).map_or(true, |d| reaches_disk(&d.url, url)) {
                 return out;
             }
@@ -1720,7 +1796,7 @@ impl Frames {
                         id,
                         FrameSource::Url(url),
                         None,
-                        false,
+                        None,
                         &mut out,
                     );
                 }
@@ -1822,6 +1898,13 @@ impl Frames {
                 let rights = self.nodes.get(&id).map_or(Allowed(0), |n| n.allowed);
                 if rights.has(Allowed::DOWNLOADS) {
                     out.push(Effect::Tab(m));
+                }
+            }
+            ToBrowser::Save(_) => {
+                let n = self.nodes.get(&id);
+                let host = n.filter(|n| n.allowed.has(Allowed::DOWNLOADS));
+                if let Some(h) = host.and_then(|n| n.host.as_ref()) {
+                    out.push(Effect::Ask(h.id, m));
                 }
             }
             ToBrowser::RequestPermission { id: rid, kind, .. } => {
@@ -2548,6 +2631,25 @@ mod tests {
             assert!(!inline(bad), "{bad}");
         }
         assert!(own_address(&FrameSource::Url("https://banco.test/".into())).is_ok());
+    }
+
+    /// O quadro `data:` abre com o que está no endereço, sem a origem de quem
+    /// o pôs ali.
+    #[test]
+    fn a_data_frame_belongs_to_nobody() {
+        let Ok(FrameSource::Inline {
+            content_type, body, ..
+        }) = data_document("data:text/html,<script>x</script>")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (content_type.as_str(), &body[..8]),
+            ("text/html", &b"<script>"[..])
+        );
+        assert_eq!(rush_engine::origin_of("data:text/html,x"), None);
+        assert!(data_document("data:application/zip,x").is_err());
+        assert!(data_document("data:text/html").is_err());
     }
 
     #[test]

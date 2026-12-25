@@ -113,6 +113,9 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             content_type: "text/html; charset=utf-8".into(),
             body: b"<p>oi</p>".to_vec(),
             error: None,
+            policy: vec![(false, "img-src 'self'".into()), (true, "x".into())],
+            owner: "https://exemplo.com/".into(),
+            referrer: 8,
         }),
         ToRenderer::Commit(Commit {
             nav: 4,
@@ -121,6 +124,9 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             content_type: String::new(),
             body: Vec::new(),
             error: Some("DNS falhou".into()),
+            policy: Vec::new(),
+            owner: String::new(),
+            referrer: 0,
         }),
         ToRenderer::Resize {
             view: Viewport {
@@ -575,7 +581,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             source: FrameSource::Url("https://a.com/".into()),
             sandbox: Some(String::new()),
             allow: "fullscreen".into(),
-            no_referrer: true,
+            referrer_policy: 1,
         }),
         ToBrowser::Frames(FrameOut::Open {
             node: 7,
@@ -588,7 +594,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             },
             sandbox: None,
             allow: String::new(),
-            no_referrer: false,
+            referrer_policy: 0,
         }),
         ToBrowser::Frames(FrameOut::Renamed {
             node: 7,
@@ -677,6 +683,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
                 referrer: Some("https://a.com/".into()),
                 origin: Some("https://a.com".into()),
                 destination: 5,
+                referrer_policy: 3,
             },
         },
         ToBrowser::Fetch {
@@ -887,6 +894,14 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             url: "https://a.com/file.zip".into(),
             filename: Some("file.zip".into()),
         },
+        ToBrowser::Save(crate::SaveChunk {
+            id: 3,
+            first: true,
+            last: false,
+            filename: Some("notas.csv".into()),
+            mime: "text/csv".into(),
+            data: b"a,b".to_vec(),
+        }),
         ToBrowser::GetStorage {
             id: 7,
             url: "https://a.com/app".into(),

@@ -609,7 +609,7 @@
        { key: 'privacy.doh_url', type: 'text', label: 'Endereço do servidor', desc: 'Sem um endereço, vale o DNS do sistema.', placeholder: 'https://dns.exemplo.com/dns-query', width: '340px',
          show: function () { return S.privacy.doh !== 'off' && S.privacy.doh_server === 'custom'; } }],
       [{ key: 'privacy.languages', type: 'list', col: true, label: 'Idiomas preferidos', desc: 'Em ordem de preferência; vão no cabeçalho Accept-Language.', placeholder: 'pt-BR' }],
-      [{ key: 'privacy.clear_cookies_on_exit', type: 'switch', label: 'Apagar cookies ao fechar' },
+      [{ key: 'privacy.clear_cookies_on_exit', type: 'switch', label: 'Apagar cookies e dados de sites ao fechar' },
        { key: 'privacy.clear_cache_on_exit', type: 'switch', label: 'Esvaziar o cache ao fechar' },
        { key: 'privacy.clear_history_on_exit', type: 'switch', label: 'Apagar o histórico ao fechar' },
        { type: 'clearnow', label: 'Apagar agora', desc: 'Não dá para desfazer.' }]
@@ -687,10 +687,10 @@
           return b;
         };
         return { el: h('div', { class: 'inline' }, [
-          mk('Cookies', ['cookies'], 'Cookies apagados.'),
+          mk('Cookies e dados de sites', ['cookies'], 'Cookies e dados de sites apagados.'),
           mk('Cache', ['cache'], 'Cache esvaziado.'),
           mk('Histórico', ['history'], 'Histórico apagado.'),
-          mk('Tudo', ['cookies', 'cache', 'history'], 'Cookies, cache e histórico apagados.')]), update: function () {} };
+          mk('Tudo', ['cookies', 'cache', 'history'], 'Cookies, dados de sites, cache e histórico apagados.')]), update: function () {} };
       }
       case 'links':
         return { el: h('div', { class: 'inline' }, item.links.map(function (l) {

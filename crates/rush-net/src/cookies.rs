@@ -193,6 +193,12 @@ impl CookieJar {
         {
             return None;
         }
+        // Sem nome, o valor inteiro volta ao servidor: não pode se passar
+        // por um cookie de nome protegido.
+        let low = value.to_ascii_lowercase();
+        if name.is_empty() && (low.starts_with("__host-") || low.starts_with("__secure-")) {
+            return None;
+        }
         let mut max_age: Option<i64> = None;
         let mut expires: Option<i64> = None;
         let mut domain: Option<String> = None;

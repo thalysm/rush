@@ -207,6 +207,22 @@ pub fn clients_of(origin: &str) -> Vec<(u64, Client)> {
         .unwrap_or_default()
 }
 
+/// Os documentos abertos e a chave de armazenamento de cada um.
+pub fn storage_keys() -> Vec<(u64, String)> {
+    let ids: Vec<u64> = clients()
+        .lock()
+        .map(|c| {
+            c.iter()
+                .filter(|(_, c)| c.storage)
+                .map(|(id, _)| *id)
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.into_iter()
+        .filter_map(|id| Some((id, service().origin_of(id)?)))
+        .collect()
+}
+
 /// Evento de plataforma para um documento.
 pub fn event(id: u64, name: &str, data: PVal) -> bool {
     match client(id) {

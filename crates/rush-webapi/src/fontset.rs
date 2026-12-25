@@ -217,7 +217,8 @@ fn new_face(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         let bytes = bytes_of(rt, arg(args, 1))?;
         let url = with(|s| {
             s.fonts.next_blob += 1;
-            format!("blob:rush-font/{}/{}", s.doc.serial(), s.fonts.next_blob)
+            let (doc, n) = (s.doc.serial(), s.fonts.next_blob);
+            format!("{}{doc}/{n}", blob::FONT_BYTES)
         });
         blob::put(&url, bytes, "");
         data = blob::hold(&url);

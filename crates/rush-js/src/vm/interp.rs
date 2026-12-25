@@ -1425,6 +1425,7 @@ impl Runtime {
     ) -> JsResult<Value> {
         let site = &code.evals[i as usize];
         let text = self.heap.str(src).to_rust();
+        self.may_eval(&text)?;
         let c = self.compile_eval_src(
             &text,
             code.strict,

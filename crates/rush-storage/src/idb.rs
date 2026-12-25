@@ -990,10 +990,10 @@ impl Idb {
 
     /// Apaga tudo de uma origem (limpar dados do site).
     pub fn clear_origin(&mut self, origin: &str) {
+        self.origins.remove(origin);
         if let Some(dir) = self.origin_dir(origin) {
             let _ = std::fs::remove_dir_all(dir);
         }
-        self.origins.remove(origin);
     }
 }
 

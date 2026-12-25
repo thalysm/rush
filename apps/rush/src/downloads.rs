@@ -16,10 +16,11 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use rush_engine::{BodySink, CacheMode, Request, ResourceLoader, Response};
+use rush_engine::{origin_of, BodySink, CacheMode, Request, RequestMode, ResourceLoader, Response};
 
 use crate::json::{self, Json};
 use crate::notify::{self, Notice};
@@ -344,7 +345,7 @@ impl Manager {
         let Some(it) = self.get_mut(id) else {
             return false;
         };
-        if it.state != State::InProgress {
+        if it.state != State::InProgress || made_here(&it.url) {
             return false;
         }
         it.control.store(PAUSE, Ordering::Relaxed);
@@ -539,9 +540,14 @@ impl DownloadSink {
                         Ok(()) => {
                             // Gerado aqui, não veio da internet.
                             if it.url != GENERATED {
+                                // De um `blob:` só se sabe que é da internet.
+                                let from = match made_here(&it.url) {
+                                    true => "about:internet",
+                                    false => &it.url,
+                                };
                                 let _ = rush_sys::mark_of_the_web(
                                     &it.path,
-                                    &it.url,
+                                    from,
                                     it.referrer.as_deref(),
                                 );
                             }
@@ -695,6 +701,10 @@ fn run(id: u64) {
         let mut req = Request::get(&it.url);
         req.cache = CacheMode::NoStore;
         req.referrer = it.referrer.clone();
+        // Quem pediu foi uma página: vale para os cookies (`SameSite`) o mesmo
+        // que valeria ao navegar para lá.
+        req.mode = RequestMode::Navigate;
+        req.origin = it.referrer.as_deref().and_then(origin_of);
         // `bytes=0-` também: o tamanho vem exato (sem compressão) e o 206
         // diz que dá para retomar depois.
         req.headers
@@ -750,6 +760,16 @@ fn choose(name: &str, place: Place) -> Option<Option<PathBuf>> {
     let dir = lock().dir();
     let _ = std::fs::create_dir_all(&dir);
     rush_sys::save_file_dialog(name, Some(&dir)).map(Some)
+}
+
+/// A página `page` pode baixar `url`? Só o que está na web; um arquivo do
+/// computador, só outra página que também é um arquivo dele.
+pub fn allowed(page: &str, url: &str) -> bool {
+    match url.split(':').next().unwrap_or_default() {
+        s if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => true,
+        s if s.eq_ignore_ascii_case("file") => !crate::frames::reaches_disk(page, url),
+        _ => false,
+    }
 }
 
 /// Começa um download novo. `None` se o usuário cancelou o "salvar como".
@@ -885,6 +905,41 @@ fn save(
     }
 }
 
+/// Endereço, na lista, de um arquivo feito por uma página.
+fn made_by(page: &str) -> String {
+    format!("blob:{}", origin_of(page).unwrap_or_else(|| "null".into()))
+}
+
+/// O arquivo não veio de um endereço: não há de onde baixar outra vez.
+fn made_here(url: &str) -> bool {
+    url == GENERATED || url.starts_with("blob:")
+}
+
+/// Salva um arquivo feito pela página `page`, que chega aos pedaços (um
+/// pedaço vazio diz que acabou).
+pub fn save_stream(name: Option<&str>, mime: &str, page: &str, from: &Receiver<Vec<u8>>) {
+    let resp = Response {
+        url: made_by(page),
+        status: 200,
+        headers: vec![("content-type".into(), mime.into())],
+        ..Response::default()
+    };
+    let name = name.unwrap_or("download");
+    let Some(mut sink) = begin_from_response(&resp, Some(name), Some(page.into())) else {
+        return;
+    };
+    let end = loop {
+        match from.recv_timeout(Duration::from_secs(60)) {
+            Ok(b) if b.is_empty() => break Ok(()),
+            Ok(b) if sink.data(&b) => {}
+            // Cancelado, ou o disco recusou (o motivo está no item).
+            Ok(_) => break Ok(()),
+            Err(_) => break Err("a página fechou antes do fim do arquivo".into()),
+        }
+    };
+    sink.complete(end);
+}
+
 impl DownloadSink {
     /// Termina um download que veio de uma navegação.
     pub fn complete(self, result: Result<(), String>) {
@@ -904,7 +959,7 @@ pub fn resume(id: u64) -> bool {
     let Some(it) = m.get_mut(id) else {
         return false;
     };
-    if !matches!(it.state, State::Paused | State::Failed) {
+    if !matches!(it.state, State::Paused | State::Failed) || made_here(&it.url) {
         return false;
     }
     // A thread antiga pode ainda estar saindo: controle novo.
@@ -923,8 +978,7 @@ pub fn retry(id: u64) -> bool {
     let (url, name, referrer) = {
         let m = lock();
         let Some(it) = m.get(id) else { return false };
-        // Uma captura de tela não tem de onde baixar outra vez.
-        if it.url == GENERATED {
+        if made_here(&it.url) {
             return false;
         }
         (it.url.clone(), it.name(), it.referrer.clone())
@@ -976,64 +1030,97 @@ pub fn downloads_dir() -> PathBuf {
 }
 
 /// Nome de arquivo seguro para o Windows: sem pastas, caracteres proibidos,
-/// pontos e espaços nas pontas, nem nomes reservados (`CON`, `NUL`...).
+/// pontos e espaços nas pontas, nem nomes reservados (`CON`, `NUL`...). Também
+/// saem os caracteres que não se veem: um deles inverte a leitura do que vem
+/// depois, e `fotogpj.exe` apareceria como `fotoexe.jpg`.
 pub fn sanitize_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
     let clean: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .filter(|&c| !c.is_control() && !invisible(c))
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
         .collect();
-    let trimmed = clean.trim_matches(|c: char| c == ' ' || c == '.');
+    let trimmed = clean.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() {
         return "download".to_string();
     }
-    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
-    let mut name = if reserved {
+    let mut name = if reserved(trimmed) {
         format!("_{trimmed}")
     } else {
         trimmed.to_string()
     };
-    if name.chars().count() > 200 {
+    // O limite do Windows (255) conta unidades de 16 bits; sobra lugar para
+    // `(2)` e `.part`.
+    if name.encode_utf16().count() > 200 {
         let ext = name
             .rsplit_once('.')
             .map(|(_, e)| e.to_string())
             .filter(|e| e.len() <= 10);
-        let keep: String = name.chars().take(180).collect();
+        let mut room = 180usize;
+        let keep: String = name
+            .chars()
+            .take_while(|c| {
+                let fits = room >= c.len_utf16();
+                room = room.saturating_sub(c.len_utf16());
+                fits
+            })
+            .collect();
         name = match ext {
             Some(e) => format!("{keep}.{e}"),
             None => keep,
         };
     }
+    // O Explorador segue atalhos sozinho, só de abrir a pasta.
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "lnk" | "scf" | "url" | "local") && name.contains('.') {
+        name.push_str(".download");
+    }
     name
+}
+
+/// Marcas de direção e espaços sem largura.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{61c}'
+            | '\u{ad}'
+            | '\u{feff}'
+    )
+}
+
+/// Nome que o Windows entende como um aparelho, com qualquer extensão, ou que
+/// muda como a pasta se comporta.
+fn reserved(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    if matches!(name.as_str(), "DESKTOP.INI" | "THUMBS.DB") {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    if matches!(
+        stem,
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    stem.strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            let mut c = n.chars();
+            matches!(
+                (c.next(), c.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
 }
 
 pub fn filename_from_url(url: &str) -> String {
     let no_frag = url.split(['?', '#']).next().unwrap_or(url);
     let seg = no_frag.rsplit('/').next().unwrap_or("download");
-    let decoded = percent_decode(seg);
+    let decoded = String::from_utf8_lossy(&crate::host::percent(seg)).into_owned();
     sanitize_filename(&decoded)
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn ext_for_mime(mime: &str) -> Option<&'static str> {
@@ -1135,11 +1222,47 @@ mod tests {
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename("COM1"), "_COM1");
         assert_eq!(sanitize_filename("company.txt"), "company.txt");
+        assert_eq!(sanitize_filename("com¹ .txt"), "_com¹ .txt");
+        assert_eq!(sanitize_filename("aux .tar.gz"), "_aux .tar.gz");
+        assert_eq!(sanitize_filename("conin$"), "_conin$");
+        assert_eq!(sanitize_filename("Desktop.ini"), "_Desktop.ini");
+        assert_eq!(sanitize_filename("foto\u{202e}gpj.exe"), "fotogpj.exe");
+        assert_eq!(
+            sanitize_filename("a\u{200b}\u{2066}b\u{feff}.txt"),
+            "ab.txt"
+        );
+        assert_eq!(sanitize_filename("\u{202e}. \u{a0}"), "download");
+        assert_eq!(sanitize_filename("nota.LNK"), "nota.LNK.download");
+        assert_eq!(sanitize_filename("url"), "url");
+        assert_eq!(sanitize_filename("résumé.txt"), "résumé.txt");
+        let long = sanitize_filename(&format!("{}.pdf", "😀".repeat(200)));
+        assert!(long.encode_utf16().count() < 200 && long.ends_with("😀.pdf"));
         assert_eq!(
             filename_from_url("https://x.test/a%20b.zip?x=1#f"),
             "a b.zip"
         );
         assert_eq!(filename_from_url("https://x.test/"), "download");
+        assert_eq!(filename_from_url("https://x.test/a%C3%A9%2"), "aé%2");
+        assert_eq!(filename_from_url("https://x.test/a%é.t%78"), "a%é.tx");
+    }
+
+    /// Página da web não copia arquivos do computador para Downloads.
+    #[test]
+    fn pages_download_only_from_the_web() {
+        let web = "https://a.test/";
+        for (page, url, want) in [
+            (web, "https://b.test/x", true),
+            (web, "HTTP://b.test/x", true),
+            (web, "file:///C:/Windows/win.ini", false),
+            (web, "FILE:///C:/Windows/win.ini", false),
+            ("about:blank", "file:///C:/Windows/win.ini", false),
+            ("file:///C:/a.html", "file:///C:/b.txt", true),
+            (web, "about:screenshot", false),
+            (web, "rush:x", false),
+            (web, "", false),
+        ] {
+            assert_eq!(allowed(page, url), want, "{page} {url}");
+        }
         assert!(renderable_mime("text/html; charset=utf-8"));
         assert!(renderable_mime("image/svg+xml"));
         assert!(!renderable_mime("application/octet-stream"));

@@ -271,6 +271,16 @@ fn ask(s: &mut State, h: u64, key: &str) {
     if !s.imgs.asked.insert(h) {
         return;
     }
+    // Estes não passam pela rede, onde a política da página é conferida.
+    let local = key.starts_with("data:") || key.starts_with("blob:");
+    if local
+        && !s
+            .policy
+            .allows(rush_csp::Kind::Image, key, &Default::default())
+    {
+        settle(s, h, None);
+        return;
+    }
     if key.starts_with("data:") {
         let size = rush_engine::decode_data_uri(key).and_then(|(b, ct)| measure(s, &b, &ct));
         settle(s, h, size);

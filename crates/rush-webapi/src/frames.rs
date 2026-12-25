@@ -5,8 +5,10 @@
 //! outros quadros por `postMessage`. As janelas e o que uma origem pode ver
 //! da outra estão em `frames.js`. Iframes vazios, `about:blank` e `srcdoc`
 //! continuam aqui dentro (mesma origem, ver `prelude.js`), menos o `srcdoc`
-//! com `sandbox` sem `allow-same-origin`, que é de outra origem.
+//! com `sandbox` sem `allow-same-origin`, que é de outra origem, e o que tem
+//! script para rodar: aqui dentro ele só teria o DOM.
 
+use rush_csp::Referrer;
 use rush_dom::{Document, NodeId};
 use rush_engine::Page;
 use rush_ipc::frames::{
@@ -123,15 +125,26 @@ impl FrameState {
 fn source_of(doc: &Document, n: NodeId, base: &str) -> Option<FrameSource> {
     let e = doc.element(n)?;
     if let Some(html) = e.attr("srcdoc") {
-        let s = e.attr("sandbox")?;
-        if Allowed::parse(s).has(Allowed::SAME_ORIGIN) {
+        let may = e.attr("sandbox").map_or(Allowed::ALL, Allowed::parse);
+        let alive = may.has(Allowed::SCRIPTS) && has_script(html);
+        if may.has(Allowed::SAME_ORIGIN) && !alive {
             return None;
         }
-        let base = base.replace('&', "&amp;").replace('"', "&quot;");
+        let quoted = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;");
+        let mut body = String::from("<!doctype html>");
+        // As políticas dos cabeçalhos vão pelo navegador; as dos `<meta>`,
+        // junto.
+        for p in rush_engine::meta_policies(doc) {
+            let p = quoted(&p);
+            body.push_str(&format!(
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"{p}\">"
+            ));
+        }
+        body.push_str(&format!("<base href=\"{}\">{html}", quoted(base)));
         return Some(FrameSource::Inline {
             url: "about:srcdoc".into(),
             content_type: "text/html; charset=utf-8".into(),
-            body: format!("<!doctype html><base href=\"{base}\">{html}").into_bytes(),
+            body: body.into_bytes(),
         });
     }
     let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty())?;
@@ -151,6 +164,12 @@ fn source_of(doc: &Document, n: NodeId, base: &str) -> Option<FrameSource> {
     }
 }
 
+/// Há `<script` no HTML?
+fn has_script(html: &str) -> bool {
+    let b = html.as_bytes();
+    b.windows(7).any(|w| w.eq_ignore_ascii_case(b"<script"))
+}
+
 /// `s` até `max` bytes, sem partir um caractere.
 fn clipped(mut s: String, max: usize) -> String {
     if s.len() > max {
@@ -167,7 +186,6 @@ fn open_of(doc: &Document, n: NodeId, base: &str, gen: u32) -> Option<FrameOut> 
     let source = source_of(doc, n, base)?;
     let e = doc.element(n)?;
     let text = |k: &str| e.attr(k).unwrap_or("").to_string();
-    let policy = text("referrerpolicy").to_ascii_lowercase();
     let mut allow = text("allow");
     if e.attr("allowfullscreen").is_some() {
         allow.push_str("; fullscreen *");
@@ -180,7 +198,7 @@ fn open_of(doc: &Document, n: NodeId, base: &str, gen: u32) -> Option<FrameOut> 
         // Os dois só liberam: cortados, restringem mais.
         sandbox: e.attr("sandbox").map(|s| clipped(s.to_string(), MAX_ATTR)),
         allow: clipped(allow, MAX_ATTR),
-        no_referrer: policy == "no-referrer",
+        referrer_policy: Referrer::code(Referrer::parse(&text("referrerpolicy"))),
     })
 }
 
@@ -299,11 +317,29 @@ pub(crate) fn update(s: &mut State, n: NodeId, entered: bool) {
     let base = s.base_url();
     s.frames.next += 1;
     let gen = s.frames.next;
-    let Some(open) = open_of(&s.doc, n, &base, gen) else {
+    let Some(mut open) = open_of(&s.doc, n, &base, gen) else {
         close(s, n);
         queue_load(s, n);
         return;
     };
+    if let FrameOut::Open {
+        referrer_policy: r @ 0,
+        ..
+    } = &mut open
+    {
+        *r = Referrer::code(s.policy.referrer());
+    }
+    if let FrameOut::Open {
+        source: src @ (FrameSource::Url(_) | FrameSource::Inline { .. }),
+        ..
+    } = &mut open
+    {
+        let (FrameSource::Url(u) | FrameSource::Inline { url: u, .. }) = &*src;
+        let by = rush_csp::Asker::default();
+        if u != "about:srcdoc" && !s.policy.fetch(rush_csp::Kind::Frame, u, false, &by) {
+            *src = FrameSource::Url("about:blank".into());
+        }
+    }
     let lazy = s
         .doc
         .element(n)

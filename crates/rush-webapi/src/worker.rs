@@ -7,7 +7,8 @@
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use rush_engine::{Page, ResourceLoader};
+use rush_csp::{Asker, Kind, Policy};
+use rush_engine::{Destination, Guarded, Page, Request, ResourceLoader, Response};
 use rush_js::{Runtime, Value};
 
 use crate::dom::{arg, call_hook, js_str, num_arg, rt_bool, str_arg, R};
@@ -64,17 +65,35 @@ impl Side {
     }
 }
 
-fn load(loader: &dyn ResourceLoader, url: &str) -> Result<(String, String), String> {
-    let r = match rush_engine::blob::resource(url) {
-        Some(r) => r?,
-        None => loader.fetch_subresource(url)?,
-    };
-    if !(200..300).contains(&r.status) {
-        return Err(format!("HTTP {}", r.status));
+/// O script de entrada; `doc`: a página que cria o worker.
+fn load(loader: &dyn ResourceLoader, url: &str, doc: &str) -> Result<Response, String> {
+    if let Some((kind, body)) = rush_engine::data_url(url) {
+        return Ok(Response {
+            url: url.into(),
+            status: 200,
+            headers: vec![("content-type".into(), kind)],
+            body,
+            ..Response::default()
+        });
     }
-    Ok((String::from_utf8_lossy(&r.body).into_owned(), r.url))
+    let r = match rush_engine::blob::response(url) {
+        Some(r) => r?,
+        None => loader.request(&Request::subresource(url, Destination::Script, Some(doc)))?,
+    };
+    match r.ok() {
+        true => Ok(r),
+        false => Err(format!("HTTP {}", r.status)),
+    }
 }
 
+/// Quem cria o worker, e a política que ele herda se o script não vem da
+/// rede.
+struct Parent {
+    url: String,
+    policy: Policy,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     url: String,
     module: bool,
@@ -82,21 +101,27 @@ fn run(
     rx: mpsc::Receiver<WorkerIn>,
     wake: Waker,
     loader: Arc<dyn ResourceLoader>,
+    parent: Parent,
     mut hold: Option<rush_engine::blob::Hold>,
 ) {
-    let source = if module {
-        Ok((String::new(), url.clone()))
-    } else {
-        load(&*loader, &url)
-    };
-    let (src, name) = match source {
-        Ok(s) => s,
+    let inner = loader.unguarded().unwrap_or(loader);
+    let (src, name, policy) = match load(&*inner, &url, &parent.url) {
+        Ok(r) => {
+            // Um script da rede traz a própria política.
+            let policy = match r.url.starts_with("http") {
+                true => Policy::with(&r.url, &Policy::from_headers(&r.headers)),
+                false => parent.policy,
+            };
+            let src = String::from_utf8_lossy(&r.body).into_owned();
+            (src, r.url, policy)
+        }
         Err(e) => {
             side.send(WorkerOut::Log(format!("[worker] {url}: {e}")));
             side.send(WorkerOut::Error("[null]".into()));
             return;
         }
     };
+    let loader = Guarded::new(inner, policy);
     let mut page = Page::from_html(&url, "<!doctype html>", &*loader);
     let log = side.clone();
     let opts = Options {
@@ -107,6 +132,8 @@ fn run(
         crate::WarmRuntime::with_worker(&page.url, loader, opts, Some(side)).adopt(&mut page);
     web.set_waker(wake);
     if module {
+        let s = web.st_mut();
+        s.script_cache.insert(name, Some(Ok(src)));
         web.inside(&mut page, |rt| {
             let u = js_str(rt, &url);
             call_hook(rt, "workerModule", &[u]);
@@ -185,13 +212,28 @@ fn spawn(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
                 let _ = t.send(WorkerIn::Wake);
             }
         });
+        if !s.policy.fetch(Kind::Worker, &url, false, &Asker::default()) {
+            side.send(WorkerOut::Error("[null]".into()));
+            s.workers.insert(
+                id,
+                WorkerHost {
+                    tx: in_tx,
+                    rx: out_rx,
+                },
+            );
+            return id;
+        }
+        let parent = Parent {
+            url: s.url.href(),
+            policy: s.policy.inherited(),
+        };
         let end = side.clone();
         let spawned = std::thread::Builder::new()
             .name("rush-worker".into())
             .stack_size(16 << 20)
             .spawn(move || {
                 rush_js::set_stack_budget(12 << 20);
-                run(url, module, side, in_rx, wake, loader, hold);
+                run(url, module, side, in_rx, wake, loader, parent, hold);
                 end.send(WorkerOut::Closed);
             });
         if let Err(e) = spawned {
