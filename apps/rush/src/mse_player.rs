@@ -1255,6 +1255,21 @@ mod tests {
         panic!("nenhum quadro em 20 s");
     }
 
+    /// O alto-falante da aba segue o que se ouve de verdade.
+    #[test]
+    fn audible_only_with_sound_that_can_be_heard() {
+        let (mut m, _) = player(true);
+        m.set_volume(1.0, false);
+        assert!(m.state().audible);
+        m.set_volume(1.0, true);
+        assert!(!m.state().audible);
+        m.set_volume(0.0, false);
+        assert!(!m.state().audible);
+        let (mut m, _) = player(false);
+        m.set_volume(1.0, false);
+        assert!(!m.state().audible);
+    }
+
     #[test]
     fn slow_start_still_shows_the_first_frame() {
         // Parado, o player mostra o quadro 0: a referência.
