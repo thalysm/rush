@@ -1174,7 +1174,7 @@ fn spawn_reader(
                             }
                             m => {
                                 if let ToRenderer::MediaState(st) = &m {
-                                    let on = !st.paused && !st.ended && !st.error;
+                                    let on = !st.paused && !st.ended && !st.error && st.audible;
                                     if sh.audio.update(st.id, on).is_some() {
                                         (sh.sink)(sh.id, HostEvent::Audio);
                                     }
