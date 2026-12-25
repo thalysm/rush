@@ -556,7 +556,11 @@ pub(crate) fn evaluate(rt: &mut Runtime, idx: usize) {
         return;
     };
     let t0 = std::time::Instant::now();
-    let r = rt.eval_module(&url, &text);
+    let r = if external {
+        rt.eval_module(&url, &text)
+    } else {
+        rt.eval_inline_module(&url, &text)
+    };
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     with(|s| {
         s.modules_pending = s.modules_pending.saturating_sub(1);

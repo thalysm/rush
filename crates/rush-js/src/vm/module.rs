@@ -289,6 +289,19 @@ impl Runtime {
         r.map_err(|e| self.to_js_error(e))
     }
 
+    /// Como [`Self::eval_module`], para um módulo escrito na própria página:
+    /// `url` é só a base dele (a da página, igual para todos). Cada um é um
+    /// módulo novo, que ninguém importa pelo endereço.
+    pub fn eval_inline_module(&mut self, url: &str, src: &str) -> Result<Value, JsError> {
+        let r = (|| {
+            let id = self.add_module(url, src, false)?;
+            self.link_module(id)?;
+            Ok(Value::Object(self.evaluate_module(id)))
+        })();
+        let r = self.finish_outer(r);
+        r.map_err(|e| self.to_js_error(e))
+    }
+
     /// Namespace de um módulo já carregado (pela url), se houver.
     pub fn module_namespace_of(&mut self, url: &str) -> Option<Value> {
         let id = *self.modules.by_url.get(url)?;
@@ -322,12 +335,16 @@ impl Runtime {
         if let Some(&id) = self.modules.by_url.get(url) {
             return Ok(id);
         }
-        let src = match src {
-            Some(s) => s.to_string(),
-            None => return Err(self.type_error(&format!("Module '{url}' not loaded"))),
-        };
+        match src {
+            Some(s) => self.add_module(url, s, true),
+            None => Err(self.type_error(&format!("Module '{url}' not loaded"))),
+        }
+    }
+
+    /// `shared`: outros módulos o encontram pelo endereço.
+    fn add_module(&mut self, url: &str, src: &str, shared: bool) -> JsResult<u32> {
         let t0 = std::time::Instant::now();
-        let prog = crate::parser::parse_module(&src);
+        let prog = crate::parser::parse_module(src);
         crate::perf::update(|p| {
             p.parse_us += crate::perf::us(t0);
             p.parse_bytes += src.len() as u64;
@@ -339,10 +356,7 @@ impl Runtime {
                 return Err(self.syntax_error(&msg));
             }
         };
-        let script = Rc::new(crate::bytecode::ScriptInfo::new(
-            url,
-            Rc::from(src.as_str()),
-        ));
+        let script = Rc::new(crate::bytecode::ScriptInfo::new(url, Rc::from(src)));
         let id = self.modules.list.len() as u32;
         script.module_id.set(id);
         self.debug_new_script(&script);
@@ -373,7 +387,9 @@ impl Runtime {
             ns_exports: Rc::new(Vec::new()),
             meta: None,
         });
-        self.modules.by_url.insert(key, id);
+        if shared {
+            self.modules.by_url.insert(key, id);
+        }
         let mut req = Vec::with_capacity(info.requests.len());
         for spec in info.requests.iter() {
             let loaded = match self.call_loader(spec, url) {

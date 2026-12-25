@@ -306,6 +306,9 @@ pub struct Document {
     controls: NodeMap<Control>,
     /// Componentes registrados (`customElements.define`).
     defined: std::collections::HashSet<Box<str>>,
+    /// Os outros documentos que moram aqui (`DOMParser`); um fragmento ou
+    /// uma shadow root também é [`NodeData::Document`], mas não entra.
+    others: NodeSet,
     /// Elemento do `#fragmento` do endereço (`:target`).
     target: Option<NodeId>,
     /// Diário das últimas mudanças (ver [`Document::changes_since`]).
@@ -518,6 +521,7 @@ impl Document {
             picked: Default::default(),
             controls: Default::default(),
             defined: Default::default(),
+            others: Default::default(),
             target: None,
             journal: Vec::new(),
             resources: Default::default(),
@@ -553,6 +557,7 @@ impl Document {
             picked: self.picked.clone(),
             controls: self.controls.clone(),
             defined: self.defined.clone(),
+            others: self.others.clone(),
             target: self.target,
             journal: Vec::new(),
             resources: self.resources.clone(),
@@ -888,6 +893,18 @@ impl Document {
         id
     }
 
+    /// `id`, um [`NodeData::Document`], é a raiz de outro documento, e não um
+    /// fragmento.
+    pub fn mark_document(&mut self, id: NodeId) {
+        self.others.insert(id);
+    }
+
+    /// `id` é o elemento raiz (`:root`) do documento dele?
+    pub fn is_root_element(&self, id: NodeId) -> bool {
+        self.parent(id)
+            .is_some_and(|p| p == NodeId::ROOT || self.others.contains(&p))
+    }
+
     pub fn create_element_ns(&mut self, tag: &str, ns: Ns) -> NodeId {
         self.create(NodeData::Element(ElementData::new_ns(tag, ns)))
     }
@@ -1043,6 +1060,7 @@ impl Document {
             self.adopted.remove(&n);
             self.linked.remove(&n);
             self.specials.remove(&n);
+            self.others.remove(&n);
             self.links[n.index()] = Links::default();
             *self.data.get_mut(n) = NodeData::Comment("".into());
             self.free.push(n);

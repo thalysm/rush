@@ -230,6 +230,7 @@ pub(crate) fn clone_tree(s: &mut State, id: NodeId, deep: bool) -> NodeId {
     let copy = s.doc.clone_node(id, deep);
     if let Some(info) = info {
         s.nodes.docs.insert(copy, info);
+        s.doc.mark_document(copy);
     } else {
         own(s, copy, doc);
     }
@@ -268,6 +269,7 @@ pub(crate) fn clone_tree(s: &mut State, id: NodeId, deep: bool) -> NodeId {
 
 fn new_document(s: &mut State, info: DocInfo) -> NodeId {
     let d = s.doc.create(NodeData::Document);
+    s.doc.mark_document(d);
     s.nodes.docs.insert(d, info);
     d
 }

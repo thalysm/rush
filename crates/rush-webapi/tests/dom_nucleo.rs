@@ -297,3 +297,42 @@ fn reentrant_custom_elements_end_in_an_error() {
     let t = std::thread::Builder::new().stack_size(32 << 20);
     t.spawn(run).unwrap().join().unwrap();
 }
+
+/// crates.io lê o feed do blog com `:root > entry`.
+#[test]
+fn raiz_de_outro_documento() {
+    check(
+        "<div id=h></div>",
+        "globalThis.p = (s, t) => new DOMParser().parseFromString(s, t);
+         globalThis.x = p('<feed><entry/><entry><entry/></entry></feed>', 'text/xml');
+         globalThis.n = (d, s) => d.querySelectorAll(s).length; 0",
+        &[
+            ("n(x, ':root > entry') + ',' + n(x, ':root')", "2,1"),
+            ("x.documentElement.matches(':root')", "true"),
+            ("n(p('<p>a', 'text/html'), ':root > body')", "1"),
+            ("n(document.implementation.createHTMLDocument(''), 'html:root')", "1"),
+            ("n(x.cloneNode(true), ':root')", "1"),
+            ("n(document, ':root')", "1"),
+            // Fragmento e shadow root não têm elemento raiz.
+            ("(() => { const f = document.createDocumentFragment(); f.append(document.createElement('p')); return n(f, ':root') })()", "0"),
+            ("(() => { const s = h.attachShadow({ mode: 'open' }); s.innerHTML = '<p>'; return n(s, ':root') })()", "0"),
+            ("(() => { const e = x.documentElement; e.remove(); return e.matches(':root') })()", "false"),
+        ],
+    );
+}
+
+/// Todos têm o endereço da página, mas cada `<script type=module>` escrito
+/// nela é um módulo à parte (o player do Vimeo usa três).
+#[test]
+fn cada_modulo_da_pagina_roda() {
+    let (mut p, mut w) = page(
+        "<script>globalThis.r = []</script>
+         <script type=module>const a = 1; r.push(a); r.push(import.meta.url)</script>
+         <script type=module>const a = 2; r.push(a)</script>
+         <script type=module>const a = 2; r.push(a)</script>",
+    );
+    pump(&mut w, &mut p, |w, p| {
+        eval(w, p, "globalThis.r && r.length") == "4"
+    });
+    assert_eq!(eval(&mut w, &mut p, "r.join()"), format!("1,{URL},2,2"));
+}

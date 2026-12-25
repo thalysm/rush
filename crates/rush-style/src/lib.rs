@@ -1143,7 +1143,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
             }
         }
         Pseudo::Link => matches!(&*el.tag, "a" | "area") && el.attr("href").is_some(),
-        Pseudo::Root => doc.parent(id) == Some(NodeId::ROOT),
+        Pseudo::Root => doc.is_root_element(id),
         Pseudo::Empty => doc.children(id).all(|ch| match doc.data(ch) {
             NodeData::Text(t) => t.is_empty(),
             NodeData::Comment(_) => true,
