@@ -2,6 +2,11 @@
 //! media queries e cores. Só sintaxe; a semântica (cascata) fica em `rush-style`.
 
 mod color;
+mod grammar;
+pub mod math;
+mod media;
+mod props;
+mod registered;
 mod selector;
 mod text;
 mod tokenizer;
@@ -10,7 +15,12 @@ use std::sync::Arc;
 
 pub use text::{absolute_urls, imports, with_media, Import};
 
-pub use color::{named_color, parse_color, parse_hex, set_dark};
+pub use color::{named_color, parse_color, parse_hex, set_current, set_dark};
+pub use grammar::{canonical_name, is_wide, known_property, property_names, validity, Validity};
+pub use media::{
+    media_text, ContainerEnv, ContainerNeeds, ContainerQuery, Media, MediaEnv, MediaQuery,
+};
+pub use registered::Syntax;
 pub use selector::{
     parse_selector, parse_selector_list, AttrOp, AttrSelector, Combinator, Compound, Nth, Pseudo,
     PseudoElement, Selector,
@@ -113,161 +123,8 @@ pub struct Declaration {
     pub name: Box<str>,
     pub value: Vec<Value>,
     pub important: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum MediaCmp {
-    Eq,
-    Min,
-    Max,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MediaFeature {
-    pub name: Box<str>,
-    pub cmp: MediaCmp,
-    pub value: Option<Value>,
-}
-
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct MediaQuery {
-    pub not: bool,
-    pub media_type: Option<Box<str>>,
-    pub features: Vec<MediaFeature>,
-}
-
-/// Condição de mídia de uma regra: *todas* as listas precisam casar
-/// (várias listas surgem de `@media` aninhados).
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Media {
-    pub lists: Vec<Vec<MediaQuery>>,
-}
-
-/// Ambiente avaliado pelas media queries.
-#[derive(Clone, Copy, Debug)]
-pub struct MediaEnv {
-    pub width: f32,
-    pub height: f32,
-    pub dark: bool,
-}
-
-impl Media {
-    pub fn matches(&self, env: &MediaEnv) -> bool {
-        self.lists
-            .iter()
-            .all(|list| list.is_empty() || list.iter().any(|q| q.matches(env)))
-    }
-}
-
-fn px_of(v: &Value) -> Option<f32> {
-    match v {
-        Value::Dim(n, u) => Some(match &**u {
-            "px" => *n,
-            "em" | "rem" => n * 16.0,
-            "pt" => n * 4.0 / 3.0,
-            "cm" => n * 96.0 / 2.54,
-            "mm" => n * 96.0 / 25.4,
-            "in" => n * 96.0,
-            _ => return None,
-        }),
-        Value::Number(n) => Some(*n),
-        _ => None,
-    }
-}
-
-impl MediaQuery {
-    pub fn matches(&self, env: &MediaEnv) -> bool {
-        let print = print_media();
-        let type_ok = match self.media_type.as_deref() {
-            None | Some("all") => true,
-            Some("screen") => !print,
-            Some("print") => print,
-            _ => false,
-        };
-        let r = type_ok && self.features.iter().all(|f| f.matches(env));
-        r != self.not
-    }
-}
-
-impl MediaFeature {
-    fn matches(&self, env: &MediaEnv) -> bool {
-        let num = |dim: f32| -> bool {
-            let Some(v) = self.value.as_ref().and_then(px_of) else {
-                return false;
-            };
-            match self.cmp {
-                MediaCmp::Min => dim >= v,
-                MediaCmp::Max => dim <= v,
-                MediaCmp::Eq => (dim - v).abs() < 0.5,
-            }
-        };
-        let kw = |s: &str| self.value.as_ref().is_some_and(|v| v.is_ident(s));
-        match &*self.name {
-            "width" => num(env.width),
-            "height" => num(env.height),
-            "orientation" => kw(if env.height >= env.width {
-                "portrait"
-            } else {
-                "landscape"
-            }),
-            "prefers-color-scheme" => kw(if env.dark { "dark" } else { "light" }),
-            "prefers-reduced-motion" => {
-                if prefers_reduced_motion() {
-                    self.value.is_none() || kw("reduce")
-                } else {
-                    kw("no-preference")
-                }
-            }
-            "prefers-contrast" => kw("no-preference"),
-            "hover" | "any-hover" => {
-                if device().is_some_and(|d| d.touch) {
-                    kw("none")
-                } else {
-                    self.value.is_none() || kw("hover")
-                }
-            }
-            "pointer" | "any-pointer" => {
-                self.value.is_none()
-                    || kw(if device().is_some_and(|d| d.touch) {
-                        "coarse"
-                    } else {
-                        "fine"
-                    })
-            }
-            "color" => true,
-            "monochrome" | "grid" | "scripting" => {
-                kw("none")
-                    || self
-                        .value
-                        .as_ref()
-                        .is_some_and(|v| *v == Value::Number(0.0))
-            }
-            // `devicePixelRatio` é 1 fora do modo responsivo, e as consultas
-            // dizem o mesmo.
-            "resolution" | "-webkit-device-pixel-ratio" => {
-                let dpr = device().map_or(1.0, |d| d.dpr);
-                let Some(v) = self.value.as_ref() else {
-                    return true;
-                };
-                let v = match v {
-                    Value::Number(n) => *n,
-                    Value::Dim(n, u) => match &**u {
-                        "dppx" | "x" => *n,
-                        "dpi" => n / 96.0,
-                        "dpcm" => n * 2.54 / 96.0,
-                        _ => return false,
-                    },
-                    _ => return false,
-                };
-                match self.cmp {
-                    MediaCmp::Min => dpr >= v - 0.005,
-                    MediaCmp::Max => dpr <= v + 0.005,
-                    MediaCmp::Eq => (dpr - v).abs() < 0.005,
-                }
-            }
-            _ => false,
-        }
-    }
+    /// Só vale em modo de compatibilidade (`width: 100`).
+    pub quirk: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -296,33 +153,12 @@ pub struct ScopeRule {
     pub end: Vec<Selector>,
 }
 
-/// Uma condição `@container [nome] (largura...)`: avaliada contra o
-/// contêiner mais próximo (com esse nome, se houver) do elemento.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContainerQuery {
-    pub name: Option<Box<str>>,
-    /// Consultas como as de mídia (`width`, `height`, `inline-size`,
-    /// `block-size`, `orientation`, `aspect-ratio`), com `width`/`height`
-    /// sendo as do contêiner.
-    pub queries: Vec<MediaQuery>,
-}
-
-impl ContainerQuery {
-    /// A condição vale para um contêiner de `w`×`h` px?
-    pub fn matches(&self, w: f32, h: f32) -> bool {
-        let env = MediaEnv {
-            width: w,
-            height: h,
-            dark: false,
-        };
-        self.queries.is_empty() || self.queries.iter().any(|q| q.matches(&env))
-    }
-}
-
 /// `@property --nome { syntax; inherits; initial-value }`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropertyRule {
     pub name: Box<str>,
+    /// `None`: `*`, vale qualquer coisa.
+    pub syntax: Option<Syntax>,
     pub inherits: bool,
     /// `initial-value` (sem ele, o valor inicial é "garantidamente inválido").
     pub initial: Option<Vec<Value>>,
@@ -468,6 +304,17 @@ pub fn prefers_dark() -> bool {
     DARK_SITES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A página desta aba roda scripts (`@media (scripting)`).
+static SCRIPTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_scripting(on: bool) {
+    SCRIPTING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn scripting() -> bool {
+    SCRIPTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tela que o modo responsivo das ferramentas de desenvolvedor imita.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Device {
@@ -529,7 +376,7 @@ pub fn parse_media_attr(src: &str) -> Option<Media> {
     }
     let tokens = tokenize(src);
     Some(Media {
-        lists: vec![parse_media_list(&tokens)],
+        lists: vec![media::parse_list(&tokens)],
     })
 }
 
@@ -596,28 +443,35 @@ pub struct FontFace {
 /// Converte tokens em valores, agrupando funções e descartando espaços.
 pub fn values_from_tokens(t: &[Token]) -> Vec<Value> {
     let mut i = 0;
-    convert(t, &mut i, false)
+    convert(t, &mut i, 0)
 }
 
-fn convert(t: &[Token], i: &mut usize, in_func: bool) -> Vec<Value> {
+/// Parênteses dentro de parênteses que ainda se leem: mais que isso só
+/// serve para estourar a pilha.
+const MAX_NESTING: u32 = 100;
+
+fn convert(t: &[Token], i: &mut usize, depth: u32) -> Vec<Value> {
     let mut out = Vec::new();
     while *i < t.len() {
         let tok = &t[*i];
         *i += 1;
         match tok {
             Token::Whitespace => {}
-            Token::RParen if in_func => return out,
+            Token::RParen if depth > 0 => return out,
+            Token::Function(_) | Token::LParen if depth >= MAX_NESTING => {
+                out.push(Value::Delim('('));
+            }
             Token::Function(name) => {
-                let args = convert(t, i, true);
+                let args = convert(t, i, depth + 1);
                 out.push(Value::Func(name.clone(), args));
             }
             Token::LParen => {
-                let args = convert(t, i, true);
+                let args = convert(t, i, depth + 1);
                 out.push(Value::Func("".into(), args));
             }
             Token::Ident(s) => out.push(Value::Ident(s.clone())),
             Token::Str(s) => out.push(Value::Str(s.clone())),
-            Token::Hash(s) => out.push(Value::Hash(s.clone())),
+            Token::Hash(s) | Token::HashNumber(s) => out.push(Value::Hash(s.clone())),
             Token::Url(s) => out.push(Value::Url(s.clone())),
             Token::Number(n) => out.push(Value::Number(*n)),
             Token::Percentage(n) => out.push(Value::Percent(*n)),
@@ -644,7 +498,7 @@ pub fn parse_declarations(src: &str) -> Vec<Declaration> {
     items(&t)
         .into_iter()
         .filter_map(|it| match it {
-            Item::Decl(d) => declaration(d),
+            Item::Decl(d) => property(d),
             Item::Block { .. } => None,
         })
         .collect()
@@ -780,6 +634,12 @@ fn split_commas(t: &[Token]) -> Vec<Vec<Token>> {
     out.push(trim_ws(&cur).to_vec());
     out.retain(|s| !s.is_empty());
     out
+}
+
+/// Os seletores de uma lista; `None` se falta algum (`a, { }`).
+fn selector_parts(t: &[Token]) -> Option<Vec<Vec<Token>>> {
+    let parts = selector::split_commas(t).map(trim_ws);
+    parts.map(|p| (!p.is_empty()).then(|| p.to_vec())).collect()
 }
 
 /// Dentro de `@scope`, `&` e o combinador inicial (`> p`) partem da raiz do
@@ -940,8 +800,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Contexto com mais um `@scope (início) to (fim)`.
-    fn with_scope(ctx: &Ctx, prelude: &[Token]) -> Ctx {
+    /// Contexto com mais um `@scope (início) to (fim)`; `None` se um dos
+    /// seletores é inválido.
+    fn with_scope(ctx: &Ctx, prelude: &[Token]) -> Option<Ctx> {
         let mut lists: [Vec<Selector>; 2] = Default::default();
         let mut which = 0;
         let mut i = 0;
@@ -959,7 +820,7 @@ impl<'a> Parser<'a> {
                             _ => {}
                         }
                     }
-                    lists[which] = parse_selector_list(&prelude[from..i]);
+                    lists[which] = parse_selector_list(&prelude[from..i])?;
                 }
                 _ => {}
             }
@@ -968,37 +829,26 @@ impl<'a> Parser<'a> {
         let [start, end] = lists;
         let mut list = ctx.scope.as_deref().cloned().unwrap_or_default();
         list.push(ScopeRule { start, end });
-        Ctx {
+        Some(Ctx {
             scope: Some(Arc::new(list)),
             ..ctx.clone()
-        }
+        })
     }
 
-    /// Contexto com mais uma condição de `@container`.
-    fn with_container(ctx: &Ctx, prelude: &[Token]) -> Ctx {
-        let prelude = trim_ws(prelude);
-        let (name, rest) = match prelude.first() {
-            Some(Token::Ident(n))
-                if !n.eq_ignore_ascii_case("not") && !n.eq_ignore_ascii_case("style") =>
-            {
-                (Some(n.clone()), &prelude[1..])
-            }
-            _ => (None, prelude),
-        };
+    /// Contexto com mais uma condição de `@container`; `None` se ela tem
+    /// erro de sintaxe (a regra cai).
+    fn with_container(ctx: &Ctx, prelude: &[Token]) -> Option<Ctx> {
         let mut list = ctx.container.as_deref().cloned().unwrap_or_default();
-        list.push(ContainerQuery {
-            name,
-            queries: parse_media_list(rest),
-        });
-        Ctx {
+        list.push(ContainerQuery::parse(prelude)?);
+        Some(Ctx {
             container: Some(Arc::new(list)),
             ..ctx.clone()
-        }
+        })
     }
 
     fn with_media(ctx: &Ctx, prelude: &[Token]) -> Ctx {
         let mut m = ctx.media.as_deref().cloned().unwrap_or_default();
-        m.lists.push(parse_media_list(prelude));
+        m.lists.push(media::parse_list(prelude));
         Ctx {
             media: Some(Arc::new(m)),
             ..ctx.clone()
@@ -1055,20 +905,24 @@ impl<'a> Parser<'a> {
                                 let c = self.child_layer(ctx, &prelude);
                                 self.rules(sheet, &c, true);
                             }
-                            "container" => {
-                                let c = Self::with_container(ctx, &prelude);
-                                self.rules(sheet, &c, true);
-                            }
+                            "container" => match Self::with_container(ctx, &prelude) {
+                                Some(c) => self.rules(sheet, &c, true),
+                                None => {
+                                    self.block();
+                                }
+                            },
                             "property" => {
                                 let body = self.block();
                                 if let Some(p) = property_rule(&prelude, body) {
                                     sheet.properties.push(p);
                                 }
                             }
-                            "scope" => {
-                                let c = Self::with_scope(ctx, &prelude);
-                                self.rules(sheet, &c, true);
-                            }
+                            "scope" => match Self::with_scope(ctx, &prelude) {
+                                Some(c) => self.rules(sheet, &c, true),
+                                None => {
+                                    self.block();
+                                }
+                            },
                             "page" => {
                                 let body = self.block();
                                 sheet.pages.push(page_rule(&prelude, body, ctx));
@@ -1097,12 +951,14 @@ impl<'a> Parser<'a> {
                     let (prelude, end) = self.prelude();
                     match end {
                         Some(Token::LBrace) => {
-                            let mut parents = split_commas(prelude);
-                            if ctx.scope.is_some() {
-                                parents.iter_mut().for_each(scope_relative);
+                            let mut parents = selector_parts(prelude);
+                            if let (Some(l), true) = (&mut parents, ctx.scope.is_some()) {
+                                l.iter_mut().for_each(scope_relative);
                             }
                             let body = self.block();
-                            self.style_body(sheet, &parents, body, ctx);
+                            if let Some(parents) = parents {
+                                self.style_body(sheet, &parents, false, body, ctx);
+                            }
                         }
                         Some(_) => {}
                         None => {
@@ -1132,10 +988,15 @@ impl<'a> Parser<'a> {
 
     /// Corpo de uma regra de estilo: declarações próprias primeiro, depois as
     /// regras aninhadas (`&:hover {}`, `@media {}` dentro da regra...).
+    ///
+    /// Um seletor inválido derruba a regra inteira; se `parents` já é a
+    /// combinação com a regra de fora (`combined`), cai só ele: `&` com
+    /// `a::before` e ` b` não tem como existir, e os outros valem.
     fn style_body(
         &mut self,
         sheet: &mut Stylesheet,
         parents: &[Vec<Token>],
+        combined: bool,
         body: &[Token],
         ctx: &Ctx,
     ) {
@@ -1143,16 +1004,17 @@ impl<'a> Parser<'a> {
         let decls: Vec<Declaration> = its
             .iter()
             .filter_map(|it| match it {
-                Item::Decl(d) => declaration(d),
+                Item::Decl(d) => property(d),
                 Item::Block { .. } => None,
             })
             .collect();
-        if !decls.is_empty() {
-            let selectors: Vec<Selector> = parents
-                .iter()
-                .flat_map(|p| parse_selector_list(p))
-                .collect();
-            if !selectors.is_empty() {
+        if !decls.is_empty() || !combined && its.iter().any(|it| matches!(it, Item::Block { .. })) {
+            let selectors: Vec<Selector> =
+                parents.iter().filter_map(|p| parse_selector(p)).collect();
+            if !combined && selectors.len() != parents.len() {
+                return;
+            }
+            if !selectors.is_empty() && !decls.is_empty() {
                 let line = self.line_before(body);
                 Arc::make_mut(&mut sheet.rules).push(StyleRule {
                     selectors,
@@ -1175,35 +1037,42 @@ impl<'a> Parser<'a> {
                 match name.to_ascii_lowercase().as_str() {
                     "media" => {
                         let c = Self::with_media(ctx, rest);
-                        self.style_body(sheet, parents, body, &c);
+                        self.style_body(sheet, parents, combined, body, &c);
                     }
                     "supports" => {
                         if supports(rest) {
-                            self.style_body(sheet, parents, body, ctx);
+                            self.style_body(sheet, parents, combined, body, ctx);
                         }
                     }
                     "layer" => {
                         let c = self.child_layer(ctx, rest);
-                        self.style_body(sheet, parents, body, &c);
+                        self.style_body(sheet, parents, combined, body, &c);
                     }
                     "container" => {
-                        let c = Self::with_container(ctx, rest);
-                        self.style_body(sheet, parents, body, &c);
+                        if let Some(c) = Self::with_container(ctx, rest) {
+                            self.style_body(sheet, parents, combined, body, &c);
+                        }
                     }
                     "scope" => {
-                        let c = Self::with_scope(ctx, rest);
-                        self.style_body(sheet, parents, body, &c);
+                        if let Some(c) = Self::with_scope(ctx, rest) {
+                            self.style_body(sheet, parents, combined, body, &c);
+                        }
                     }
                     _ => {}
                 }
                 continue;
             }
-            let children = split_commas(prelude);
-            let combined: Vec<Vec<Token>> = parents
+            // Válidos por si, com qualquer elemento no lugar do pai?
+            let any = [Token::Colon, Token::Ident("scope".into())];
+            let valid = |c: &Vec<Token>| parse_selector(&nest(&any, c)).is_some();
+            let Some(children) = selector_parts(prelude).filter(|l| l.iter().all(valid)) else {
+                continue;
+            };
+            let nested: Vec<Vec<Token>> = parents
                 .iter()
                 .flat_map(|p| children.iter().map(move |c| nest(p, c)))
                 .collect();
-            self.style_body(sheet, &combined, body, ctx);
+            self.style_body(sheet, &nested, true, body, ctx);
         }
     }
 }
@@ -1324,7 +1193,7 @@ fn keyframes(prelude: &[Token], body: &[Token], ctx: &Ctx) -> Option<Keyframes> 
         let declarations: Vec<Declaration> = items(body)
             .into_iter()
             .filter_map(|d| match d {
-                Item::Decl(d) => declaration(d).filter(|d| !d.important),
+                Item::Decl(d) => property(d).filter(|d| !d.important && !d.quirk),
                 Item::Block { .. } => None,
             })
             .collect();
@@ -1440,203 +1309,169 @@ pub fn parse_unicode_range(s: &str) -> Option<(u32, u32)> {
     (a <= b && b <= 0x10ffff).then_some((a, b))
 }
 
-/// `@property`: nome, `inherits` e `initial-value`.
+/// `@property`: sem `syntax`, `inherits` ou um valor inicial que siga a
+/// sintaxe, a regra não vale.
 fn property_rule(prelude: &[Token], body: &[Token]) -> Option<PropertyRule> {
-    let name = trim_ws(prelude).iter().find_map(|t| match t {
-        Token::Ident(n) if n.starts_with("--") => Some(n.clone()),
-        _ => None,
-    })?;
-    let mut p = PropertyRule {
-        name,
-        inherits: true,
-        initial: None,
+    let [Token::Ident(name)] = trim_ws(prelude) else {
+        return None;
     };
+    let (mut syntax, mut inherits, mut initial) = (None, None, None);
     for it in items(body) {
         let Item::Decl(d) = it else { continue };
         let Some(d) = declaration(d) else { continue };
-        match &*d.name {
-            "inherits" => p.inherits = !d.value.first().is_some_and(|v| v.is_ident("false")),
-            "initial-value" => p.initial = Some(d.value),
+        match (&*d.name, &d.value[..]) {
+            ("syntax", [Value::Str(s)]) => syntax = Some(s.clone()),
+            ("inherits", [v]) if v.is_ident("true") => inherits = Some(true),
+            ("inherits", [v]) if v.is_ident("false") => inherits = Some(false),
+            ("initial-value", _) => initial = Some(d.value),
             _ => {}
         }
     }
-    Some(p)
+    PropertyRule::new(name, &syntax?, inherits?, initial)
 }
 
-/// Avaliação de `@supports`: `not`, `and`, `or`, parênteses,
-/// `(propriedade: valor)` e `selector()`. Respondemos como o Chrome, menos
-/// onde o motor não tem o recurso (assim a página usa o plano B dela).
+/// Avaliação de `@supports` e de `CSS.supports(condição)`: `not`, `and`,
+/// `or`, parênteses, `(propriedade: valor)`, `selector()`... A resposta sai
+/// da mesma tabela que valida as folhas: sim só para o que o Rush faz (o que
+/// ele não faz, a página resolve com o plano B dela).
 fn supports(prelude: &[Token]) -> bool {
-    let t: Vec<&Token> = prelude
-        .iter()
-        .filter(|t| **t != Token::Whitespace)
-        .collect();
-    let mut i = 0;
-    supports_cond(&t, &mut i).unwrap_or(false)
+    supports_cond(prelude).unwrap_or(false)
 }
 
-/// Condição: `not X`, ou `X (and|or X)*`.
-fn supports_cond(t: &[&Token], i: &mut usize) -> Option<bool> {
-    if matches!(t.get(*i), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("not")) {
-        *i += 1;
-        return Some(!supports_in_parens(t, i)?);
+/// `not X`, ou `X (and|or X)*` sem misturar os dois; `None`: erro de sintaxe.
+fn supports_cond(t: &[Token]) -> Option<bool> {
+    let t = trim_ws(t);
+    let word = |t: &[Token], w: &str| matches!(t.first(), Some(Token::Ident(k)) if k.eq_ignore_ascii_case(w));
+    if word(t, "not") {
+        let (v, rest) = supports_term(&t[1..])?;
+        return rest.is_empty().then_some(!v);
     }
-    let mut v = supports_in_parens(t, i)?;
-    while let Some(Token::Ident(k)) = t.get(*i) {
-        let and = k.eq_ignore_ascii_case("and");
-        if !and && !k.eq_ignore_ascii_case("or") {
-            break;
+    let (mut v, mut rest) = supports_term(t)?;
+    let mut joined = None;
+    while !rest.is_empty() {
+        let and = word(rest, "and");
+        if !and && !word(rest, "or") || joined.replace(and).is_some_and(|j| j != and) {
+            return None;
         }
-        *i += 1;
-        let r = supports_in_parens(t, i)?;
+        let (r, more) = supports_term(&rest[1..])?;
         v = if and { v && r } else { v || r };
+        rest = more;
     }
     Some(v)
 }
 
-/// `( condição )`, `( prop: valor )` ou função (`selector()`...).
-fn supports_in_parens(t: &[&Token], i: &mut usize) -> Option<bool> {
-    match t.get(*i)? {
-        Token::LParen => {
-            // Fim do parêntese.
-            let mut depth = 0;
-            let mut end = *i;
-            for (k, tok) in t.iter().enumerate().skip(*i) {
-                match tok {
-                    Token::LParen | Token::Function(_) => depth += 1,
-                    Token::RParen => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = k;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let inner = &t[*i + 1..end];
-            *i = end + 1;
-            if matches!(inner.first(), Some(Token::LParen))
-                || matches!(inner.first(), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("not"))
+/// `( condição )`, `( prop: valor )` ou função (`selector()`...), e o que
+/// vem depois.
+fn supports_term(t: &[Token]) -> Option<(bool, &[Token])> {
+    let t = trim_ws(t);
+    let end = selector::matching_paren(t, 1).unwrap_or(t.len());
+    let inner = trim_ws(t.get(1..end)?);
+    let rest = trim_ws(t.get(end + 1..).unwrap_or_default());
+    let v = match t.first()? {
+        Token::LParen => match inner {
+            [Token::Ident(k), more @ ..]
+                if !k.eq_ignore_ascii_case("not")
+                    || trim_ws(more).first() == Some(&Token::Colon) =>
             {
-                let mut j = 0;
-                return Some(supports_cond(inner, &mut j).unwrap_or(false));
+                property(inner).is_some_and(|d| !d.quirk)
             }
-            // Declaração `prop: valor`.
-            let Some(Token::Ident(name)) = inner.first() else {
-                return Some(false);
-            };
-            if inner.get(1) != Some(&&Token::Colon) {
-                return Some(false);
-            }
-            let value: Vec<Token> = inner[2..].iter().map(|t| (*t).clone()).collect();
-            Some(supports_decl(&name.to_ascii_lowercase(), &value))
-        }
-        Token::Function(f) => {
-            let f = f.to_ascii_lowercase();
-            let mut depth = 1;
-            let mut end = *i + 1;
-            while end < t.len() {
-                match t[end] {
-                    Token::LParen | Token::Function(_) => depth += 1,
-                    Token::RParen => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                end += 1;
-            }
-            let args: Vec<Token> = t[*i + 1..end.min(t.len())]
-                .iter()
-                .map(|t| (*t).clone())
-                .collect();
-            *i = end + 1;
-            Some(match f.as_str() {
-                "selector" => {
-                    let list = parse_selector_list(&args);
-                    !list.is_empty()
-                        && !list.iter().any(|s| {
-                            s.compounds
-                                .iter()
-                                .any(|c| c.pseudos.contains(&Pseudo::Never))
-                        })
-                }
-                "font-format" | "font-tech" => true,
-                "at-rule" => matches!(args.first(), Some(Token::AtKeyword(k)) if matches!(
-                    &*k.to_ascii_lowercase(),
-                    "scope" | "container" | "layer" | "media" | "supports" | "property"
-                        | "font-face" | "keyframes" | "page" | "import"
-                )),
-                _ => false,
-            })
-        }
-        _ => None,
-    }
+            _ => supports_cond(inner).unwrap_or(false),
+        },
+        Token::Function(f) => match f.to_ascii_lowercase().as_str() {
+            "selector" => parse_selector(inner).is_some_and(|s| s.honored()),
+            "font-format" | "font-tech" => true,
+            "at-rule" => matches!(inner.first(), Some(Token::AtKeyword(k)) if matches!(
+                &*k.to_ascii_lowercase(),
+                "scope" | "container" | "layer" | "media" | "supports" | "property"
+                    | "font-face" | "keyframes" | "page" | "import"
+            )),
+            _ => false,
+        },
+        _ => return None,
+    };
+    Some((v, rest))
 }
 
-/// O motor entende `prop: valor`? Propriedades de outros motores e recursos
-/// que ainda não temos respondem `false`.
-fn supports_decl(name: &str, value: &[Token]) -> bool {
+/// `src` é uma lista de seletores válida (a de uma regra, com `&`)?
+pub fn valid_selectors(src: &str) -> bool {
+    let mut t = Vec::new();
+    for x in tokenize(src) {
+        match x {
+            Token::Delim('&') => t.extend([Token::Colon, Token::Ident("scope".into())]),
+            x => t.push(x),
+        }
+    }
+    parse_selector_list(&t).is_some()
+}
+
+/// `CSS.supports(condição)`: aceita também a declaração sem parênteses.
+pub fn supports_text(src: &str) -> bool {
+    let t = tokenize(src);
+    supports_cond(&t).unwrap_or_else(|| {
+        matches!(trim_ws(&t).first(), Some(Token::Ident(_)))
+            && property(&t).is_some_and(|d| !d.quirk)
+    })
+}
+
+/// `text` vale para a propriedade `name` (`el.style`, `CSS.supports()`)?
+/// `quirks`: aceita também o que só vale em modo de compatibilidade.
+pub fn accepts(name: &str, text: &str, quirks: bool) -> bool {
+    let t = tokenize(text);
+    let mut depth = 0i32;
+    for tok in &t {
+        match tok {
+            Token::Function(_) | Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace if depth == 0 => return false,
+            Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
+            Token::Semicolon | Token::Delim('!') if depth == 0 => return false,
+            _ => {}
+        }
+    }
     if name.starts_with("--") {
         return true;
     }
-    if name.starts_with("-moz-") || name.starts_with("-ms-") || name.starts_with("-o-") {
+    let vals = values_from_tokens(&t);
+    if vals.is_empty() || stray(&t) {
         return false;
     }
-    const UNSUPPORTED: &[&str] = &[
-        "margin-trim",
-        "animation-timeline",
-        "view-timeline",
-        "view-timeline-name",
-        "scroll-timeline",
-        "scroll-timeline-name",
-        "animation-range",
-        "anchor-name",
-        "position-anchor",
-        "position-area",
-        "position-try",
-        "field-sizing",
-        "interpolate-size",
-        "text-box",
-        "text-box-trim",
-        "reading-flow",
-        "corner-shape",
-        "-webkit-hyphens",
-        "-webkit-touch-callout",
-        "-webkit-overflow-scrolling",
-        "hanging-punctuation",
-        "offset-path",
-        "view-transition-name",
-        "text-emphasis",
-        "text-combine-upright",
-        "initial-letter",
-        "object-view-box",
-        "font-palette",
-        "-webkit-box-reflect",
-    ];
-    if UNSUPPORTED.contains(&name) {
-        return false;
+    match validity(&name.to_ascii_lowercase(), &vals) {
+        Validity::Valid => true,
+        Validity::Quirk => quirks,
+        Validity::Invalid => false,
     }
-    let vals = values_from_tokens(value);
-    if vals.is_empty() {
-        return false;
+}
+
+/// Sinais que valor nenhum tem fora de uma função, e que a conversão em
+/// valores deixa de fora.
+fn stray(t: &[Token]) -> bool {
+    let odd = |x: &Token| matches!(x, Token::Colon | Token::LBrace | Token::AtKeyword(_));
+    t.iter()
+        .take_while(|x| !matches!(x, Token::Function(_)))
+        .any(odd)
+}
+
+/// Declaração de uma regra de estilo: com o nome de hoje e um valor que a
+/// tabela de propriedades aceita. A inválida cai aqui, e a anterior continua
+/// valendo.
+fn property(t: &[Token]) -> Option<Declaration> {
+    let mut d = declaration(t)?;
+    if d.name.starts_with("--") {
+        return Some(d);
     }
-    // Funções que ainda não temos: cor relativa (`rgb(from ...)`), `anchor()`.
-    fn bad(v: &Value) -> bool {
-        match v {
-            Value::Func(f, args) => {
-                matches!(&**f, "anchor" | "anchor-size" | "-apple-pay-button")
-                    || args.first().is_some_and(|a| a.is_ident("from"))
-                    || args.iter().any(bad)
-            }
-            Value::Ident(k) => k.starts_with("-apple-") || k.starts_with("-moz-"),
-            _ => false,
-        }
+    match validity(&d.name, &d.value) {
+        Validity::Invalid => return None,
+        v => d.quirk = v == Validity::Quirk,
     }
-    !vals.iter().any(bad)
+    math::fold(&mut d.value);
+    let now = canonical_name(&d.name);
+    if *now != *d.name {
+        d.name = now.into();
+    }
+    let value = t
+        .iter()
+        .position(|x| *x == Token::Colon)
+        .map_or(t, |i| &t[i + 1..]);
+    (!stray(value)).then_some(d)
 }
 
 fn declaration(t: &[Token]) -> Option<Declaration> {
@@ -1681,98 +1516,8 @@ fn declaration(t: &[Token]) -> Option<Declaration> {
         name,
         value,
         important,
+        quirk: false,
     })
-}
-
-fn parse_media_list(t: &[Token]) -> Vec<MediaQuery> {
-    let mut out = Vec::new();
-    for part in t.split(|x| *x == Token::Comma) {
-        let mut q = MediaQuery::default();
-        let mut i = 0;
-        while i < part.len() {
-            match &part[i] {
-                Token::Ident(s) => {
-                    let s = s.to_ascii_lowercase();
-                    match s.as_str() {
-                        "not" => q.not = true,
-                        "only" | "and" | "or" => {}
-                        _ => q.media_type = Some(s.into()),
-                    }
-                    i += 1;
-                }
-                Token::LParen => {
-                    let end = part[i..]
-                        .iter()
-                        .position(|x| *x == Token::RParen)
-                        .map_or(part.len(), |p| p + i);
-                    if let Some(f) = parse_feature(&part[i + 1..end]) {
-                        q.features.push(f);
-                    } else {
-                        // Recurso desconhecido: a consulta não casa.
-                        q.features.push(MediaFeature {
-                            name: "unknown".into(),
-                            cmp: MediaCmp::Eq,
-                            value: None,
-                        });
-                    }
-                    i = end + 1;
-                }
-                _ => i += 1,
-            }
-        }
-        out.push(q);
-    }
-    out
-}
-
-fn parse_feature(t: &[Token]) -> Option<MediaFeature> {
-    let v = values_from_tokens(t);
-    let name = v.first()?.ident()?.to_ascii_lowercase();
-    match v.get(1) {
-        None => Some(MediaFeature {
-            name: name.into(),
-            cmp: MediaCmp::Eq,
-            value: None,
-        }),
-        Some(Value::Delim(op @ ('<' | '>'))) => {
-            let (has_eq, val) = match v.get(2) {
-                Some(Value::Delim('=')) => (true, v.get(3)?),
-                Some(x) => (false, x),
-                None => return None,
-            };
-            let _ = has_eq;
-            let cmp = if *op == '>' {
-                MediaCmp::Min
-            } else {
-                MediaCmp::Max
-            };
-            Some(MediaFeature {
-                name: name.into(),
-                cmp,
-                value: Some(val.clone()),
-            })
-        }
-        Some(_) => {
-            // Forma `nome: valor` (os dois-pontos não viram Value).
-            let value = v.get(1).cloned();
-            let (cmp, base) = if let Some(b) = name.strip_prefix("min-") {
-                (MediaCmp::Min, b.to_owned())
-            } else if let Some(b) = name.strip_prefix("max-") {
-                (MediaCmp::Max, b.to_owned())
-            } else if name == "-webkit-min-device-pixel-ratio" {
-                (MediaCmp::Min, "-webkit-device-pixel-ratio".to_owned())
-            } else if name == "-webkit-max-device-pixel-ratio" {
-                (MediaCmp::Max, "-webkit-device-pixel-ratio".to_owned())
-            } else {
-                (MediaCmp::Eq, name)
-            };
-            Some(MediaFeature {
-                name: base.into(),
-                cmp,
-                value,
-            })
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1823,7 +1568,7 @@ mod tests {
     #[test]
     fn media_rules() {
         let s = parse_stylesheet(
-            "@media screen and (max-width: 600px) { a { color: red } } @media print { b { x: y } } @font-face { src: x } c { d: e }",
+            "@media screen and (max-width: 600px) { a { color: red } } @media print { b { top: 0 } } @font-face { src: x } c { top: 0 }",
         );
         assert_eq!(s.rules.len(), 3);
         let narrow = MediaEnv {
@@ -1956,6 +1701,89 @@ mod tests {
     }
 
     #[test]
+    fn invalid_declarations_leave_the_previous_one() {
+        let s = parse_stylesheet(
+            "a { color: red; color: nada; width: 10px; width: -3px; height: 5; \
+                 -webkit-transform: none; ZOOM: 2; margin: 1px !important; margin: 1px x !important }",
+        );
+        let d = &s.rules[0].declarations;
+        let names: Vec<&str> = d.iter().map(|d| &*d.name).collect();
+        assert_eq!(
+            names,
+            ["color", "width", "height", "transform", "zoom", "margin"]
+        );
+        let quirks: Vec<&str> = d.iter().filter(|d| d.quirk).map(|d| &*d.name).collect();
+        assert_eq!(
+            quirks,
+            ["height"],
+            "sem unidade: só no modo de compatibilidade"
+        );
+    }
+
+    #[test]
+    fn an_invalid_selector_drops_the_whole_rule() {
+        let n = |css: &str| parse_stylesheet(css).rules.len();
+        assert_eq!(n("a, b:nada { top: 0 } c { top: 0 }"), 1);
+        assert_eq!(n("a, { top: 0 }"), 0);
+        assert_eq!(
+            n("a:nada { top: 0; b { top: 0 } }"),
+            0,
+            "as aninhadas também"
+        );
+        assert_eq!(n("a { b, c:nada { top: 0 } d { top: 0 } }"), 1);
+        // `a::before d` não tem como existir; `b d` vale.
+        let s = parse_stylesheet("a::before, b { d { top: 0 } &:hover { top: 0 } }");
+        assert_eq!(s.rules[0].selectors.len(), 1);
+        assert_eq!(s.rules[1].selectors.len(), 2);
+        assert_eq!(n("@scope (a:nada) { b { top: 0 } }"), 0);
+        assert!(valid_selectors(" &.x > b , c "));
+        assert!(!valid_selectors("a, b:nada") && !valid_selectors(""));
+    }
+
+    #[test]
+    fn supports_tells_the_truth() {
+        for (yes, src) in [
+            (true, "(display: grid)"),
+            (true, "display: grid"),
+            (true, "(color: red !important)"),
+            (true, "not (display: nada)"),
+            (true, "(display: grid) and (not (top: x))"),
+            (true, "((display: flex) or (x: y)) and (--a: b)"),
+            (true, "selector(a > b:has(c)) and (gap: 1px)"),
+            (true, "selector(:visited)"),
+            (true, "(width: var(--x))"),
+            (false, "(width: 10)"),
+            (false, "(nada: 1px)"),
+            (false, "(margin-trim: inline)"),
+            (false, "(-webkit-hyphens: none)"),
+            (false, "(-moz-orient: inline)"),
+            (false, "(display: grid) and (top: 1px) or (left: 1px)"),
+            (false, "(display: grid) nada"),
+            (false, "selector(a, b)"),
+            (false, "selector(:nada)"),
+            (false, "selector(:autofill)"),
+            (false, "selector(::-webkit-slider-thumb)"),
+            (false, "nada(x)"),
+            (false, ""),
+        ] {
+            assert_eq!(supports_text(src), yes, "{src}");
+        }
+        for (yes, name, value) in [
+            (true, "COLOR", " red "),
+            (true, "--x", "qualquer {coisa}"),
+            (true, "grid-gap", "1px"),
+            (false, "color", "red;"),
+            (false, "color", "red !important"),
+            (false, "color", ""),
+            (false, "width", "10"),
+            (false, "width", "1px)"),
+        ] {
+            assert_eq!(accepts(name, value, false), yes, "{name}: {value}");
+        }
+        assert!(accepts("width", "10", true), "modo de compatibilidade");
+    }
+
+    #[test]
     fn keyframes_rules() {
         let s = parse_stylesheet(
             "@keyframes spin{to{transform:rotate(360deg)}}\
@@ -1991,8 +1819,8 @@ mod tests {
     #[test]
     fn reduced_motion_preference() {
         let s = parse_stylesheet(
-            "@media (prefers-reduced-motion: reduce) { a { b: c } }\
-             @media (prefers-reduced-motion: no-preference) { a { b: c } }",
+            "@media (prefers-reduced-motion: reduce) { a { top: 0 } }\
+             @media (prefers-reduced-motion: no-preference) { a { top: 0 } }",
         );
         let env = MediaEnv {
             width: 800.0,
@@ -2043,8 +1871,7 @@ mod values_css_tests {
             "calc(100% - 2px)",
             "0 0 4px var(--x)",
         ] {
-            let d = parse_declarations(&format!("x: {src}"));
-            assert_eq!(values_to_css(&d[0].value), src);
+            assert_eq!(values_to_css(&parse_value(src)), src);
         }
     }
 }

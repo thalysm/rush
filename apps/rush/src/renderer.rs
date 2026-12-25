@@ -4555,6 +4555,7 @@ fn load(
             };
             crate::navlog::mark(|| "renderer: HTML e CSS lidos".into());
             page.doc.scripted = plan.js;
+            rush_css::set_scripting(plan.js);
             let target = history::target_of(&page.doc, &page.url);
             page.doc.set_target(target);
             let (w, h) = plan.viewport;

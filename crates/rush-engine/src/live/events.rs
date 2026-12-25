@@ -261,7 +261,7 @@ impl Live {
                     id: t.id,
                     node,
                     transition: true,
-                    names: t.css_names().into_iter().map(Arc::from).collect(),
+                    names: t.css_names(),
                     start: t.start,
                     paused_at: t.paused_at,
                     delay: t.delay,

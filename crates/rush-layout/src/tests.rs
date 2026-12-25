@@ -574,6 +574,30 @@ fn svg_without_a_viewbox_uses_css_pixels() {
     }
 }
 
+#[test]
+fn svg_without_a_viewbox_follows_zoom() {
+    // As duas caixas têm 100px; a unidade da segunda vale o dobro.
+    let t = lay(
+        "<svg><rect width=25 height=10 fill=red></rect></svg>\
+         <svg id=z><rect width=25 height=10 fill=red></rect></svg>",
+        "body{margin:0} svg{display:block;width:100px;height:20px}\
+         #z{zoom:2;width:50px;height:10px}",
+        400.0,
+    );
+    let ends: Vec<_> = t
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Image { image, .. } => {
+                let row = image.px[..image.width as usize].iter();
+                Some(row.filter(|p| **p >> 24 == 255).count() as u32 * 100 / image.width)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [25, 50]);
+}
+
 /// SVGs grandes que passam do teto do cache, mas estão na página: o layout
 /// seguinte usa os mesmos pixels em vez de desenhar tudo de novo.
 #[test]

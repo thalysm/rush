@@ -50,3 +50,40 @@ fn mask_boxes_make_a_frame() {
         ]
     );
 }
+
+#[test]
+fn natural_size_of_backgrounds_and_masks_follows_zoom() {
+    let tile = |css: &str| {
+        let pic = Picture {
+            svg_meet: false,
+            ratio_only: false,
+            image: Arc::new(Image {
+                width: 1,
+                height: 1,
+                px: vec![0xff00_ff00],
+            }),
+            width: 40.0,
+            height: 10.0,
+        };
+        let css = format!("body{{margin:0}} div{{zoom:2;width:50px;height:50px;{css}}}");
+        let doc = rush_html::parse("<div></div>");
+        let ctx = StyleContext {
+            viewport_w: 300.0,
+            viewport_h: 300.0,
+            dark: false,
+        };
+        let st = compute_styles(&doc, &[parse_stylesheet(&css)], &ctx);
+        let images = Images::from([("i.png".into(), pic)]);
+        let t = layout_with(&doc, &st, 300.0, 300.0, &Fixed, &images);
+        let of = |i: &DisplayItem| match i {
+            DisplayItem::Image { rect, .. } => Some(*rect),
+            DisplayItem::PushLayer(l) => Some(l.mask.as_ref()?.layers[0].tiles[0]),
+            _ => None,
+        };
+        t.items.iter().find_map(of).expect("um ladrilho")
+    };
+    let want = Rect::new(0.0, 0.0, 80.0, 20.0);
+    assert_eq!(tile("background:url(i.png) no-repeat"), want);
+    assert_eq!(tile("background:url(i.png) no-repeat fixed"), want);
+    assert_eq!(tile("background:red;mask:url(i.png) no-repeat"), want);
+}

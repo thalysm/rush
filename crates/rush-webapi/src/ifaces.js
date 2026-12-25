@@ -595,74 +595,31 @@
     stepBy(el, 1, dir, dir > 0 ? 'stepUp' : 'stepDown', true);
     if (el.value !== before) changed(el);
   }
-  // O atributo `value` acompanha o valor; o de fábrica fica à parte.
   getter(IP, 'defaultValue', function () { return N.fieldDefault(this); }, function (v) { N.setFieldDefault(this, String(v)); });
-  getter(IP, 'indeterminate', function () { return !!this.__ind; }, function (v) { def(this, '__ind', !!v); });
+  getter(IP, 'indeterminate', function () { return N.hasControl(this, INDETERMINATE); }, function (v) { N.setControl(this, INDETERMINATE, !!v); });
   getter(IP, 'list', function () {
     var id = this.getAttribute('list'), l = id && this.getRootNode().getElementById && this.getRootNode().getElementById(id);
     return l && l.localName === 'datalist' ? l : null;
   });
 
-  var EMAIL = /^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
-  var TEXTUAL = { text: 1, search: 1, url: 1, tel: 1, email: 1, password: 1 };
+  // Estados de um campo que não são atributos (`Control`, do rush-dom).
+  var CUSTOM_ERROR = 1, TYPED = 2, TOUCHED = 4, INDETERMINATE = 8;
   function disabledBy(el) { return N.isDisabled(el); }
-  function validatable(el) {
-    var t = el.localName;
-    if (t !== 'input' && t !== 'select' && t !== 'textarea' && t !== 'button') return false;
-    if (disabledBy(el) || el.closest('datalist')) return false;
-    if (t === 'button') return el.type === 'submit';
-    if (t === 'input' && /^(hidden|reset|button)$/.test(el.type)) return false;
-    return !(t !== 'select' && el.hasAttribute('readonly'));
-  }
+  function validatable(el) { return N.willValidate(el); }
   // Tamanho mínimo e máximo só valem para o que a pessoa digitou.
   D.addEventListener('input', function (e) {
     if (!e.isTrusted) return;
     var el = e.composedPath()[0];
-    if (el && el.nodeType === 1) def(el, '__typed', true);
+    if (el && el.nodeType === 1) N.setControl(el, TYPED, true);
   }, true);
+  D.addEventListener('change', function (e) {
+    if (e.isTrusted && e.target.nodeType === 1) N.setControl(e.composedPath()[0], TOUCHED, true);
+  }, true);
+  // As regras (inclusive as de `:valid`) são do validity.rs.
   function validityFlags(el) {
-    var f = {}, t = el.localName, type = t === 'input' ? el.type : t;
-    if (el.__cv) f.customError = true;
-    if (t !== 'input' && t !== 'select' && t !== 'textarea') return f;
-    var v = el.value;
-    if (el.hasAttribute('required') && validatable(el) && !/^(range|color|image|submit)$/.test(type)) {
-      if (type === 'checkbox') f.valueMissing = !el.checked;
-      else if (type === 'file') f.valueMissing = !el.files.length;
-      else if (type !== 'radio') f.valueMissing = v === '';
-    }
-    if (type === 'radio') {
-      var group = radioGroup(el);
-      if (group.some(function (r) { return r.hasAttribute('required'); })) f.valueMissing = !group.some(function (r) { return r.checked; });
-    }
-    if (t === 'input' && N.fieldBadInput(el)) f.badInput = true;
-    if (t === 'select' || v === '' || type === 'checkbox' || type === 'radio' || type === 'file') return f;
-    if (type === 'email') f.typeMismatch = !(el.hasAttribute('multiple') ? v.split(',') : [v]).every(function (x) { return EMAIL.test(x.trim()); });
-    else if (type === 'url') f.typeMismatch = !N.urlParse(v);
-    var p = el.getAttribute('pattern');
-    if (TEXTUAL[type] && p) {
-      try {
-        var re = new RegExp('^(?:' + p + ')$', 'v');
-        f.patternMismatch = !(type === 'email' && el.hasAttribute('multiple') ? v.split(',').map(function (x) { return x.trim(); }) : [v]).every(function (x) { return re.test(x); });
-      } catch (e) {}
-    }
-    if (el.__typed && (TEXTUAL[type] || t === 'textarea')) {
-      f.tooLong = el.maxLength >= 0 && v.length > el.maxLength;
-      f.tooShort = el.minLength > 0 && v.length < el.minLength;
-    }
-    var n = numericOf(el);
-    if (n) {
-      var x = n.to(v), min = limitOf(el, 'min', n), max = limitOf(el, 'max', n), s = stepOf(el, n);
-      // Um horário pode passar da meia-noite (das 22:00 às 06:00).
-      if (type === 'time' && min > max) f.rangeUnderflow = f.rangeOverflow = x < min && x > max;
-      else { f.rangeUnderflow = x < min; f.rangeOverflow = x > max; }
-      if (s !== null && x === x) { var q = (x - stepBase(el, n)) / s; f.stepMismatch = !near(q, Math.round(q)); }
-    }
+    var bits = N.validity(el), f = {};
+    VALIDITY.forEach(function (k, i) { if (bits & 1 << i) f[k] = true; });
     return f;
-  }
-  function radioGroup(el) {
-    if (!el.name) return [el];
-    var form = el.form;
-    return Array.from(form ? form.elements : el.getRootNode().querySelectorAll('input')).filter(function (r) { return r.localName === 'input' && r.type === 'radio' && r.name === el.name && r.form === form; });
   }
   // Data como a pessoa lê, para as mensagens.
   function dateText(type, v) {
@@ -676,7 +633,7 @@
   function validationText(el) {
     var f = validityFlags(el), pt = /^pt/i.test(G.navigator.language || ''), t = el.type;
     function m(a, b) { return pt ? a : b; }
-    if (f.customError) return el.__cv;
+    if (f.customError) return el.__cv || '';
     if (f.badInput) return t === 'number' ? m('Insira um número.', 'Please enter a number.')
       : m('Insira um valor válido. O campo está incompleto ou tem uma data inválida.', 'Please enter a valid value. The field is incomplete or has an invalid date.');
     if (f.valueMissing) {
@@ -742,6 +699,7 @@
       setCustomValidity: function (m) {
         if (!arguments.length) throw new TypeError("Failed to execute 'setCustomValidity' on '" + name + "': 1 argument required, but only 0 present.");
         def(this, '__cv', String(m));
+        N.setControl(this, CUSTOM_ERROR, this.__cv !== '');
       }
     });
   });

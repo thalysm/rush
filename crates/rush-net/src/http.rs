@@ -1220,6 +1220,14 @@ mod tests {
                     let _p = lim.acquire("h:443", 0);
                     let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(n, Ordering::SeqCst);
+                    // Segura a vaga até todas encherem: em máquina ocupada as
+                    // threads não se cruzam sozinhas.
+                    let start = Instant::now();
+                    while peak.load(Ordering::SeqCst) < PER_HOST
+                        && start.elapsed() < Duration::from_secs(10)
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                     cur.fetch_sub(1, Ordering::SeqCst);
                 });
