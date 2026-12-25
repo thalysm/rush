@@ -546,9 +546,7 @@ impl WebRuntime {
                 if s.doc.element(node).is_none() {
                     return "[]".to_string();
                 }
-                let mut names: Vec<&str> = crate::style_decl::PROPERTIES.to_vec();
-                names.sort_unstable();
-                names.dedup();
+                let names = rush_css::property_names();
                 let mut out = String::from("[");
                 for (i, n) in names.iter().enumerate() {
                     let v = crate::computed::value(s, node, n);

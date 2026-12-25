@@ -6,9 +6,12 @@
 //! zero (como um elemento ainda não diagramado), exceto o `<html>`, que
 //! mede a janela.
 
+use std::sync::Arc;
+
 use rush_dom::NodeId;
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
+use rush_style::registered::{changed, with_animated, Animated};
 
 use crate::dom::{arg, num_arg, R};
 use crate::motion::{self, Behavior};
@@ -287,8 +290,10 @@ pub(crate) struct SyncStyles {
     sheets_gen: u64,
     /// Elemento com o foco no último cálculo.
     focus: Option<NodeId>,
-    /// Contêineres medidos, se as folhas têm `@container`.
-    containers: Option<Vec<rush_style::ContainerBox>>,
+    /// Contêineres com que os estilos foram calculados.
+    containers: Vec<rush_style::ContainerBox>,
+    /// Propriedades personalizadas com valor de animação nos estilos.
+    vars: Arc<Animated>,
     /// Conjuntos de invalidação das folhas (alcance de cada atributo).
     inv: rush_style::Invalidation,
     /// Subárvores já diagramadas que não mudaram.
@@ -489,13 +494,23 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
     let focus = rush_style::focused();
     let mut old_inv = None;
     if let Some(mut c) = s.sync_styles.take() {
-        let same = c.key == key
-            && c.doc.0 == doc.serial()
-            && c.containers
-                .as_ref()
-                .map_or(true, |l| *l == rush_style::containers());
+        let same = c.key == key && c.doc.0 == doc.serial();
+        let resized = if same && rush_style::uses_containers() {
+            let now = rush_style::containers();
+            let inside = rush_style::container_changes(doc, &c.containers, &now);
+            c.containers = now;
+            inside
+        } else {
+            Vec::new()
+        };
+        let known = |n: &NodeId| n.index() < doc.len();
+        let mut animated = changed(&c.vars, &s.animated_vars);
+        animated.retain(known);
+        c.vars = s.animated_vars.clone();
         let same_sheets = c.sheets_gen == s.sheets_gen;
-        if same && same_sheets && c.doc.1 == doc.journal_pos() && c.focus == focus {
+        let same_doc = c.doc.1 == doc.journal_pos();
+        let same_page = same && same_sheets && same_doc && c.focus == focus;
+        if same_page && resized.is_empty() && animated.is_empty() {
             s.sync_styles = Some(c);
             return;
         }
@@ -504,8 +519,9 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         let forced = log
             .and_then(|ch| forced_nodes(doc, &c.inv, ch))
             .map(|mut f| {
+                f.extend(resized);
+                f.extend(animated);
                 if c.focus != focus {
-                    let known = |n: &NodeId| n.index() < doc.len();
                     f.extend(rush_style::focus_affected(
                         doc,
                         c.focus.filter(known),
@@ -533,8 +549,9 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         if let Some(forced) = forced {
             c.hidden.clear();
             c.matched.clear();
-            let changed =
-                rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
+            let changed = with_animated(&s.animated_vars, || {
+                rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced)
+            });
             // O layout só esquece o que mudou de estilo, de texto ou de
             // filhos (não todo mundo que foi conferido).
             for ch in doc.changes_since(c.doc.1).into_iter().flatten() {
@@ -548,7 +565,6 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
                 }
             }
             if c.focus != focus {
-                let known = |n: &NodeId| n.index() < doc.len();
                 for n in [c.focus, focus].into_iter().flatten().filter(known) {
                     c.layout_cache.invalidate_node(doc, n);
                 }
@@ -565,7 +581,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             return;
         }
         if !same {
-            why_full(|| format!("chave {:?} → {key:?}, ou documento/contêineres", c.key));
+            why_full(|| format!("chave {:?} → {key:?}, ou outro documento", c.key));
         } else if doc.changes_since(c.doc.1).is_none() {
             why_full(|| "diário do documento já descartado".into());
         } else {
@@ -575,7 +591,9 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             old_inv = Some(c.inv);
         }
     }
-    let (styles, memo) = rush_style::compute_styles_memo(doc, &s.sheets, ctx);
+    let (styles, memo) = with_animated(&s.animated_vars, || {
+        rush_style::compute_styles_memo(doc, &s.sheets, ctx)
+    });
     let inv = old_inv.unwrap_or_else(|| rush_style::Invalidation::new(&s.sheets));
     inv.learn(doc);
     s.sync_styles = Some(Box::new(SyncStyles {
@@ -586,7 +604,8 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         sheets: rush_style::SheetSet::of(&s.sheets),
         sheets_gen: s.sheets_gen,
         focus,
-        containers: rush_style::uses_containers(&s.sheets).then(rush_style::containers),
+        containers: rush_style::containers(),
+        vars: s.animated_vars.clone(),
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
@@ -616,7 +635,9 @@ pub(crate) fn seed_styles(s: &mut State, seed: rush_engine::live::StyleSeed) {
         // Uma página recém-aberta não tem foco.
         focus: None,
         // Com contêineres, vale a medida do primeiro layout de verdade.
-        containers: rush_style::uses_containers(&s.sheets).then(Vec::new),
+        containers: Vec::new(),
+        // Os estilos são de antes da primeira animação.
+        vars: Default::default(),
         inv: seed.invalidation,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
@@ -673,6 +694,59 @@ fn hidden_in_sync_styles(s: &State, id: NodeId) -> bool {
 /// o framer-motion mede a "pílula" de uma barra de navegação escondida a
 /// cada render, e cada leitura refazia o layout da página (~200 ms).
 fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
+    for _ in 0..rush_engine::live::CONTAINER_PASSES {
+        if !flush_once(s, want) {
+            return false;
+        }
+        if !containers_moved(s) {
+            break;
+        }
+    }
+    true
+}
+
+/// Mede os contêineres de consulta no layout que acabou de sair. `true`: os
+/// estilos de dentro de algum deles precisam ser refeitos.
+fn containers_moved(s: &mut State) -> bool {
+    if !rush_style::uses_containers() {
+        return false;
+    }
+    let (Some(c), Some((_, boxes))) = (s.sync_styles.as_deref(), s.boxes.as_ref()) else {
+        return false;
+    };
+    let found = rush_style::measure_containers(&s.doc, &c.styles, |n| {
+        let b = boxes.get(&n)?;
+        Some(rush_engine::live::content_size(c.styles.get(n)?, b.w, b.h))
+    });
+    let moved = !rush_style::container_changes(&s.doc, &c.containers, &found).is_empty();
+    if moved {
+        rush_style::set_containers(found);
+    }
+    moved
+}
+
+/// O estilo de `id` depende do tamanho de um contêiner que ainda não foi
+/// medido depois da última mudança: mede agora.
+pub(crate) fn settle_containers(s: &mut State, id: NodeId) {
+    if !rush_style::uses_containers() || !needs_sync_layout(s, id) {
+        return;
+    }
+    let Some(c) = s.sync_styles.as_deref() else {
+        return;
+    };
+    // Contêiner agora, ou o que acaba de deixar de ser.
+    let sized = |n: NodeId| {
+        let ext = c.styles.get(n).and_then(|st| st.ext.as_ref());
+        ext.is_some_and(|e| e.container.as_ref().is_some_and(|c| c.kind != 0))
+            || c.containers.iter().any(|b| b.node == n && b.kind != 0)
+    };
+    let up = std::iter::successors(s.doc.flat_parent(id), |&n| s.doc.flat_parent(n));
+    if up.into_iter().any(sized) {
+        flush_sync_layout_for(s, None);
+    }
+}
+
+fn flush_once(s: &mut State, want: Option<NodeId>) -> bool {
     let t0 = std::time::Instant::now();
     crate::sheets::ensure(s);
     let (width, height) = s.viewport;
@@ -995,6 +1069,40 @@ pub(crate) fn is_root_scroller(s: &State, id: NodeId) -> bool {
     Some(id) == s.doc.document_element() || Some(id) == s.doc.body()
 }
 
+/// O `zoom` que as medidas lidas pela página descontam (CSSOM View). A raiz
+/// mede a janela, que não aumenta.
+fn zoom_of(s: &State, id: NodeId) -> f32 {
+    let own = s.styles().and_then(|x| x.get(id));
+    own.filter(|_| Some(id) != s.doc.document_element())
+        .map_or(1.0, |st| st.zoom())
+}
+
+/// A rolagem como a página a vê: [`scroll_pos`] sem o `zoom`.
+fn js_scroll(s: &mut State, id: NodeId) -> [f32; 2] {
+    let at = scroll_pos(s, id);
+    if at == [0.0; 2] {
+        return at;
+    }
+    let z = scroll_zoom(s, id);
+    at.map(|v| v / z)
+}
+
+/// Rola até onde a página pediu, nas medidas dela.
+fn js_scroll_to(s: &mut State, id: NodeId, to: [f32; 2], how: Behavior, by: bool) {
+    let z = scroll_zoom(s, id);
+    motion::go(s, id, to.map(|v| v * z), how, by);
+}
+
+fn scroll_zoom(s: &mut State, id: NodeId) -> f32 {
+    if is_root_scroller(s, id) {
+        return 1.0;
+    }
+    if s.styles().is_none() {
+        crate::computed::ensure_styles(s);
+    }
+    zoom_of(s, id)
+}
+
 /// O mais perto de `to` que `id` alcança.
 pub(crate) fn reachable(s: &State, id: NodeId, to: [f32; 2]) -> [f32; 2] {
     let max = if is_root_scroller(s, id) {
@@ -1019,7 +1127,8 @@ macro_rules! dim {
                 if $s.styles().is_none() {
                     crate::computed::ensure_styles($s);
                 }
-                $e
+                let v: f32 = $e;
+                v / zoom_of($s, $id)
             });
             Ok(Value::Number((v as f64).round()))
         }
@@ -1216,20 +1325,20 @@ fn offset_parent(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn scroll_top(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Number(with(|s| scroll_pos(s, id))[1] as f64))
+    Ok(Value::Number(with(|s| js_scroll(s, id))[1] as f64))
 }
 
 fn scroll_left(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Number(with(|s| scroll_pos(s, id))[0] as f64))
+    Ok(Value::Number(with(|s| js_scroll(s, id))[0] as f64))
 }
 
 fn set_scroll_top(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let y = num_arg(rt, args, 0)?;
     with(|s| {
-        let x = scroll_pos(s, id)[0];
-        motion::go(s, id, [x, y as f32], Behavior::Auto, false);
+        let x = js_scroll(s, id)[0];
+        js_scroll_to(s, id, [x, y as f32], Behavior::Auto, false);
     });
     Ok(Value::Undefined)
 }
@@ -1238,8 +1347,8 @@ fn set_scroll_left(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let x = num_arg(rt, args, 0)?;
     with(|s| {
-        let y = scroll_pos(s, id)[1];
-        motion::go(s, id, [x as f32, y], Behavior::Auto, false);
+        let y = js_scroll(s, id)[1];
+        js_scroll_to(s, id, [x as f32, y], Behavior::Auto, false);
     });
     Ok(Value::Undefined)
 }
@@ -1308,9 +1417,9 @@ fn behavior(rt: &mut Runtime, options: Value) -> Result<Behavior, Value> {
 
 fn el_scroll_to(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let [x, y] = with(|s| scroll_pos(s, id));
+    let [x, y] = with(|s| js_scroll(s, id));
     let (x, y, how) = scroll_args(rt, args, (x, y))?;
-    with(|s| motion::go(s, id, [x, y], how, false));
+    with(|s| js_scroll_to(s, id, [x, y], how, false));
     Ok(Value::Undefined)
 }
 
@@ -1318,8 +1427,8 @@ fn el_scroll_by(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let (dx, dy, how) = scroll_args(rt, args, (0.0, 0.0))?;
     with(|s| {
-        let [x, y] = scroll_pos(s, id);
-        motion::go(s, id, [x + dx, y + dy], how, true);
+        let [x, y] = js_scroll(s, id);
+        js_scroll_to(s, id, [x + dx, y + dy], how, true);
     });
     Ok(Value::Undefined)
 }
@@ -1383,12 +1492,13 @@ fn scroll_into_view(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-/// Uma medida em px já calculada (`auto` e o que não for px valem 0).
+/// Uma medida em px já calculada (`auto` e o que não for px valem 0), com o
+/// `zoom`, como as caixas do layout.
 fn px_of(s: &mut State, id: NodeId, name: &str) -> f32 {
     let v = crate::computed::value(s, id, name);
-    v.strip_suffix("px")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0)
+    let v = v.strip_suffix("px").and_then(|v| v.parse().ok());
+    let zoom = s.styles().and_then(|x| x.get(id)).map_or(1.0, |t| t.zoom());
+    v.unwrap_or(0.0) * zoom
 }
 
 /// Rola as caixas em volta de `id` e, por fim, a janela.

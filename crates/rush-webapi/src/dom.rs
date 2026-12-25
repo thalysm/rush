@@ -751,14 +751,13 @@ pub(crate) fn selectors(rt: &mut Runtime, src: &str) -> Result<Rc<Vec<Selector>>
     // escopo (`with_scope`).
     let cleaned = src.replace(":scope", "[rush-scope]");
     let toks = rush_css::tokenize(&cleaned);
-    let list = rush_css::parse_selector_list(&toks);
-    if list.is_empty() {
+    let Some(list) = rush_css::parse_selector_list(&toks) else {
         return Err(dom_err(
             rt,
             "SyntaxError",
             &format!("'{src}' is not a valid selector."),
         ));
-    }
+    };
     let rc = Rc::new(list);
     with(|s| {
         if s.selector_cache.len() > 512 {
@@ -2934,13 +2933,20 @@ fn set_style(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
+/// `el.style` aceita `value` em `name`? Os descritores de `@font-face` e
+/// `@page` (`rule.style`) não são propriedades: passam como estão.
+fn accepts_style(s: &State, id: NodeId, name: &str, value: &str) -> bool {
+    s.cssom.raw_nodes.contains(&id) || rush_css::accepts(name, value, s.doc.quirks)
+}
+
+fn parse_style(s: &State, id: NodeId, text: &str) -> Vec<style_decl::Decl> {
+    style_decl::parse(text, |n, v| accepts_style(s, id, n, v))
+}
+
 fn decls(id: NodeId) -> Vec<style_decl::Decl> {
     with(|s| {
-        s.doc
-            .element(id)
-            .and_then(|e| e.attr("style"))
-            .map(style_decl::parse)
-            .unwrap_or_default()
+        let text = s.doc.element(id).and_then(|e| e.attr("style"));
+        text.map(|t| parse_style(s, id, t)).unwrap_or_default()
     })
 }
 
@@ -2957,6 +2963,11 @@ fn write_decls(rt: &mut Runtime, id: NodeId, d: &[style_decl::Decl]) {
 }
 
 pub(crate) fn style_set(rt: &mut Runtime, id: NodeId, name: &str, value: &str, important: bool) {
+    // Valor que a propriedade não aceita: o estilo fica como estava.
+    let name = &style_decl::norm_name(name.trim());
+    if !value.trim().is_empty() && !with(|s| accepts_style(s, id, name, value)) {
+        return;
+    }
     let mut d = decls(id);
     style_decl::set(&mut d, name, value, important);
     write_decls(rt, id, &d);
@@ -2964,11 +2975,8 @@ pub(crate) fn style_set(rt: &mut Runtime, id: NodeId, name: &str, value: &str, i
 
 fn style_prop_name(rt: &mut Runtime) -> String {
     let i = rt.callee_data().as_number().unwrap_or(-1.0);
-    style_decl::PROPERTIES
-        .get(i as usize)
-        .copied()
-        .unwrap_or("")
-        .to_string()
+    let name = rush_css::property_names().get(i as usize);
+    style_decl::norm_name(name.copied().unwrap_or(""))
 }
 
 fn style_prop_get(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -3040,7 +3048,7 @@ fn style_css_text(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 fn style_set_css_text(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = style_of(rt, this)?;
     let t = str_arg(rt, args, 0)?;
-    let d = style_decl::parse(&t);
+    let d = with(|s| parse_style(s, id, &t));
     write_decls(rt, id, &d);
     Ok(Value::Undefined)
 }
@@ -3283,6 +3291,10 @@ fn set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let moved = matches!(tag.as_str(), "input" | "textarea")
         && with(|s| editable_text(s, id) != v && s.carets.contains_key(&id));
     if matches!(tag.as_str(), "input" | "textarea") {
+        if with(|s| editable_text(s, id) != v) {
+            // O texto agora é da página: `minlength` e afins não o conferem.
+            with(|s| s.doc.set_control(id, rush_dom::Control::TYPED, false));
+        }
         crate::fields::put_value(rt, id, &v);
     } else {
         set_attr(rt, id, "value", &v);
@@ -3400,31 +3412,29 @@ fn get_checked(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn set_checked(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    if rt_bool(rt, arg(args, 0)) {
-        // Rádios do mesmo grupo se desmarcam.
-        let others: Vec<NodeId> = with(|s| {
-            let e = s.doc.element(id);
-            let is_radio = input_type(s, id) == "radio";
-            let name = e.and_then(|e| e.attr("name")).map(str::to_string);
-            match (is_radio, name) {
-                (true, Some(n)) => s
-                    .doc
-                    .descendants(NodeId::ROOT)
-                    .filter(|&d| {
-                        d != id
-                            && s.doc.is_tag(d, "input")
-                            && s.doc.element(d).and_then(|e| e.attr("name")) == Some(n.as_str())
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            }
-        });
-        for o in others {
-            set_on(o, Some(false));
-        }
-        set_on(id, Some(true));
-    } else {
-        set_on(id, Some(false));
+    let on = rt_bool(rt, arg(args, 0));
+    // Os outros rádios do grupo.
+    let others: Vec<NodeId> = with(|s| {
+        let e = s.doc.element(id);
+        let name = e.and_then(|e| e.attr("name")).map(str::to_string);
+        let Some(name) = name.filter(|_| input_type(s, id) == "radio") else {
+            return Vec::new();
+        };
+        let twin = |&d: &NodeId| {
+            d != id
+                && s.doc.is_tag(d, "input")
+                && s.doc.element(d).and_then(|e| e.attr("name")) == Some(name.as_str())
+        };
+        s.doc.descendants(NodeId::ROOT).filter(twin).collect()
+    });
+    for &o in others.iter().filter(|_| on) {
+        set_on(o, Some(false));
+    }
+    let was = with(|s| s.doc.is_on(id));
+    set_on(id, Some(on));
+    if was != on {
+        // `:indeterminate` e o `required` valem para o grupo inteiro.
+        with(|s| others.iter().for_each(|&o| s.doc.touch_control(o)));
     }
     Ok(Value::Undefined)
 }
@@ -3735,7 +3745,11 @@ fn form_reset(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
                 set_on(o, None);
             }
         }
-        with(|s| s.carets.remove(&n));
+        with(|s| {
+            s.carets.remove(&n);
+            let seen = rush_dom::Control::TYPED | rush_dom::Control::TOUCHED;
+            s.doc.set_control(n, seen, false);
+        });
     }
     Ok(Value::Undefined)
 }
@@ -4900,7 +4914,7 @@ fn media_can_play_type(rt: &mut Runtime, _this: Value, args: &[Value]) -> R {
 
 /// Instala o protótipo do `CSSStyleDeclaration` e do `DOMTokenList`.
 pub(crate) fn install_style(rt: &mut Runtime, style_proto: Value, token_proto: Value) {
-    for (i, name) in style_decl::PROPERTIES.iter().enumerate() {
+    for (i, name) in rush_css::property_names().iter().enumerate() {
         let data = Value::Number(i as f64);
         let camel = style_decl::css_to_camel(name);
         E::define_accessor_data(

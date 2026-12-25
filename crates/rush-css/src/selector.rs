@@ -98,10 +98,62 @@ pub enum Pseudo {
     Fullscreen,
     /// `:target`: o elemento do `#fragmento` do endereço.
     Target,
-    /// Sempre casa (`:defined`, `:scope` fora de `:has`).
-    Always,
-    /// Estados dinâmicos ainda não suportados: nunca casa.
-    Never,
+    /// `:defined`: o componente já foi registrado (o que não é componente
+    /// sempre está).
+    Defined,
+    /// `:valid` / `:invalid` (o booleano é "válido").
+    Valid(bool),
+    /// `:user-valid` / `:user-invalid`: só depois que a pessoa mexeu.
+    UserValid(bool),
+    /// `:indeterminate`.
+    Indeterminate,
+    /// `:default`.
+    Default,
+    /// `:lang()`: faixas de idioma.
+    Lang(Vec<Box<str>>),
+    /// `:dir()`: `ltr`, `rtl` ou um nome futuro, que não casa.
+    Dir(Box<str>),
+    /// Válido, mas nunca casa: o que o Rush ainda não tem (`:autofill`) ou
+    /// não revela (`:visited`). Com o nome, sem os dois-pontos.
+    Never(Box<str>),
+}
+
+impl Pseudo {
+    /// Depende da posição entre os irmãos ou dos filhos.
+    pub fn structural(&self) -> bool {
+        matches!(
+            self,
+            Pseudo::FirstChild
+                | Pseudo::LastChild
+                | Pseudo::OnlyChild
+                | Pseudo::FirstOfType
+                | Pseudo::LastOfType
+                | Pseudo::NthChild { .. }
+                | Pseudo::Nth(_)
+                | Pseudo::Empty
+        )
+    }
+}
+
+/// O que `::part()` pede de quem está dentro do shadow root.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// Todas elas, em qualquer ordem.
+    pub names: Vec<Box<str>>,
+    /// As pseudo-classes e o pseudo-elemento que vêm depois.
+    pub state: Compound,
+}
+
+fn langs_css(l: &[Box<str>]) -> String {
+    let one = |l: &str| {
+        let plain = l.starts_with(|c: char| c.is_ascii_alphabetic())
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        match plain {
+            true => l.to_string(),
+            false => format!("\"{l}\""),
+        }
+    };
+    l.iter().map(|l| one(l)).collect::<Vec<_>>().join(", ")
 }
 
 /// Argumentos das pseudo-classes `:nth-*`.
@@ -156,20 +208,22 @@ pub enum PseudoElement {
     /// `::slotted(x)`: os nós que o `<slot>` recebeu e casam
     /// [`Compound::slotted`].
     Slotted,
+    /// `::part(x)`: elementos do shadow root do host que têm a parte `x`
+    /// ([`Compound::part`]).
+    Part,
     /// Outros (`::-webkit-scrollbar-thumb`...): reconhecidos, nunca gerados.
     Other,
 }
 
 impl PseudoElement {
-    fn parse(name: &str) -> PseudoElement {
-        match name.to_ascii_lowercase().as_str() {
+    /// `None`: não existe, e o seletor é inválido.
+    fn parse(name: &str) -> Option<PseudoElement> {
+        Some(match name.to_ascii_lowercase().as_str() {
             "before" => PseudoElement::Before,
             "after" => PseudoElement::After,
             "marker" => PseudoElement::Marker,
-            "placeholder" | "-webkit-input-placeholder" | "-moz-placeholder" => {
-                PseudoElement::Placeholder
-            }
-            "selection" | "-moz-selection" => PseudoElement::Selection,
+            "placeholder" | "-webkit-input-placeholder" => PseudoElement::Placeholder,
+            "selection" => PseudoElement::Selection,
             "first-line" => PseudoElement::FirstLine,
             "first-letter" => PseudoElement::FirstLetter,
             "backdrop" => PseudoElement::Backdrop,
@@ -183,8 +237,22 @@ impl PseudoElement {
             "-webkit-progress-value" => PseudoElement::ProgressValue,
             "-webkit-meter-bar" => PseudoElement::MeterBar,
             "-webkit-meter-optimum-value" => PseudoElement::MeterValue,
-            _ => PseudoElement::Other,
-        }
+            // Os `-webkit-` desconhecidos também valem (Selectors 4 § 3.6.4).
+            n if n.starts_with("-webkit-") => PseudoElement::Other,
+            "cue"
+            | "grammar-error"
+            | "spelling-error"
+            | "target-text"
+            | "search-text"
+            | "details-content"
+            | "view-transition"
+            | "scroll-marker"
+            | "scroll-marker-group"
+            | "column"
+            | "checkmark"
+            | "picker-icon" => PseudoElement::Other,
+            _ => return None,
+        })
     }
 }
 
@@ -199,9 +267,29 @@ pub struct Compound {
     pub pseudo_element: Option<PseudoElement>,
     /// Argumento de `::slotted()`.
     pub slotted: Vec<Compound>,
+    pub part: Option<Box<Part>>,
 }
 
 impl Compound {
+    fn honored(&self) -> bool {
+        self.pseudo_element != Some(PseudoElement::Other)
+            && self.slotted.iter().all(Compound::honored)
+            && self.part.iter().all(|p| p.state.honored())
+            && self.pseudos.iter().all(|p| match p {
+                Pseudo::Never(name) => &**name == "visited",
+                Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::HostContext(l) => {
+                    l.iter().all(Compound::honored)
+                }
+                Pseudo::Host(l) => l.iter().flatten().all(Compound::honored),
+                Pseudo::Matches(l) | Pseudo::Where(l) | Pseudo::NotMatches(l) => {
+                    !l.is_empty() && l.iter().all(Selector::honored)
+                }
+                Pseudo::Has(l) => l.iter().all(|(_, s)| s.honored()),
+                Pseudo::Nth(n) => n.of.iter().all(Selector::honored),
+                _ => true,
+            })
+    }
+
     /// Fala do host do shadow root (`:host`): o único jeito de um seletor de
     /// dentro casar o host.
     pub fn wants_host(&self) -> bool {
@@ -225,6 +313,11 @@ pub struct Selector {
 }
 
 impl Selector {
+    /// O Rush faz tudo o que o seletor pede (`@supports selector()`)?
+    pub(crate) fn honored(&self) -> bool {
+        self.compounds.iter().all(Compound::honored)
+    }
+
     pub fn subject(&self) -> &Compound {
         self.compounds.last().expect("seletor vazio")
     }
@@ -235,8 +328,6 @@ impl Selector {
     }
 
     /// Texto do seletor (para exibição: ferramentas de desenvolvedor).
-    /// Aproximado onde o parser descartou a forma original (pseudo-classes
-    /// desconhecidas viram `:not-supported`).
     pub fn to_css(&self) -> String {
         let mut out = String::new();
         for (i, c) in self.compounds.iter().enumerate() {
@@ -409,13 +500,21 @@ impl Compound {
                 Pseudo::PopoverOpen => ":popover-open".into(),
                 Pseudo::Modal => ":modal".into(),
                 Pseudo::Fullscreen => ":fullscreen".into(),
-                Pseudo::Always => String::new(),
+                Pseudo::Defined => ":defined".into(),
+                Pseudo::Valid(true) => ":valid".into(),
+                Pseudo::Valid(false) => ":invalid".into(),
+                Pseudo::UserValid(true) => ":user-valid".into(),
+                Pseudo::UserValid(false) => ":user-invalid".into(),
+                Pseudo::Indeterminate => ":indeterminate".into(),
+                Pseudo::Default => ":default".into(),
+                Pseudo::Lang(l) => format!(":lang({})", langs_css(l)),
+                Pseudo::Dir(d) => format!(":dir({d})"),
                 Pseudo::Scope => ":scope".into(),
                 Pseudo::Host(None) => ":host".into(),
                 Pseudo::Host(Some(l)) => format!(":host({})", compounds_css(l)),
                 Pseudo::HostContext(l) => format!(":host-context({})", compounds_css(l)),
                 Pseudo::Target => ":target".into(),
-                Pseudo::Never => ":not-supported".into(),
+                Pseudo::Never(name) => format!(":{name}"),
             };
             out.push_str(&s);
         }
@@ -438,10 +537,17 @@ impl Compound {
                 PseudoElement::MeterBar => "::-webkit-meter-bar",
                 PseudoElement::MeterValue => "::-webkit-meter-optimum-value",
                 PseudoElement::Slotted => "::slotted",
+                PseudoElement::Part => "::part",
                 PseudoElement::Other => "::-pseudo",
             });
             if pe == PseudoElement::Slotted {
                 out.push_str(&format!("({})", compounds_css(&self.slotted)));
+            }
+            if let Some(p) = &self.part {
+                out.push_str(&format!("({})", p.names.join(" ")));
+                if p.state != Compound::default() {
+                    p.state.write_css(out);
+                }
             }
         }
         if out.len() == start {
@@ -458,6 +564,12 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
         a += best.0;
         b += best.1;
         t += best.2;
+    }
+    if let Some(p) = &c.part {
+        let inner = spec_of(&p.state);
+        a += inner.0;
+        b += inner.1;
+        t += inner.2;
     }
     for p in &c.pseudos {
         match p {
@@ -486,7 +598,6 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
                 b += 1 + ((best >> 10) & 1023);
                 t += best & 1023;
             }
-            Pseudo::Always => {}
             Pseudo::Host(Some(list)) | Pseudo::HostContext(list) => {
                 let best = list.iter().map(spec_of).max().unwrap_or((0, 0, 0));
                 a += best.0;
@@ -499,16 +610,16 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
     (a, b, t)
 }
 
-/// Analisa uma lista de seletores separados por vírgula. Seletores inválidos
-/// são descartados individualmente (mais tolerante que a especificação).
-pub fn parse_selector_list(tokens: &[Token]) -> Vec<Selector> {
+/// Analisa uma lista de seletores separados por vírgula. Um inválido
+/// invalida a lista: `None`.
+pub fn parse_selector_list(tokens: &[Token]) -> Option<Vec<Selector>> {
     if crate::too_deep(tokens) {
-        return Vec::new();
+        return None;
     }
-    split_commas(tokens).filter_map(parse_selector).collect()
+    split_commas(tokens).map(read_selector).collect()
 }
 
-fn split_commas(tokens: &[Token]) -> impl Iterator<Item = &[Token]> {
+pub(crate) fn split_commas(tokens: &[Token]) -> impl Iterator<Item = &[Token]> {
     let mut depth = 0i32;
     let mut parts = Vec::new();
     let mut start = 0;
@@ -537,7 +648,13 @@ fn trim_ws(mut t: &[Token]) -> &[Token] {
     t
 }
 
+/// Analisa um seletor. Aninhado demais é inválido.
 pub fn parse_selector(tokens: &[Token]) -> Option<Selector> {
+    (!crate::too_deep(tokens)).then(|| read_selector(tokens))?
+}
+
+/// O mesmo sem conferir a fundura, para quem já conferiu.
+fn read_selector(tokens: &[Token]) -> Option<Selector> {
     let tokens = trim_ws(tokens);
     if tokens.is_empty() {
         return None;
@@ -555,7 +672,7 @@ pub fn parse_selector(tokens: &[Token]) -> Option<Selector> {
                 i += 1;
             }
             Token::Delim(c @ ('>' | '+' | '~')) => {
-                if compounds.is_empty() {
+                if compounds.is_empty() || pending.is_some_and(|p| p != Combinator::Descendant) {
                     return None;
                 }
                 pending = Some(match *c {
@@ -601,16 +718,29 @@ pub fn parse_selector(tokens: &[Token]) -> Option<Selector> {
     })
 }
 
+/// Quantos tokens tem o prefixo de namespace que dispensa `@namespace`:
+/// `*|a` (qualquer um) e `|a` (nenhum).
+fn any_namespace(t: &[Token]) -> usize {
+    match t {
+        [Token::Delim('*'), Token::Delim('|'), Token::Delim('=') | Token::Whitespace, ..] => 0,
+        [Token::Delim('*'), Token::Delim('|'), ..] => 2,
+        [Token::Delim('|'), ..] => 1,
+        _ => 0,
+    }
+}
+
 /// Analisa um seletor composto; retorna quantos tokens consumiu.
 fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
     let mut c = Compound::default();
-    let mut i = 0;
-    match t.first() {
+    let mut i = any_namespace(t);
+    match t.get(i) {
         Some(Token::Ident(n)) => {
             c.tag = Some(n.to_ascii_lowercase().into());
-            i = 1;
+            i += 1;
         }
-        Some(Token::Delim('*')) => i = 1,
+        Some(Token::Delim('*')) => i += 1,
+        // `*|` sozinho não é nada.
+        _ if i > 0 => return None,
         _ => {}
     }
     while i < t.len() {
@@ -645,21 +775,24 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                                 "before" | "after" | "first-line" | "first-letter"
                             );
                         if element || legacy {
+                            let pe = PseudoElement::parse(n)?;
                             if c.pseudo_element.is_some() {
-                                return None;
+                                // `::before::marker`: existe, mas o Rush não gera.
+                                c.pseudos.push(Pseudo::Never(format!(":{n}").into()));
+                            } else {
+                                c.pseudo_element = Some(pe);
                             }
-                            c.pseudo_element = Some(PseudoElement::parse(n));
                         } else if c.pseudo_element.is_some() {
                             // Depois do pseudo-elemento só estados (`::before:hover`).
-                            match simple_pseudo(n) {
+                            match simple_pseudo(n)? {
                                 p @ (Pseudo::Hover
                                 | Pseudo::Active
                                 | Pseudo::Focus
                                 | Pseudo::FocusVisible) => c.pseudos.push(p),
-                                _ => c.pseudos.push(Pseudo::Never),
+                                _ => c.pseudos.push(Pseudo::Never(n.to_ascii_lowercase().into())),
                             }
                         } else {
-                            c.pseudos.push(simple_pseudo(n));
+                            c.pseudos.push(simple_pseudo(n)?);
                         }
                         i = j + 1;
                     }
@@ -669,8 +802,19 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                         if element && f.eq_ignore_ascii_case("slotted") {
                             c.slotted = compound_list(args)?;
                             c.pseudo_element = Some(PseudoElement::Slotted);
+                        } else if element && &**f == "part" {
+                            if c.pseudo_element.is_some() {
+                                return None;
+                            }
+                            let (part, used) = parse_part(args, &t[t.len().min(close + 1)..])?;
+                            c.part = Some(Box::new(part));
+                            c.pseudo_element = Some(PseudoElement::Part);
+                            i = t.len().min(close + 1) + used;
+                            break;
                         } else if element {
-                            // `::part()`, `::highlight()`...
+                            if !ELEMENT_FUNCTIONS.contains(&&**f) {
+                                return None;
+                            }
                             c.pseudo_element = Some(PseudoElement::Other);
                         } else {
                             c.pseudos.push(func_pseudo(f, args)?);
@@ -686,7 +830,34 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
     Some((c, i))
 }
 
-fn matching_paren(t: &[Token], from: usize) -> Option<usize> {
+/// `::part(a b)` e o que vem colado depois (`:hover`, `::before`).
+fn parse_part(args: &[Token], after: &[Token]) -> Option<(Part, usize)> {
+    let mut names = Vec::new();
+    for t in args {
+        match t {
+            Token::Ident(n) => names.push(n.clone()),
+            Token::Whitespace => {}
+            _ => return None,
+        }
+    }
+    let (state, used) = match after.first() {
+        Some(Token::Colon) => parse_compound(after)?,
+        _ => (Compound::default(), 0),
+    };
+    // Só estados: a parte não mostra a estrutura de onde está.
+    let shape = !state.classes.is_empty()
+        || !state.attrs.is_empty()
+        || state.id.is_some()
+        || matches!(
+            state.pseudo_element,
+            Some(PseudoElement::Part | PseudoElement::Slotted)
+        )
+        || state.pseudos.iter().any(Pseudo::structural);
+    (!names.is_empty() && !shape).then_some((Part { names, state }, used))
+}
+
+/// Onde fecha o parêntese aberto logo antes de `from`.
+pub(crate) fn matching_paren(t: &[Token], from: usize) -> Option<usize> {
     let mut depth = 1;
     for (k, tok) in t.iter().enumerate().skip(from) {
         match tok {
@@ -703,14 +874,64 @@ fn matching_paren(t: &[Token], from: usize) -> Option<usize> {
     None
 }
 
-fn simple_pseudo(name: &str) -> Pseudo {
-    match name.to_ascii_lowercase().as_str() {
+/// Pseudo-elementos com argumento que o Rush reconhece e não gera.
+const ELEMENT_FUNCTIONS: &[&str] = &[
+    "highlight",
+    "cue",
+    "picker",
+    "scroll-button",
+    "view-transition-group",
+    "view-transition-image-pair",
+    "view-transition-old",
+    "view-transition-new",
+];
+
+/// Pseudo-classes que existem e aqui nunca casam: estados que o Rush não
+/// tem, os das partes da barra de rolagem e os das legendas de vídeo.
+const NEVER: &[&str] = &[
+    "visited",
+    "autofill",
+    "-webkit-autofill",
+    "open",
+    "playing",
+    "paused",
+    "seeking",
+    "stalled",
+    "buffering",
+    "muted",
+    "volume-locked",
+    "picture-in-picture",
+    "active-view-transition",
+    "target-current",
+    "has-slotted",
+    "past",
+    "future",
+    "window-inactive",
+    "horizontal",
+    "vertical",
+    "start",
+    "end",
+    "increment",
+    "decrement",
+    "single-button",
+    "double-button",
+    "no-button",
+    "corner-present",
+    "-webkit-full-screen-ancestor",
+    "-webkit-full-page-media",
+    "-webkit-drag",
+];
+
+/// `None`: a pseudo-classe não existe, e o seletor é inválido.
+fn simple_pseudo(name: &str) -> Option<Pseudo> {
+    let name = name.to_ascii_lowercase();
+    Some(match name.as_str() {
         "first-child" => Pseudo::FirstChild,
         "last-child" => Pseudo::LastChild,
         "only-child" => Pseudo::OnlyChild,
         "first-of-type" => Pseudo::FirstOfType,
         "last-of-type" => Pseudo::LastOfType,
-        "link" | "any-link" => Pseudo::Link,
+        "link" | "any-link" | "-webkit-any-link" => Pseudo::Link,
         "root" => Pseudo::Root,
         "empty" => Pseudo::Empty,
         "hover" => Pseudo::Hover,
@@ -732,7 +953,13 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "popover-open" => Pseudo::PopoverOpen,
         "modal" => Pseudo::Modal,
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
-        "defined" => Pseudo::Always,
+        "defined" => Pseudo::Defined,
+        "valid" => Pseudo::Valid(true),
+        "invalid" => Pseudo::Valid(false),
+        "user-valid" => Pseudo::UserValid(true),
+        "user-invalid" => Pseudo::UserValid(false),
+        "indeterminate" => Pseudo::Indeterminate,
+        "default" => Pseudo::Default,
         "scope" => Pseudo::Scope,
         "host" => Pseudo::Host(None),
         "only-of-type" => Pseudo::Nth(Box::new(Nth {
@@ -742,8 +969,9 @@ fn simple_pseudo(name: &str) -> Pseudo {
             of_type: true,
             of: Vec::new(),
         })),
-        _ => Pseudo::Never,
-    }
+        n if NEVER.contains(&n) => Pseudo::Never(name.into()),
+        _ => return None,
+    })
 }
 
 /// Lista de compostos simples (`a, .b[c]`); `None` se algum tem combinador
@@ -774,7 +1002,7 @@ fn simple(list: Vec<Selector>) -> Result<Vec<Compound>, Vec<Selector>> {
 fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
     let compounds = compound_list;
     // Pseudo-elementos não valem dentro de pseudo-classes.
-    let plain = |p: &[Token]| parse_selector(p).filter(|s| s.pseudo_element().is_none());
+    let plain = |p: &[Token]| read_selector(p).filter(|s| s.pseudo_element().is_none());
     let complex = |args: &[Token]| -> Option<Vec<Selector>> {
         let parts: Vec<&[Token]> = split_commas(args).collect();
         let list: Vec<Selector> = parts.iter().filter_map(|p| plain(p)).collect();
@@ -791,7 +1019,7 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
         "host" => Pseudo::Host(Some(compounds(args)?)),
         "host-context" => Pseudo::HostContext(compounds(args)?),
         "where" => Pseudo::Where(forgiving(args)),
-        "is" | "matches" => {
+        "is" | "matches" | "-webkit-any" => {
             let l = forgiving(args);
             if l.len() < split_commas(args).count() {
                 return Some(Pseudo::Matches(l));
@@ -834,16 +1062,29 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
                     Some(Token::Delim('~')) => (Combinator::SubsequentSibling, &part[1..]),
                     _ => (Combinator::Descendant, part),
                 };
-                if let Some(s) = parse_selector(rest).filter(|s| s.pseudo_element().is_none()) {
-                    list.push((comb, s));
-                }
-            }
-            if list.is_empty() {
-                return None;
+                let s = read_selector(rest).filter(|s| s.pseudo_element().is_none())?;
+                list.push((comb, s));
             }
             Pseudo::Has(list)
         }
-        _ => Pseudo::Never,
+        "lang" => {
+            let one = |p: &[Token]| match trim_ws(p) {
+                [Token::Ident(l) | Token::Str(l)] => Some(l.clone()),
+                // `*-CH` sem aspas.
+                [Token::Delim('*')] => Some("*".into()),
+                [Token::Delim('*'), Token::Ident(l)] if l.starts_with('-') => {
+                    Some(format!("*{l}").into())
+                }
+                _ => None,
+            };
+            Pseudo::Lang(split_commas(args).map(one).collect::<Option<_>>()?)
+        }
+        "dir" => match trim_ws(args) {
+            [Token::Ident(d)] => Pseudo::Dir(d.to_ascii_lowercase().into()),
+            _ => return None,
+        },
+        "state" | "active-view-transition-type" => Pseudo::Never(format!("{name}()").into()),
+        _ => return None,
     })
 }
 
@@ -886,6 +1127,7 @@ fn parse_nth(t: &[Token]) -> Option<(i32, i32)> {
 
 fn parse_attr(t: &[Token]) -> Option<AttrSelector> {
     let t = trim_ws(t);
+    let t = &t[any_namespace(t)..];
     let name = match t.first()? {
         Token::Ident(n) => n.to_ascii_lowercase(),
         _ => return None,
@@ -911,11 +1153,14 @@ fn parse_attr(t: &[Token]) -> Option<AttrSelector> {
     let rest = trim_ws(rest);
     let value: Box<str> = match rest.first()? {
         Token::Ident(v) | Token::Str(v) => v.clone(),
-        Token::Number(n) => n.to_string().into(),
         _ => return None,
     };
-    let case_insensitive =
-        matches!(trim_ws(&rest[1..]).first(), Some(Token::Ident(f)) if f.eq_ignore_ascii_case("i"));
+    let case_insensitive = match trim_ws(&rest[1..]) {
+        [] => false,
+        [Token::Ident(f)] if f.eq_ignore_ascii_case("i") => true,
+        [Token::Ident(f)] if f.eq_ignore_ascii_case("s") => false,
+        _ => return None,
+    };
     Some(AttrSelector {
         name: name.into(),
         op,
@@ -985,7 +1230,7 @@ mod tests {
 
     #[test]
     fn descendant_and_list() {
-        let list = parse_selector_list(&tokenize("div p, .a  .b , h1::before"));
+        let list = parse_selector_list(&tokenize("div p, .a  .b , h1::before")).unwrap();
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].combinators, [Combinator::Descendant]);
         assert_eq!(list[2].pseudo_element(), Some(PseudoElement::Before));
@@ -1074,6 +1319,42 @@ mod tests {
         assert!(matches!(&s.subject().pseudos[0], Pseudo::Where(l) if l.len() == 1));
         let s = sel(":is(a::before, .x .y)");
         assert!(matches!(&s.subject().pseudos[0], Pseudo::Matches(l) if l.len() == 1));
+    }
+
+    #[test]
+    fn invalid_selectors() {
+        for src in [
+            "a, ",
+            "a, :nada",
+            "::nada",
+            "a:hover()",
+            "a > > b",
+            "> a",
+            "a >",
+            "[a=1]",
+            "[a=b c]",
+            "[a=\"b\" x]",
+            ":not()",
+            ":has()",
+            ":has(:nada)",
+            "::-moz-selection",
+            "a:-ms-input-placeholder",
+            "#1a",
+            ".1a",
+            "a!",
+            "svg|a",
+        ] {
+            assert_eq!(parse_selector_list(&tokenize(src)), None, "{src}");
+        }
+        for src in [
+            "*|a, |b, [*|href], *|*",
+            "[a|=b], [a=\"b\" s], [a = b i]",
+            ":is(), :is(:nada, a), :where(::before)",
+            "::-webkit-qualquer-coisa, a::before:hover, ::-webkit-scrollbar-thumb:horizontal",
+            ":visited, :autofill, ::part(x), ::cue, p::first-line",
+        ] {
+            assert!(parse_selector_list(&tokenize(src)).is_some(), "{src}");
+        }
     }
 
     #[test]

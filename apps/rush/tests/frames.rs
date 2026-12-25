@@ -814,11 +814,11 @@ fn a_page_can_keep_a_browser_shortcut() {
     let (host, _) = serve(&[(
         "/",
         "",
-        "<script>onkeydown=function(e){if(e.key=='s')e.preventDefault();document.title=e.key}</script>",
+        "<script>onkeydown=function(e){if(e.key=='s')e.preventDefault();document.title=e.key};document.title='pronto'</script>",
     )]);
     let url = format!("http://{host}/");
     let script =
-        "wait 800\nkey Ctrl+s\nuntil s\nwait 200\nkey Ctrl+o\nuntil o\nwait 200\nkey o\nwait 200\n";
+        "until pronto\nkey Ctrl+s\nuntil s\nwait 200\nkey Ctrl+o\nuntil o\nwait 200\nkey o\nwait 200\n";
     let out = drive("atalhos", &url, script);
     assert_eq!(out.matches("tecla livre").count(), 1, "{out}");
 }

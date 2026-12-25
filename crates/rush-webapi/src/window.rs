@@ -4,7 +4,7 @@
 
 use std::cmp::Reverse;
 
-use rush_css::{MediaEnv, Stylesheet};
+use rush_css::MediaEnv;
 use rush_dom::NodeId;
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
@@ -720,13 +720,6 @@ fn storage_len(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 // ------------------------------------------------------------- matchMedia
 
-/// Analisa uma media query com o próprio `rush-css` (envolvendo-a numa
-/// regra `@media`).
-fn media_of(q: &str) -> Option<std::sync::Arc<rush_css::Media>> {
-    let sheet: Stylesheet = rush_css::parse_stylesheet(&format!("@media {q} {{ a {{ b: c }} }}"));
-    sheet.rules.first().and_then(|r| r.media.clone())
-}
-
 pub(crate) fn media_matches(s: &State, q: &str) -> bool {
     let q = q.trim();
     if q.is_empty() || q.eq_ignore_ascii_case("all") || q.eq_ignore_ascii_case("screen") {
@@ -737,10 +730,28 @@ pub(crate) fn media_matches(s: &State, q: &str) -> bool {
         height: s.viewport.1,
         dark: s.dark,
     };
-    match media_of(q) {
-        Some(m) => m.matches(&env),
-        None => false,
-    }
+    rush_css::parse_media_attr(q).map_or(true, |m| m.matches(&env))
+}
+
+/// `N.mediaText(consulta)`: o texto normalizado (`MediaQueryList.media`).
+fn media_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let q = str_arg(rt, args, 0)?;
+    Ok(js_str(rt, &rush_css::media_text(&q)))
+}
+
+/// `N.cssSelectors(texto)`: a lista de seletores de uma regra é válida?
+fn css_selectors(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let text = str_arg(rt, args, 0)?;
+    Ok(Value::Bool(rush_css::valid_selectors(&text)))
+}
+
+/// `CSS.supports(condição)` e `CSS.supports(propriedade, valor)`.
+fn css_supports(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let a = str_arg(rt, args, 0)?;
+    Ok(Value::Bool(match args.get(1) {
+        Some(_) => rush_css::accepts(&a, &str_arg(rt, args, 1)?, false),
+        None => rush_css::supports_text(&a),
+    }))
 }
 
 fn match_media(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
@@ -1481,6 +1492,10 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("storageKey", storage_key, 2),
         ("storageLen", storage_len, 1),
         ("matchMedia", match_media, 1),
+        ("mediaText", media_text, 1),
+        ("cssSelectors", css_selectors, 1),
+        ("registerProperty", crate::sheets::js_register_property, 4),
+        ("cssSupports", css_supports, 2),
         ("device", device, 0),
         ("fetch", fetch, 6),
         ("fetchAbort", fetch_abort, 1),
@@ -1526,7 +1541,10 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("pickFile", crate::dom::pick_file, 1),
         ("openPicker", crate::fields::js_open_picker, 1),
         ("isDisabled", crate::select::js_disabled, 1),
-        ("fieldBadInput", crate::fields::js_bad_input, 1),
+        ("validity", crate::fields::js_validity, 1),
+        ("willValidate", crate::fields::js_will_validate, 1),
+        ("hasControl", crate::fields::js_has_control, 2),
+        ("setControl", crate::fields::js_set_control, 3),
         ("fieldDefault", crate::fields::js_default, 1),
         ("setFieldDefault", crate::fields::js_set_default, 2),
         ("inputFiles", crate::dom::input_files, 1),

@@ -57,6 +57,17 @@ fn decoration_styles_and_overline() {
 }
 
 #[test]
+fn decoration_and_word_spacing_follow_zoom() {
+    let t = page(
+        "<div><p>a a</p></div>",
+        "div{word-spacing:4px;text-underline-offset:5px} p{zoom:2;text-decoration:underline 3px}",
+        400.0,
+    );
+    // Letras de 20px, espaço de 20 + 8, linha de base em 32px.
+    assert_eq!(rects(&t)[0].0, Rect::new(0.0, 42.0, 68.0, 6.0));
+}
+
+#[test]
 fn decoration_skips_atomic_boxes_and_covers_the_gaps() {
     let t = page(
         "<p>aa <i>bb</i> <u></u></p>",

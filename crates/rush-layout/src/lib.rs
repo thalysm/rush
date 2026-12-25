@@ -3359,7 +3359,7 @@ impl<'a> Lay<'a> {
                     size = image_size(pic, size);
                     (
                         MaskImage::Image(pic.image.clone()),
-                        Some((pic.width, pic.height)),
+                        Some((pic.width * s.zoom(), pic.height * s.zoom())),
                     )
                 }
             };
@@ -3490,7 +3490,7 @@ impl<'a> Lay<'a> {
                 let Some(pic) = self.images.get(&**u) else {
                     return Vec::new();
                 };
-                let nat = Some((pic.width, pic.height));
+                let nat = Some((pic.width * s.zoom(), pic.height * s.zoom()));
                 let size = image_size(pic, size);
                 let item = |rect| DisplayItem::Image {
                     rect,
@@ -3955,7 +3955,7 @@ impl<'a> Lay<'a> {
                 let h = (self.line_box(s).0 * 0.5).max(1.0);
                 (h * pic.width / pic.height.max(1e-3), h)
             } else {
-                (pic.width, pic.height)
+                (pic.width * s.zoom(), pic.height * s.zoom())
             };
             return Some(Marker {
                 art: MarkerArt::Image(pic.image.clone(), h),
@@ -4450,6 +4450,7 @@ impl<'a> Lay<'a> {
         let of_cb = |l: Len| l.resolve(cb_w).filter(|v| v.is_finite()).map(cw);
         let chh = |v: f32| if s.border_box { (v - vbp).max(0.0) } else { v };
         let (iw, ih, ir) = self.intrinsic(node);
+        let (iw, ih) = (iw.map(|w| w * s.zoom()), ih.map(|h| h * s.zoom()));
         let ratio = s.aspect_ratio.or(ir);
         let w_css = force
             .w
@@ -4656,7 +4657,7 @@ impl<'a> Lay<'a> {
                 );
                 let t = std::time::Instant::now();
                 let image = svg_raster(key, || {
-                    let size = Some((content.w, content.h));
+                    let size = Some((content.w / s.zoom(), content.h / s.zoom()));
                     raster_svg(self.doc, self.st, node, pw, ph, size, c, Some(self.m))
                 });
                 self.stats
@@ -4745,7 +4746,7 @@ impl<'a> Lay<'a> {
 }
 
 /// Rasteriza um `<svg>` com os estilos da página. `size` é a caixa dele em
-/// px CSS (`None`: o tamanho declarado), `color` é o
+/// px CSS, sem o `zoom` (`None`: o tamanho declarado), `color` é o
 /// `currentColor` a usar (o motor o troca sem refazer a cascata); `m`, as
 /// fontes da página (`None`: as do sistema).
 #[allow(clippy::too_many_arguments)]
@@ -4827,6 +4828,9 @@ fn svg_hash(doc: &Document, styles: &Styles, root: NodeId, m: &dyn TextMeasurer)
         }
         cur = doc.parent(p);
     }
+    // Quantos px uma unidade do desenho ocupa.
+    let zoom = styles.get(root).map_or(1.0, |s| s.zoom());
+    eat(&zoom.to_bits().to_ne_bytes());
     // Conteúdo de fora (`<use href="#icone">`): entra no hash também.
     let mut roots = vec![root];
     if rush_svg::external_refs(doc, root) {

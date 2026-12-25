@@ -7,9 +7,13 @@
 
 use std::collections::HashMap;
 
-use rush_css::{Declaration, PseudoElement, StyleRule, Stylesheet, Value as Css};
+use rush_css::math::{
+    finite, is_math, known, op_kind, op_value, unit_kind, walk, Algebra, Kind, Op,
+};
+use rush_css::{Declaration, PropertyRule, PseudoElement, StyleRule, Stylesheet, Value as Css};
 use rush_dom::{NodeData, NodeId};
 use rush_gfx::Color;
+use rush_style::anim::{AnimValue, Prop};
 
 use crate::computed::{color, num, px, value_of};
 use crate::state::State;
@@ -148,11 +152,12 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
     // `!important`, origem, camada, especificidade, ordem.
     type Rank = (bool, u8, i64, u32, u64, usize);
     let mut best: Option<(Rank, String, Vec<Css>)> = None;
+    let ok = |d: &Declaration| !d.quirk || s.doc.quirks;
     let last = |decls: &[Declaration]| -> Option<usize> {
         let find = |imp: bool| {
             decls
                 .iter()
-                .rposition(|d| d.important == imp && names.contains(&&*d.name))
+                .rposition(|d| d.important == imp && names.contains(&&*d.name) && ok(d))
         };
         find(true).or_else(|| find(false))
     };
@@ -188,9 +193,9 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
             let layer = i64::from(r.layer);
             // De fora para dentro; com `!important`, ao contrário.
             let (origin, layer) = if d.important {
-                (OWN + r.depth, -layer)
+                (OWN.saturating_add_signed(r.depth), -layer)
             } else {
-                (OWN - r.depth, layer)
+                (OWN.saturating_add_signed(-r.depth), layer)
             };
             let order = u64::from(r.order);
             let rank = (d.important, origin, layer, r.specificity, order, di);
@@ -249,24 +254,52 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
     best.map(|(rank, n, v)| (n, v, rank.1 > 0))
 }
 
+/// O registro (`@property`) da propriedade personalizada `name`.
+fn registered(s: &State, name: &str) -> Option<PropertyRule> {
+    let mut all = s.sheets.iter().flat_map(|x| &x.properties);
+    all.rfind(|p| &*p.name == name).cloned()
+}
+
+/// O valor que uma animação dá agora a `name`.
+fn shown(s: &State, t: Target, name: &str) -> Option<Vec<Css>> {
+    let now = s.animated.get(&t.id).filter(|_| t.pseudo.is_none())?;
+    now.values.iter().find_map(|(p, _, v)| match (p, v) {
+        (Prop::Var(id), AnimValue::Tokens(Some(v))) if *id.name() == *name => Some(v.to_vec()),
+        _ => None,
+    })
+}
+
 /// Valor (ainda em componentes) da propriedade personalizada `name`.
 fn custom(s: &mut State, t: Target, name: &str, depth: u8, room: &mut usize) -> Option<Vec<Css>> {
+    let rule = registered(s, name);
     let mut cur = Some(t);
     while let Some(c) = cur {
+        if let Some(v) = shown(s, c, name) {
+            return Some(v);
+        }
+        let mut up = rule.as_ref().map_or(true, |r| r.inherits);
         if let Some((_, v, _)) = winner(s, c, &[name]) {
             match v.as_slice() {
                 [k] if k.is_ident("initial") => break,
-                [k] if k.is_ident("inherit") || k.is_ident("unset") => {}
-                _ => return substitute_in(s, c, &v, depth + 1, room),
+                [k] if k.is_ident("inherit") => up = true,
+                [k] if k.is_ident("unset") => {}
+                _ => {
+                    let v = substitute_in(s, c, &v, depth + 1, room);
+                    let Some(syntax) = rule.as_ref().and_then(|r| r.syntax.as_ref()) else {
+                        return v;
+                    };
+                    let u = crate::computed::units(s, c, "font-size");
+                    let v = v.and_then(|v| syntax.compute(v, &mut |n, k| u.px(n, k)));
+                    // O que não segue a sintaxe vale `unset`.
+                    if v.is_some() {
+                        return v;
+                    }
+                }
             }
         }
-        cur = c.parent(s);
+        cur = c.parent(s).filter(|_| up);
     }
-    s.sheets
-        .iter()
-        .flat_map(|x| &x.properties)
-        .rfind(|p| &*p.name == name)
-        .and_then(|p| p.initial.clone())
+    rule.and_then(|r| r.initial)
 }
 
 /// Troca os `var()`; `None` se um deles não tem valor (a declaração é
@@ -310,11 +343,19 @@ fn substitute_in(
     Some(out)
 }
 
-/// Texto de uma propriedade personalizada.
+/// Texto de uma propriedade personalizada: o da página, ou, na registrada,
+/// o do tipo dela.
 pub(crate) fn custom_text(s: &mut State, t: Target, name: &str) -> String {
-    custom(s, t, name, 0, &mut { SUBST_MAX }).map_or(String::new(), |v| {
-        rush_css::values_to_css(&v).replace(',', ", ")
-    })
+    let Some(v) = custom(s, t, name, 0, &mut { SUBST_MAX }) else {
+        return String::new();
+    };
+    match registered(s, name).and_then(|r| r.syntax) {
+        Some(syntax) => {
+            let u = crate::computed::units(s, t, "font-size");
+            text(s, &u, &v, syntax.is_color(&v))
+        }
+        None => rush_css::values_to_css(&v).replace(',', ", "),
+    }
 }
 
 /// A página (não a folha do navegador) declara a propriedade?
@@ -393,13 +434,6 @@ fn is_len(v: &Css) -> bool {
 
 fn is_time(unit: &str) -> bool {
     unit.eq_ignore_ascii_case("s") || unit.eq_ignore_ascii_case("ms")
-}
-
-fn is_math(f: &str) -> bool {
-    matches!(
-        f.to_ascii_lowercase().as_str(),
-        "calc" | "min" | "max" | "clamp" | ""
-    )
 }
 
 fn one_of(v: &Css, list: &str) -> bool {
@@ -679,8 +713,8 @@ impl Units {
             "ex" | "ch" => n * self.em * 0.5,
             "vw" | "svw" | "lvw" | "dvw" | "vi" => n * self.vw / 100.0,
             "vh" | "svh" | "lvh" | "dvh" | "vb" => n * self.vh / 100.0,
-            "vmin" => n * self.vw.min(self.vh) / 100.0,
-            "vmax" => n * self.vw.max(self.vh) / 100.0,
+            "vmin" | "svmin" | "lvmin" | "dvmin" => n * self.vw.min(self.vh) / 100.0,
+            "vmax" | "svmax" | "lvmax" | "dvmax" => n * self.vw.max(self.vh) / 100.0,
             "pt" => n * 96.0 / 72.0,
             "pc" => n * 16.0,
             "in" => n * 96.0,
@@ -690,87 +724,53 @@ impl Units {
         })
     }
 
-    /// `calc()` e parentes: `(px, %, número puro?)`.
-    fn calc(&self, v: &[Css]) -> Option<(f32, f32, bool)> {
-        let mut i = 0;
-        let r = self.sum(v, &mut i)?;
-        (i == v.len()).then_some(r)
-    }
-
-    fn sum(&self, v: &[Css], i: &mut usize) -> Option<(f32, f32, bool)> {
-        let mut a = self.product(v, i)?;
-        while let Some(Css::Delim(op @ ('+' | '-'))) = v.get(*i) {
-            *i += 1;
-            let b = self.product(v, i)?;
-            let k = if *op == '+' { 1.0 } else { -1.0 };
-            a = (a.0 + k * b.0, a.1 + k * b.1, a.2 && b.2);
-        }
-        Some(a)
-    }
-
-    fn product(&self, v: &[Css], i: &mut usize) -> Option<(f32, f32, bool)> {
-        let mut a = self.atom(v.get(*i)?)?;
-        *i += 1;
-        loop {
-            match v.get(*i) {
-                Some(Css::Delim('*')) => {
-                    let b = self.atom(v.get(*i + 1)?)?;
-                    a = if b.2 {
-                        (a.0 * b.0, a.1 * b.0, a.2)
-                    } else {
-                        (a.0 * b.0, a.0 * b.1, false)
-                    };
-                }
-                Some(Css::Slash) => {
-                    let b = self.atom(v.get(*i + 1)?)?;
-                    a = (a.0 / b.0, a.1 / b.0, a.2);
-                }
-                _ => return Some(a),
-            }
-            *i += 2;
-        }
-    }
-
-    fn atom(&self, v: &Css) -> Option<(f32, f32, bool)> {
-        match v {
-            Css::Number(n) => Some((*n, 0.0, true)),
-            Css::Percent(p) => Some((0.0, *p, false)),
-            Css::Dim(n, u) => Some((self.px(*n, u)?, 0.0, false)),
-            Css::Func(f, a) => self.math(f, a),
-            _ => None,
-        }
-    }
-
-    fn math(&self, f: &str, a: &[Css]) -> Option<(f32, f32, bool)> {
-        let f = f.to_ascii_lowercase();
-        if matches!(f.as_str(), "calc" | "") {
-            return self.calc(a);
-        }
-        let args: Vec<(f32, f32, bool)> = a
-            .split(|x| *x == Css::Comma)
-            .map(|p| self.calc(p))
-            .collect::<Option<_>>()?;
-        if args.iter().any(|x| x.1 != 0.0) {
-            return None;
-        }
-        let vals = args.iter().map(|x| x.0);
-        let r = match f.as_str() {
-            "min" => vals.fold(f32::INFINITY, f32::min),
-            "max" => vals.fold(f32::NEG_INFINITY, f32::max),
-            "clamp" if args.len() == 3 => args[1].0.min(args[2].0).max(args[0].0),
-            _ => return None,
-        };
-        Some((r, 0.0, args.first()?.2))
-    }
-
-    fn math_text(&self, f: &str, a: &[Css]) -> Option<String> {
-        Some(match self.math(f, a)? {
-            (n, _, true) => num(n),
+    /// O texto de uma conta já feita, se ela tem resultado antes do layout.
+    fn math_text(&self, v: &Css) -> Option<String> {
+        Some(match walk(v, self)? {
+            (n, _, Kind::Number) => num(n),
+            (n, _, Kind::Angle) => format!("{}deg", num(n)),
+            (n, _, Kind::Time) => format!("{}s", num(n / 1000.0)),
             (v, 0.0, _) => px(v),
             (0.0, p, _) => format!("{}%", num(p)),
             (v, p, _) if v < 0.0 => format!("calc({}% - {})", num(p), px(-v)),
             (v, p, _) => format!("calc({}% + {})", num(p), px(v)),
         })
+    }
+}
+
+/// Contas com porcentagem à parte: `(valor, %, tipo)`.
+impl Algebra for Units {
+    type T = (f32, f32, Kind);
+
+    fn leaf(&self, v: &Css) -> Option<Self::T> {
+        Some(match v {
+            Css::Percent(p) => (0.0, *p, Kind::Length),
+            Css::Dim(n, u) if unit_kind(u) == Some(Kind::Length) => {
+                (self.px(*n, u)?, 0.0, Kind::Length)
+            }
+            _ => {
+                let (n, k) = known(v)?;
+                (n, 0.0, k)
+            }
+        })
+    }
+
+    fn op(&self, op: Op, args: Vec<Self::T>) -> Option<Self::T> {
+        let kinds: Vec<Kind> = args.iter().map(|a| a.2).collect();
+        let kind = op_kind(op, &kinds)?;
+        if args.iter().all(|a| a.1 == 0.0) {
+            let vals: Vec<f32> = args.iter().map(|a| a.0).collect();
+            let v = op_value(op, &vals, kinds[0] == Kind::Number);
+            return Some((finite(v), 0.0, kind));
+        }
+        let (v, p) = match (op, &args[..]) {
+            (Op::Add, [a, b]) => (a.0 + b.0, a.1 + b.1),
+            (Op::Sub, [a, b]) => (a.0 - b.0, a.1 - b.1),
+            (Op::Mul, [a, k @ (_, _, Kind::Number)] | [k, a]) => (a.0 * k.0, a.1 * k.0),
+            (Op::Div, [a, k]) if k.1 == 0.0 => (a.0 / k.0, a.1 / k.0),
+            _ => return None,
+        };
+        Some((v, p, kind))
     }
 }
 
@@ -828,7 +828,7 @@ fn text(s: &State, u: &Units, v: &[Css], colors: bool) -> String {
                 Some(c) => color(c),
                 None => format!("{f}({})", text(s, u, a, colors)),
             },
-            Css::Func(f, a) if is_math(f) => u.math_text(f, a).unwrap_or_else(|| {
+            Css::Func(f, a) if is_math(f) => u.math_text(x).unwrap_or_else(|| {
                 format!("{}({})", f.to_ascii_lowercase(), text(s, u, a, colors))
             }),
             Css::Func(f, a) => {
