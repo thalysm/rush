@@ -107,7 +107,13 @@ fn media_source_appends_fragmented_mp4() {
         b64(&data)
     );
     eval(&mut page, &mut web, &src);
+    // Os pedaços de vídeo não mexem no documento: marcá-lo refaria o estilo
+    // da página inteira a cada um.
+    let before = page.doc.journal_pos();
     settle(&mut page, &mut web);
+    let full = |c: &rush_dom::Change| matches!(c, rush_dom::Change::Full);
+    let log = page.doc.changes_since(before).expect("diário");
+    assert!(!log.iter().any(full), "{log:?}");
     let log = eval(&mut page, &mut web, "log.join(' | ')");
     assert_eq!(
         log,

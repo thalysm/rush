@@ -445,8 +445,10 @@ fn append(
             bubbles: false,
         });
     }
+    // Nada do documento mudou: marcá-lo refazia o estilo e o layout da página
+    // inteira a cada pedaço de vídeo que chegava. O tamanho que o layout usa
+    // vem com o quadro.
     update_ready(s, el);
-    s.doc.touch();
     Ok(buffered)
 }
 

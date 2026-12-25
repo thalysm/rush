@@ -169,7 +169,7 @@ impl Radii {
     /// O raio comum, se os oito forem iguais (caminho rápido da pintura).
     pub fn as_uniform(&self) -> Option<f32> {
         let r = self.x[0];
-        self.x.iter().chain(&self.y).all(|&v| v == r).then_some(r)
+        (self.x == [r; 4] && self.y == [r; 4]).then_some(r)
     }
 
     /// Maior raio (horizontal ou vertical).

@@ -5107,7 +5107,11 @@ mod tests {
             input:default{bottom:1px} b:lang(pt){margin-top:1px} :lang(en) > i{margin-top:2px}\
             i:dir(rtl){margin-left:3px} x-a:not(:defined){padding-top:1px} x-a:defined b{padding-top:2px}\
             x-a::part(k){padding-left:3px} form:invalid x-a::part(k){padding-left:4px}\
-            .z::part(k m):lang(pt){padding-right:5px} section::part(ext){padding-right:6px}";
+            .z::part(k m):lang(pt){padding-right:5px} section::part(ext){padding-right:6px}\
+            b:focus{border-top:1px solid} input:focus + b{border-top:2px solid}\
+            fieldset:focus-within ~ b{border-top:3px solid} p:focus-within i{border-top:4px solid}\
+            form:has(:focus) x-a{border-top:5px solid} :focus-visible{border-top:6px solid}\
+            form:has(b:focus) > input{border-left:1px solid} x-a:focus-within b{border-left:2px solid}";
         let html = format!(
             "<style>{css}</style><body><div id=r><form id=f><p><b>x</b></p>\
              <fieldset><input id=t required><b>x</b><i>y</i></fieldset>\
@@ -5143,7 +5147,13 @@ mod tests {
                 }
                 v => p.doc.set_attr(n, k, v),
             };
-            match step % 15 {
+            match step % 16 {
+                15 => {
+                    let old = rush_style::focused();
+                    let new = (rnd(4) > 0).then_some(any);
+                    rush_style::set_focus(new, rnd(2) == 0);
+                    p.doc.touch_focus(old, new);
+                }
                 0 => set(t, "value", &["", "a", "-"]),
                 1 => set(n, "value", &["1", "3", "x", ""]),
                 2 => set(t, "required", &["", "-"]),
@@ -5187,6 +5197,63 @@ mod tests {
                 let e = p.doc.element(x);
                 assert_eq!(l.styles().get(x), want.get(x), "passo {step}: {e:?}");
             }
+        }
+        rush_style::set_focus(None, false);
+    }
+
+    /// O foco que muda de lugar refaz quem depende dele, por qualquer
+    /// caminho, e só quem depende.
+    #[test]
+    fn focus_restyles_like_the_full_cascade() {
+        for css in [
+            "b:focus{top:1px}",
+            "i:focus-visible{top:1px}",
+            "p:focus-within i{top:1px}",
+            "p:focus-within + p b{top:1px}",
+            "p:focus-within ~ u{top:1px}",
+            "b:focus + i{top:1px}",
+            "div:has(b:focus) u{top:1px}",
+            "p:has(:focus){top:1px}",
+            "p:not(:focus-within){top:1px}",
+            "p:is(:focus-within) :is(b){top:1px}",
+        ] {
+            let mut p = page(&format!(
+                "<style>{css}</style><body><div><p><b id=a>x</b><i id=b>x</i></p>\
+                 <p><b id=c>x</b><i>x</i></p><u>x</u></div>"
+            ));
+            rush_style::set_focus(None, false);
+            let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+            let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+            let ids = ["a", "b", "c"].map(|k| Some(el(&p, k)));
+            let mut seen = std::collections::BTreeSet::new();
+            for (step, new) in [ids[0], ids[1], None, ids[2], ids[0], ids[2], None]
+                .into_iter()
+                .enumerate()
+            {
+                let mark = p.doc.journal_pos();
+                let old = rush_style::focused();
+                rush_style::set_focus(new, true);
+                p.doc.touch_focus(old, new);
+                for ch in p.doc.changes_since(mark).unwrap().to_vec() {
+                    match ch {
+                        rush_dom::Change::Attr { node, detail, .. } => {
+                            l.invalidate_change(&p, node, detail.as_deref())
+                        }
+                        other => panic!("o foco não refaz a página: {other:?}"),
+                    }
+                }
+                l.frame(&p, step as f64, view, &Mono);
+                let want = rush_style::compute_styles(&p.doc, &p.sheets, &ctx(400.0, 300.0));
+                let mut on = Vec::new();
+                for x in p.doc.deep_nodes() {
+                    assert_eq!(l.styles().get(x), want.get(x), "{css} passo {step}");
+                    let top = want.get(x).map(|s| format!("{:?}", s.inset));
+                    on.extend(top);
+                }
+                seen.insert(on);
+            }
+            rush_style::set_focus(None, false);
+            assert!(seen.len() > 1, "a regra nunca valeu: {css}");
         }
     }
 

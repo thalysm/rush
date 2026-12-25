@@ -655,13 +655,6 @@ fn refresh_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             .map(|mut f| {
                 f.extend(resized);
                 f.extend(animated);
-                if c.focus != focus {
-                    f.extend(rush_style::focus_affected(
-                        doc,
-                        c.focus.filter(known),
-                        focus.filter(known),
-                    ));
-                }
                 f
             });
         // As folhas mudaram: só quem as regras trocadas alcançam.
@@ -696,11 +689,6 @@ fn refresh_styles(s: &mut State, ctx: &rush_style::StyleContext) {
                     }
                     Change::Children(node) => c.layout_cache.invalidate_children(doc, *node),
                     Change::Full => c.layout_cache.clear(),
-                }
-            }
-            if c.focus != focus {
-                for n in [c.focus, focus].into_iter().flatten().filter(known) {
-                    c.layout_cache.invalidate_node(doc, n);
                 }
             }
             c.moved |= changed.iter().any(|(n, old)| {

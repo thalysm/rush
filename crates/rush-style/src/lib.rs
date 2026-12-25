@@ -763,7 +763,8 @@ thread_local! {
 /// Informa o elemento com o foco (`:focus`, `:focus-within`) e se o anel de
 /// foco deve aparecer (`:focus-visible`: navegação por teclado ou campo de
 /// texto). Vale para os cálculos de estilo seguintes nesta thread; quem
-/// muda o foco recalcula os elementos de [`focus_affected`].
+/// muda o foco avisa o documento
+/// (`Document::touch_focus`).
 pub fn set_focus(node: Option<NodeId>, visible: bool) {
     FOCUS.with(|f| f.set((node, visible)));
 }
@@ -776,14 +777,6 @@ pub fn focused() -> Option<NodeId> {
 /// O que [`set_focus`] guardou, para repassar a outra thread.
 pub fn focus_state() -> (Option<NodeId>, bool) {
     FOCUS.with(|f| f.get())
-}
-
-/// Elementos cujo estilo pode mudar quando o foco sai de `old` e vai para
-/// `new`: eles, os ancestrais (`:focus-within`), os descendentes
-/// (`group-focus:`) e os irmãos seguintes com os descendentes (`peer-focus:`).
-pub fn focus_affected(doc: &Document, old: Option<NodeId>, new: Option<NodeId>) -> Vec<NodeId> {
-    let list: Vec<NodeId> = [old, new].into_iter().flatten().collect();
-    states_affected(doc, &list)
 }
 
 /// Quem pode mudar de estilo quando um estado muda em `nodes`: eles, os
@@ -4666,7 +4659,6 @@ mod tests {
         );
         let body = doc.body().unwrap();
         assert_eq!(st.get(body).unwrap().margin[TOP], Len::Px(3.0));
-        assert!(focus_affected(&doc, Some(b), Some(t)).contains(&body));
         set_focus(None, false);
     }
 

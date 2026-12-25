@@ -121,10 +121,11 @@ pub(crate) fn blur_rgba(px: &mut [u32], w: usize, h: usize, sigma: f32) {
         for by in 0..sh {
             acc.iter_mut().for_each(|a| *a = [0; 4]);
             for y in by * f..((by + 1) * f).min(h) {
-                for (x, &p) in px[y * w..(y + 1) * w].iter().enumerate() {
-                    let a = &mut acc[x / f];
-                    for (c, v) in a.iter_mut().enumerate() {
-                        *v += (p >> (24 - 8 * c)) & 0xff;
+                for (a, ps) in acc.iter_mut().zip(px[y * w..(y + 1) * w].chunks(f)) {
+                    for p in ps {
+                        for (c, v) in a.iter_mut().enumerate() {
+                            *v += (p >> (24 - 8 * c)) & 0xff;
+                        }
                     }
                 }
             }
@@ -156,24 +157,37 @@ pub(crate) fn blur_rgba(px: &mut [u32], w: usize, h: usize, sigma: f32) {
             (x0, (x0 + 1).min(sw - 1), ((fx - x0 as f32) * 256.0) as u32)
         })
         .collect();
-    for y in 0..h {
+    // Cada linha reduzida é esticada na largura uma vez só, e serve às `f`
+    // linhas que caem entre ela e a seguinte.
+    let stretch = |row: usize, out: &mut [u16]| {
+        let at = row * sw;
+        let [a, r, g, b] = [0, 1, 2, 3].map(|c: usize| &planes[c][at..at + sw]);
+        for (o, &(x0, x1, tx)) in out.chunks_exact_mut(4).zip(&xs) {
+            let mix = |p: &[u8]| (p[x0] as u32 * (256 - tx) + p[x1] as u32 * tx) as u16;
+            o.copy_from_slice(&[mix(b), mix(g), mix(r), mix(a)]);
+        }
+    };
+    let (mut top, mut bot) = (vec![0u16; w * 4], vec![0u16; w * 4]);
+    let mut held = (usize::MAX, usize::MAX);
+    for (y, line) in px.chunks_exact_mut(w).take(h).enumerate() {
         let fy = ((y as f32 + 0.5) * inv - 0.5).clamp(0.0, (sh - 1) as f32);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let ty = ((fy - y0 as f32) * 256.0) as u32;
-        for (x, &(x0, x1, tx)) in xs.iter().enumerate() {
-            let mut out = 0u32;
-            for (c, plane) in planes.iter().enumerate() {
-                let p00 = plane[y0 * sw + x0] as u32;
-                let p10 = plane[y0 * sw + x1] as u32;
-                let p01 = plane[y1 * sw + x0] as u32;
-                let p11 = plane[y1 * sw + x1] as u32;
-                let top = p00 * (256 - tx) + p10 * tx;
-                let bot = p01 * (256 - tx) + p11 * tx;
-                let v = (top * (256 - ty) + bot * ty + 32768) >> 16;
-                out |= v.min(255) << (24 - 8 * c);
+        if held != (y0, y1) {
+            if held.1 == y0 {
+                std::mem::swap(&mut top, &mut bot);
+            } else {
+                stretch(y0, &mut top);
             }
-            px[y * w + x] = out;
+            stretch(y1, &mut bot);
+            held = (y0, y1);
+        }
+        let rows = top.chunks_exact(4).zip(bot.chunks_exact(4));
+        for (o, (t, b)) in line.iter_mut().zip(rows) {
+            let v = [0, 1, 2, 3]
+                .map(|c| ((t[c] as u32 * (256 - ty) + b[c] as u32 * ty + 32768) >> 16) as u8);
+            *o = u32::from_le_bytes(v);
         }
     }
 }
@@ -300,6 +314,28 @@ pub(crate) fn rrect_cov_radii(px: f32, py: f32, r: &Rect, radii: &Radii) -> f32 
         return edge;
     }
     edge.min(corners_cov(px, py, r, radii))
+}
+
+/// Os pixels de `x0..x1` da linha `y` que a forma cobre por inteiro
+/// ([`rrect_cov_radii`] igual a 1). Vazia, começa e termina em `x0`.
+pub(crate) fn full_span(r: &Rect, radii: &Radii, y: i32, x0: i32, x1: i32) -> (i32, i32) {
+    let py = y as f32 + 0.5;
+    if x1 <= x0 || py < r.y + 0.5 || py > r.bottom() - 0.5 {
+        return (x0, x0);
+    }
+    let (rx, ry) = (&radii.x, &radii.y);
+    let round = py < r.y + ry[0].max(ry[1]) || py > r.bottom() - ry[2].max(ry[3]);
+    let (left, right) = match round {
+        true => (rx[0].max(rx[3]).max(0.5), rx[1].max(rx[2]).max(0.5)),
+        false => (0.5, 0.5),
+    };
+    // Um pixel a menos de cada lado: as contas acima arredondam.
+    let a = ((r.x + left - 0.5).ceil() as i32 + 1).clamp(x0, x1);
+    let b = ((r.right() - right + 0.5).floor() as i32 - 1).clamp(x0, x1);
+    match a < b {
+        true => (a, b),
+        false => (x0, x0),
+    }
 }
 
 /// Faixa horizontal [x0, x1) de pixels da linha de centro `py` que estão
@@ -758,6 +794,42 @@ pub(crate) fn blend_px(dst: u32, src: u32, k: u32, mode: Blend, layer: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O miolo de cada linha tem cobertura 1, e quase nada de fora dele tem.
+    #[test]
+    fn the_full_span_is_fully_covered() {
+        let mut seed = 5u32;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let (mut inside, mut missed) = (0, 0);
+        for _ in 0..400 {
+            let mut f = |n: u32| rnd(n * 4) as f32 / 4.0;
+            let r = Rect::new(f(9), f(9), 1.0 + f(60), 1.0 + f(40));
+            let half = r.w.min(r.h) / 2.0;
+            let mut radii = Radii::uniform(f(20).min(half));
+            if f(2) < 1.0 {
+                radii.x = [0; 4].map(|_| f(20).min(half));
+                radii.y = [0; 4].map(|_| f(20).min(half));
+            }
+            for y in -2..55 {
+                let (x0, x1) = (3, 70);
+                let (a, b) = full_span(&r, &radii, y, x0, x1);
+                assert!(x0 <= a && a <= b && b <= x1);
+                for x in x0..x1 {
+                    let c = rrect_cov_radii(x as f32 + 0.5, y as f32 + 0.5, &r, &radii);
+                    if (a..b).contains(&x) {
+                        assert!(c > 0.999, "{r:?} {radii:?} ({x}, {y}): {c}");
+                        inside += 1;
+                    } else if c >= 1.0 {
+                        missed += 1;
+                    }
+                }
+            }
+        }
+        assert!(inside > missed, "{inside} por dentro, {missed} perdidos");
+    }
 
     #[test]
     fn box_radii_match_sigma() {

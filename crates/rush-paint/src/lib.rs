@@ -2477,15 +2477,10 @@ impl<'a> Canvas<'a> {
             } else {
                 ys
             };
-            for y in ys {
-                let src = (y - y0) as usize * lw;
-                let row = y as usize * w;
-                for x in xs.clone() {
-                    let p = buf[src + (x - x0) as usize];
-                    if p != 0 {
-                        self.composite(row + x as usize, x, y, p, k256, round.as_ref(), mode);
-                    }
-                }
+            for y in ys.filter(|_| !xs.is_empty()) {
+                let at = (y - y0) as usize * lw + (xs.start - x0) as usize;
+                let n = (xs.end - xs.start) as usize;
+                self.composite_row(&buf[at..at + n], xs.start, y, k256, round.as_ref(), mode);
             }
         } else {
             // Destino → camada, amostrando no centro dos pixels.
@@ -2630,11 +2625,9 @@ impl<'a> Canvas<'a> {
                     }
                     continue;
                 }
-                for x in out.x0..out.x1 {
-                    let p = e.px[src + (x - dx) as usize];
-                    if p != 0 {
-                        self.composite(row + x as usize, x, y, p, k256, round, mode);
-                    }
+                if !out.is_empty() {
+                    let s = &e.px[src + (out.x0 - dx) as usize..][..(out.x1 - out.x0) as usize];
+                    self.composite_row(s, out.x0, y, k256, round, mode);
                 }
             }
         } else {
@@ -2812,6 +2805,38 @@ impl<'a> Canvas<'a> {
             }
             for (x, &(c0, tx)) in (out.x0 + ib as i32..).zip(&cols[ib..]) {
                 edge(self, x, c0, tx);
+            }
+        }
+    }
+
+    /// Compõe a linha `src` de uma camada a partir de (`x0`, `y`). O miolo,
+    /// que o recorte arredondado cobre inteiro, vai de uma vez.
+    fn composite_row(
+        &mut self,
+        src: &[u32],
+        x0: i32,
+        y: i32,
+        k: u32,
+        round: Option<&(Rect, Radii)>,
+        mode: Blend,
+    ) {
+        let row = y as usize * self.w as usize;
+        let x1 = x0 + src.len() as i32;
+        let (a, b) = match round {
+            _ if mode != Blend::Normal => (x0, x0),
+            Some((r, radii)) => fx::full_span(r, radii, y, x0, x1),
+            None => (x0, x1),
+        };
+        for x in (x0..a).chain(b..x1) {
+            let p = src[(x - x0) as usize];
+            if p != 0 {
+                self.composite(row + x as usize, x, y, p, k, round, mode);
+            }
+        }
+        for x in a..b {
+            let p = src[(x - x0) as usize];
+            if p != 0 {
+                self.put_pm(row + x as usize, p, k);
             }
         }
     }
@@ -3710,6 +3735,39 @@ pub fn describe_tree(items: &[DisplayItem], area: Rect) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A linha de uma vez dá o mesmo que pixel a pixel.
+    #[test]
+    fn a_layer_row_equals_its_pixels() {
+        let src: Vec<u32> = (0..60u32)
+            .map(|i| match i % 5 {
+                0 => 0,
+                _ => (i * 4) << 24 | (i * 2) << 16 | i << 8 | (i * 4),
+            })
+            .collect();
+        let mut odd = Radii::uniform(6.0);
+        odd.x[1] = 11.0;
+        let shape = |radii| (Rect::new(5.25, 2.0, 40.5, 20.0), radii);
+        let rounds = [None, Some(shape(Radii::uniform(8.0))), Some(shape(odd))];
+        for round in &rounds {
+            for mode in [Blend::Normal, Blend::Multiply] {
+                let start: Vec<u32> = (0..64 * 24).map(|i| 0xff00_0000 | (i * 77)).collect();
+                let (mut a, mut b) = (start.clone(), start);
+                let mut c = Canvas::new(&mut a, 64, 24);
+                for y in 0..24 {
+                    c.composite_row(&src, 2, y, 200, round.as_ref(), mode);
+                }
+                let mut c = Canvas::new(&mut b, 64, 24);
+                for y in 0..24 {
+                    for (x, &p) in (2..).zip(&src).filter(|(_, p)| **p != 0) {
+                        let i = y as usize * 64 + x as usize;
+                        c.composite(i, x, y, p, 200, round.as_ref(), mode);
+                    }
+                }
+                assert!(a == b, "{round:?} {mode:?}");
+            }
+        }
+    }
 
     #[test]
     fn bands_and_the_veil_give_the_same_pixels() {

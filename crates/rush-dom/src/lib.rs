@@ -698,6 +698,22 @@ impl Document {
         self.log_state(id, ":control");
     }
 
+    /// O foco saiu de `old` ou chegou a `new`: eles mudam de `:focus`, e os
+    /// ancestrais, de `:focus-within`. O que o campo mostra (o cursor) também
+    /// muda.
+    pub fn touch_focus(&mut self, old: Option<NodeId>, new: Option<NodeId>) {
+        for n in [old, new].into_iter().flatten() {
+            if matches!(self.tag(n), Some("input" | "textarea" | "select")) {
+                self.touch_node(n);
+            }
+            self.log_state(n, ":focus");
+            let up = std::iter::successors(Some(n), |&x| self.flat_parent(x).or(self.parent(x)));
+            for x in up.collect::<Vec<_>>() {
+                self.log_state(x, ":focus-within");
+            }
+        }
+    }
+
     /// O componente `name` foi registrado: os elementos dele passam a casar
     /// `:defined`.
     pub fn define(&mut self, name: &str) {

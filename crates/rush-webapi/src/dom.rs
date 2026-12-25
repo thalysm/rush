@@ -2002,7 +2002,7 @@ pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: 
             if s.focus_visible != visible {
                 s.focus_visible = visible;
                 rush_style::set_focus(target, visible);
-                s.doc.touch();
+                s.doc.touch_focus(None, target);
             }
             return (prev, false, None);
         }
@@ -2023,7 +2023,9 @@ pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: 
             }
             crate::fields::focused(s, id, false);
         }
-        s.doc.touch();
+        let known = |n: &NodeId| n.index() < s.doc.len();
+        let (old, new) = (prev.filter(known), target.filter(known));
+        s.doc.touch_focus(old, new);
         sync_caret(s);
         (prev, true, dirty)
     });

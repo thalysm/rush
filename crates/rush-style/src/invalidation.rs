@@ -449,6 +449,8 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         Pseudo::Fullscreen => &["data-rush-fullscreen"],
         Pseudo::Target => &[":target"],
         Pseudo::Defined => &[":defined"],
+        Pseudo::Focus | Pseudo::FocusVisible => &[":focus"],
+        Pseudo::FocusWithin => &[":focus-within"],
         Pseudo::Valid(_) | Pseudo::UserValid(_) => FIELD_ATTRS,
         Pseudo::Indeterminate => &["value", "checked", "type", "name", ":control"],
         Pseudo::Default => &["checked", "selected", "type", "form"],
@@ -471,9 +473,6 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         | Pseudo::NotMatches(_)
         | Pseudo::Nth(_)
         | Pseudo::Has(_)
-        | Pseudo::Focus
-        | Pseudo::FocusVisible
-        | Pseudo::FocusWithin
         | Pseudo::Scope
         | Pseudo::Host(_)
         | Pseudo::HostContext(_)

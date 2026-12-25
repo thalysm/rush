@@ -4497,8 +4497,7 @@ impl Renderer {
             clear,
         );
         let boxes = self.composited.values();
-        self.raster
-            .cover(boxes.map(|(r, _)| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)));
+        self.raster.cover(boxes.map(|v| video::to_rect(&v.clip)));
         // Vídeos que a janela deixou de compor: o próximo quadro os pinta.
         self.feed.mine = mine;
         let [page, pinned] = stale;
