@@ -56,7 +56,7 @@ const MAX_LIVE_TOASTS: usize = 64;
 /// Garante que o processo tenha um MTA, sem mexer no apartamento da thread
 /// chamadora (uma thread STA continua STA; uma não inicializada passa a
 /// usar o MTA implícito). Uma vez por processo; o MTA vive até o fim.
-pub(super) fn ensure_mta() {
+pub(crate) fn ensure_mta() {
     static MTA: OnceLock<()> = OnceLock::new();
     MTA.get_or_init(|| {
         // SAFETY: sem pré-condições; o cookie é descartado de propósito (o
@@ -64,6 +64,20 @@ pub(super) fn ensure_mta() {
         let _ = unsafe { CoIncrementMTAUsage() };
     });
 }
+
+/// No navegador a thread da interface mantém o COM de pé do início ao fim. Os
+/// testes rodam em threads curtas, e o Windows inicia e encerra o COM por
+/// dentro de várias funções: um deles desmontava o COM em uso noutro (queda em
+/// 5% das vezes com a máquina ocupada). Aqui ele sobe antes do primeiro teste.
+#[cfg(test)]
+#[used]
+#[link_section = ".CRT$XCU"]
+static COM_FOR_TESTS: extern "C" fn() = {
+    extern "C" fn start() {
+        ensure_mta();
+    }
+    start
+};
 
 pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

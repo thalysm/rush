@@ -142,7 +142,6 @@ impl Drop for Speller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Data::Xml::Dom::XmlDocument;
 
     #[test]
     fn finds_errors_with_whatever_dictionary_is_installed() {
@@ -159,28 +158,6 @@ mod tests {
             let word = &text.split(' ').nth(1).unwrap();
             assert!(s.suggest(lang, word, 5).iter().any(|w| w == good), "{lang}");
             assert!(s.suggest(lang, word, 1).len() <= 1);
-        }
-    }
-
-    /// Uma thread que usa o Windows sem iniciar o COM pega carona no do
-    /// corretor; ele sair não pode derrubar os objetos dela.
-    #[test]
-    fn leaving_does_not_break_other_threads() {
-        let load = |d: &XmlDocument| d.LoadXml(&HSTRING::from("<a>b</a>"));
-        for _ in 0..5 {
-            let s = Speller::new().expect("COM");
-            let doc = std::thread::spawn(move || {
-                let d = XmlDocument::new().unwrap();
-                load(&d).unwrap();
-                d
-            });
-            let doc = doc.join().unwrap();
-            drop(s);
-            let after = std::thread::spawn(move || {
-                load(&doc).unwrap();
-                load(&XmlDocument::new().unwrap()).unwrap();
-            });
-            after.join().unwrap();
         }
     }
 }

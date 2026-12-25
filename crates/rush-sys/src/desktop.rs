@@ -263,6 +263,8 @@ mod imp {
             l_param: 0,
             i_image: 0,
         };
+        // O `CoUninitialize` do fim não pode desmontar o COM das outras threads.
+        crate::win::shell::ensure_mta();
         // SAFETY: o diálogo novo precisa de COM na thread (STA); `bi` e os
         // buffers vivem durante a chamada; o PIDL devolvido é liberado.
         unsafe {

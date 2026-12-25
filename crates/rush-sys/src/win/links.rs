@@ -32,6 +32,9 @@ const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
 fn in_sta<T: Send>(f: impl FnOnce() -> windows::core::Result<T> + Send) -> Result<T, String> {
     std::thread::scope(|s| {
         s.spawn(|| {
+            // Sem isto, o `CoUninitialize` daqui pode ser o último e desmonta
+            // o COM em uso noutra thread (um aviso do sistema sendo montado).
+            super::shell::ensure_mta();
             // SAFETY: thread nova; o par CoUninitialize fica logo abaixo.
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr.is_err() {
