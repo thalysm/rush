@@ -162,3 +162,12 @@ fn placeholder_has_its_own_opacity_and_font() {
         Some((10.0, 153))
     );
 }
+
+/// react.dev: `padding` alto num campo baixo cortava a palavra ao meio.
+#[test]
+fn a_field_shows_its_text_over_the_padding() {
+    let css = "body{margin:0} input{box-sizing:border-box;height:40px;padding:16px;border:0}";
+    let t = lay("<input value=gato>", css, 300.0);
+    let cut = |i: &DisplayItem| matches!(i, DisplayItem::Clip(Some(_)));
+    assert!(!t.items.iter().any(cut), "{:?}", t.items);
+}

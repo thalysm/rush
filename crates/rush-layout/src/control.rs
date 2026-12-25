@@ -577,6 +577,9 @@ impl FieldText {
         } else {
             area.y += (content.h - line_h) / 2.0;
             area.h = line_h;
+            // Para cima e para baixo o texto pode entrar no `padding`.
+            view.y -= side(TOP);
+            view.h += side(TOP) + side(BOTTOM);
         }
         let mut f = FieldText {
             area,
@@ -1328,7 +1331,7 @@ impl Lay<'_> {
             });
         }
         // Fora de uma `<textarea>`, o texto só precisa de recorte se passar.
-        if c.kind == CtlKind::Area || f.max[0] > 0.0 || content.h < f.line_h {
+        if c.kind == CtlKind::Area || f.max[0] > 0.0 || f.view.h < f.line_h {
             self.clip_since(mark, f.view);
         }
         if let Some(spin) = f.spin.filter(|_| self.spin_shown(c.node)) {
