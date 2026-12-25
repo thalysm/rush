@@ -2533,18 +2533,22 @@ mod tests {
                 _ => panic!("esperava o corpo"),
             });
         });
-        let quiet = Duration::from_millis(500);
+        let long = Duration::from_secs(20);
         let mut got = 0;
-        while let Ok(n) = chunks.recv_timeout(quiet) {
+        // Enquanto cabe mais um pedaço, ele vem (em máquina ocupada, demora).
+        while got + PIECE <= flow::WINDOW {
+            got += chunks.recv_timeout(long).unwrap().unwrap();
+        }
+        while let Ok(n) = chunks.recv_timeout(Duration::from_millis(500)) {
             got += n.unwrap();
         }
-        assert!(got > 0 && got <= flow::WINDOW, "{got}");
+        assert!(got <= flow::WINDOW, "{got}");
         let mut ack = got;
         loop {
             let bytes = ack as u32;
             let m = ToBrowser::StreamAck { id: 1, bytes }.encode();
             write_message(&mut h.to_host, &m).unwrap();
-            match chunks.recv_timeout(Duration::from_secs(20)).unwrap() {
+            match chunks.recv_timeout(long).unwrap() {
                 Some(n) => ack = n,
                 None => break,
             }
