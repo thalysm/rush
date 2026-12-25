@@ -209,6 +209,15 @@ pub fn release_cache() {
     STORE.with(|s| s.borrow_mut().entries = Vec::new());
 }
 
+/// Pinta com o cache vazio e devolve depois o que havia nele: a prova de que
+/// um bitmap guardado ainda é o desenho certo (`RUSH_CHECK_REPAINT`).
+pub fn without_cache<T>(f: impl FnOnce() -> T) -> T {
+    let kept = STORE.with(|s| s.take());
+    let out = f();
+    STORE.with(|s| s.replace(kept));
+    out
+}
+
 /// Bytes ocupados pelo cache de bitmaps desta thread.
 pub fn cache_bytes() -> usize {
     STORE.with(|s| s.borrow().entries.iter().map(Entry::bytes).sum())

@@ -209,7 +209,7 @@ impl PageRaster {
     ) {
         let whole = Rect::new(0.0, 0.0, self.w as f32, self.h as f32);
         let had = self.px.clone();
-        self.paint(tree, scale, scroll, whole, glyphs);
+        rush_paint::without_cache(|| self.paint(tree, scale, scroll, whole, glyphs));
         let far =
             |a: u32, b: u32| (0..4).any(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255) > 24);
         let w = self.w as usize;

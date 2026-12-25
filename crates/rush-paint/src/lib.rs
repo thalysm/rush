@@ -18,7 +18,7 @@ mod fx;
 mod line;
 mod path;
 
-pub use cache::{cache_bytes, next_frame, release_cache};
+pub use cache::{cache_bytes, next_frame, release_cache, without_cache};
 pub use path::Path;
 
 use std::cell::Cell;
@@ -3705,6 +3705,9 @@ mod tests {
             }
         }
         assert!(painted[2..].iter().all(|&n| n == 0), "{painted:?}");
+        // A conferência pinta sem os guardados, que continuam lá depois.
+        let kept = cache_bytes();
+        assert_eq!((without_cache(cache_bytes), cache_bytes()), (0, kept));
         // Rolando, a posição muda a cada quadro: só o pedaço pedido.
         release_cache();
         for n in 0..4 {
