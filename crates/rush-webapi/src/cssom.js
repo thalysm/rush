@@ -8,6 +8,7 @@
     var StyleSheetList = domIface('StyleSheetList');
     def(StyleSheetList.prototype, 'item', function (i) { return this[i >>> 0] || null; });
     def(StyleSheetList.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
+    def(CSSStyleDeclaration.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
     var MediaList = domIface('MediaList');
     def(MediaList.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
     // `(min-width:1px)` → `(min-width: 1px)`.

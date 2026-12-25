@@ -1775,6 +1775,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
     };
     rt.set_exotic_ops(TAG_LIST, list);
     rt.set_exotic_ops(crate::wrap::TAG_CLASSLIST, crate::dom::TOKEN_OPS);
+    rt.set_exotic_ops(crate::wrap::TAG_STYLE, crate::dom::STYLE_POSITIONS);
+    rt.set_exotic_ops(crate::wrap::TAG_COMPUTED, crate::computed::POSITIONS);
     rt.set_exotic_ops(
         TAG_FORM,
         E::ExoticOps {

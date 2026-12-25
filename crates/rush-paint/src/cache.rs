@@ -447,6 +447,10 @@ impl Fx {
                 self.gradient(gradient);
                 self.f(*alpha);
             }
+            DisplayItem::Tiles(t) => {
+                self.add(((t.count.0 as u64) << 32) | t.count.1 as u64);
+                self.item(&t.first);
+            }
             DisplayItem::Image {
                 rect,
                 clip,

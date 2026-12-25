@@ -20,7 +20,7 @@ use crate::spell::{SpellAsk, SpellReply};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -564,14 +564,60 @@ pub struct MediaStateMsg {
     pub error: bool,
     /// Amostras cifradas esperando chave (evento `waitingforkey`).
     pub waiting_for_key: bool,
+    /// Tem faixa de som, não está mudo e o volume não é zero.
+    pub audible: bool,
+    /// A carga de um arquivo; `None` quando a fonte é um `MediaSource`.
+    pub file: Option<MediaFileMsg>,
 }
+
+/// Como vai a carga do arquivo de um `<audio>`/`<video>`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaFileMsg {
+    /// O número da carga ([`MediaLoadMsg::load`]).
+    pub load: u32,
+    /// Buscas atendidas desde a carga.
+    pub seeks: u32,
+    /// A última busca ainda não tem o que mostrar.
+    pub seeking: bool,
+    /// Há um pedido em andamento.
+    pub loading: bool,
+    /// O servidor parou de mandar.
+    pub stalled: bool,
+    /// Chegaram bytes desde o último aviso.
+    pub progress: bool,
+    /// O que está guardado (s).
+    pub buffered: Vec<(f64, f64)>,
+    /// Tamanho do vídeo.
+    pub size: Option<(u32, u32)>,
+    /// `MediaError.code` (0: nenhum).
+    pub failure: u8,
+}
+
+/// Carga de um arquivo de mídia.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaLoadMsg {
+    pub url: String,
+    /// Número da carga no elemento: um aviso de outra é velho.
+    pub load: u32,
+    /// Só o bastante para a duração e o primeiro quadro até o `play()`
+    /// (`preload=metadata`).
+    pub metadata_only: bool,
+    /// `Referrer-Policy` do documento (0: nenhuma dita).
+    pub referrer: u8,
+    /// O `media-src` de cada política do documento: vale também para onde
+    /// um redirecionamento leva.
+    pub sources: Vec<String>,
+    /// O endereço que `'self'` quer dizer nelas.
+    pub page: String,
+}
+
+/// Trechos guardados num aviso.
+pub const MAX_BUFFERED: usize = 64;
 
 /// Comando de mídia do renderer para o processo do navegador.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaCommandKind {
-    Load {
-        url: String,
-    },
+    Load(MediaLoadMsg),
     Play,
     Pause,
     Seek {
@@ -1029,6 +1075,54 @@ fn get_headers(d: &mut Dec) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
+fn put_media_file(e: &mut Enc, f: &MediaFileMsg) {
+    e.u32(f.load);
+    e.u32(f.seeks);
+    e.bool(f.seeking);
+    e.bool(f.loading);
+    e.bool(f.stalled);
+    e.bool(f.progress);
+    e.len(f.buffered.len());
+    for (a, b) in &f.buffered {
+        e.u64(a.to_bits());
+        e.u64(b.to_bits());
+    }
+    let (w, h) = f.size.unwrap_or_default();
+    e.u32(w);
+    e.u32(h);
+    e.u8(f.failure);
+}
+
+fn get_media_file(d: &mut Dec) -> Result<MediaFileMsg> {
+    Ok(MediaFileMsg {
+        load: d.u32()?,
+        seeks: d.u32()?,
+        seeking: d.bool()?,
+        loading: d.bool()?,
+        stalled: d.bool()?,
+        progress: d.bool()?,
+        buffered: {
+            let n = d.count(MAX_BUFFERED, 16)?;
+            let mut last = 0.0;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let (a, b) = (f64::from_bits(d.u64()?), f64::from_bits(d.u64()?));
+                if !(a >= last && b >= a && b.is_finite()) {
+                    return Err(DecodeError("trecho de mídia inválido"));
+                }
+                last = b;
+                out.push((a, b));
+            }
+            out
+        },
+        size: {
+            let s = (d.u32()?, d.u32()?);
+            (s.0 > 0 && s.1 > 0).then_some(s)
+        },
+        failure: small(d, 4)?,
+    })
+}
+
 fn small(d: &mut Dec, max: u8) -> Result<u8> {
     let v = d.u8()?;
     if v > max {
@@ -1430,6 +1524,11 @@ impl ToRenderer {
                 e.bool(st.ended);
                 e.bool(st.error);
                 e.bool(st.waiting_for_key);
+                e.bool(st.audible);
+                e.bool(st.file.is_some());
+                if let Some(f) = &st.file {
+                    put_media_file(&mut e, f);
+                }
                 e.finish()
             }
             ToRenderer::MediaRefused(id) => {
@@ -1821,6 +1920,11 @@ impl ToRenderer {
                 let ended = d.bool()?;
                 let error = d.bool()?;
                 let waiting_for_key = d.bool()?;
+                let audible = d.bool()?;
+                let file = match d.bool()? {
+                    true => Some(get_media_file(&mut d)?),
+                    false => None,
+                };
                 ToRenderer::MediaState(MediaStateMsg {
                     id,
                     ready_state,
@@ -1830,6 +1934,8 @@ impl ToRenderer {
                     ended,
                     error,
                     waiting_for_key,
+                    audible,
+                    file,
                 })
             }
             180 => ToRenderer::MediaRefused(d.u32()?),
@@ -2288,9 +2394,17 @@ impl ToBrowser {
                 let mut e = Enc::new(32);
                 e.u32(*id);
                 match cmd {
-                    MediaCommandKind::Load { url } => {
+                    MediaCommandKind::Load(l) => {
                         e.u8(0);
-                        e.str(url);
+                        e.str(&l.url);
+                        e.u32(l.load);
+                        e.bool(l.metadata_only);
+                        e.u8(l.referrer);
+                        e.len(l.sources.len());
+                        for s in &l.sources {
+                            e.str(s);
+                        }
+                        e.str(&l.page);
                     }
                     MediaCommandKind::Play => e.u8(1),
                     MediaCommandKind::Pause => e.u8(2),
@@ -2836,9 +2950,17 @@ impl ToBrowser {
                 let id = d.u32()?;
                 let kind = d.u8()?;
                 let cmd = match kind {
-                    0 => MediaCommandKind::Load {
+                    0 => MediaCommandKind::Load(MediaLoadMsg {
                         url: d.str(MAX_URL)?,
-                    },
+                        load: d.u32()?,
+                        metadata_only: d.bool()?,
+                        referrer: small(&mut d, REFERRER_MAX)?,
+                        sources: {
+                            let n = d.count(MAX_POLICIES, 4)?;
+                            (0..n).map(|_| d.str(MAX_TEXT)).collect::<Result<_>>()?
+                        },
+                        page: d.str(MAX_URL)?,
+                    }),
                     1 => MediaCommandKind::Play,
                     2 => MediaCommandKind::Pause,
                     3 => {

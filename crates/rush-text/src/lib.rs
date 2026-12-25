@@ -364,6 +364,9 @@ struct Registry {
     faces: Vec<Option<Face>>,
     /// Fontes da web por família.
     web_by_family: FxMap<u32, Vec<u32>>,
+    /// Faces que as páginas pediram, por dono: chegaram ou não, concorrem na
+    /// escolha ([`Fonts::expect_web_fonts`]).
+    expected: Vec<(u64, String, FaceDescriptor)>,
     /// Fontes do sistema por nome de família conhecida (índice em FAMILIES).
     sys_by_known: FxMap<usize, Vec<u32>>,
     chain_ids: FxMap<ChainKey, u32>,
@@ -609,17 +612,23 @@ impl Registry {
         }
     }
 
-    /// Escolhe, dentre `cands`, as faces para o peso/estilo pedidos.
-    fn pick(&self, cands: &[u32], key: &ChainKey, out: &mut Vec<Entry>) {
-        let sel = face::select(
-            cands
-                .iter()
-                .map(|&i| (i as usize, &self.sources[i as usize].desc)),
-            key.weight,
-            key.italic,
-        );
+    /// Escolhe, dentre `cands`, as faces para o peso/estilo pedidos. Se a
+    /// certa é uma das `missing`, que ainda não chegaram, o texto fica com a
+    /// família seguinte: não com a itálica só porque ela chegou antes.
+    fn pick(
+        &self,
+        cands: &[u32],
+        missing: &[&FaceDescriptor],
+        key: &ChainKey,
+        out: &mut Vec<Entry>,
+    ) {
+        let here = cands
+            .iter()
+            .map(|&i| (i as usize, &self.sources[i as usize].desc));
+        let away = missing.iter().map(|d| (usize::MAX, *d));
+        let sel = face::select(here.chain(away), key.weight, key.italic);
         // As registradas por último ganham nas faixas que se sobrepõem.
-        for &i in sel.iter().rev() {
+        for &i in sel.iter().rev().filter(|i| **i != usize::MAX) {
             let d = &self.sources[i].desc;
             out.push(Entry {
                 asked: false,
@@ -675,20 +684,28 @@ impl Registry {
                     })
                     .collect();
                 if !web.is_empty() {
-                    self.pick(&web, &key, &mut entries);
+                    let missing: Vec<&FaceDescriptor> = self
+                        .expected
+                        .iter()
+                        .map(|(o, _, d)| (*o, d))
+                        .filter(|(o, d)| d.family == fam && (scope == ALL_OWNERS || *o == scope))
+                        .filter(|(_, d)| web.iter().all(|&i| self.sources[i as usize].desc != **d))
+                        .map(|(_, d)| d)
+                        .collect();
+                    self.pick(&web, &missing, &key, &mut entries);
                     continue;
                 }
             }
             let sys = self.system_sources(fam);
-            self.pick(&sys, &key, &mut entries);
+            self.pick(&sys, &[], &key, &mut entries);
         }
         entries.iter_mut().for_each(|e: &mut Entry| e.asked = true);
         // Fonte padrão e fontes de símbolos.
         let default = self.system_sources(family::SYSTEM_UI);
-        self.pick(&default, &key, &mut entries);
+        self.pick(&default, &[], &key, &mut entries);
         for k in Self::known_index(system::FALLBACKS) {
             let v = self.known_sources(k);
-            self.pick(&v, &key, &mut entries);
+            self.pick(&v, &[], &key, &mut entries);
         }
         let id = self.chains.len() as u32;
         self.chains.push(entries.into());
@@ -1562,6 +1579,45 @@ impl Fonts {
         self.scope.set(owner.unwrap_or(ALL_OWNERS));
     }
 
+    /// `owner` pediu estas faces (chave do pedido e descritores). A escolha
+    /// pelo peso e pelo estilo conta com elas: enquanto a certa não chega, o
+    /// texto usa a família seguinte da lista.
+    pub fn expect_web_fonts(
+        &self,
+        owner: u64,
+        faces: impl IntoIterator<Item = (String, FaceDescriptor)>,
+    ) {
+        let mut r = self.reg.borrow_mut();
+        let before = r.expected.len();
+        for (k, d) in faces {
+            if !r.expected.iter().any(|e| e.0 == owner && e.1 == k) {
+                r.expected.push((owner, k, d));
+            }
+        }
+        if r.expected.len() != before {
+            r.invalidate();
+        }
+    }
+
+    /// Estas não vêm mais: a escolha segue como se a regra não existisse
+    /// (css-fonts-4, 5.2). Devolve se isso pode mudar a fonte de algum texto.
+    pub fn web_fonts_failed<'a>(
+        &self,
+        owner: u64,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        let mut r = self.reg.borrow_mut();
+        let before = r.expected.len();
+        for k in keys {
+            r.expected.retain(|e| e.0 != owner || e.1 != k);
+        }
+        let changed = r.expected.len() != before;
+        if changed {
+            r.invalidate();
+        }
+        changed
+    }
+
     /// Registra uma face da web (bytes sfnt já decodificados). `owner`
     /// identifica a página dona (ver [`Fonts::retain_owners`]). Devolve
     /// `false` se os bytes não forem uma fonte legível.
@@ -1665,7 +1721,9 @@ impl Fonts {
 
     fn retain(&self, keep: impl Fn(&FaceDescriptor, u64) -> bool) {
         let mut r = self.reg.borrow_mut();
-        let mut changed = false;
+        let before = r.expected.len();
+        r.expected.retain(|(o, _, d)| keep(d, *o));
+        let mut changed = r.expected.len() != before;
         for si in 0..r.sources.len() {
             let s = &mut r.sources[si];
             if !s.web || s.owners.is_empty() {
@@ -2076,6 +2134,40 @@ mod tests {
         fonts.retain_owners(|o| o != 1);
         assert_eq!(fonts.web_font_count(), 0);
         assert_eq!(fonts.advance("Hello", &spec(&["Geist"], 400)), unknown);
+    }
+
+    /// tailwindcss.com: a itálica chegou antes da normal e a página inteira
+    /// ficou inclinada até a outra chegar.
+    #[test]
+    fn a_face_on_its_way_is_not_replaced_by_another() {
+        let fonts = Fonts::system().unwrap();
+        let sfnt = rush_font::decode(GEIST).unwrap();
+        let slanted = FaceDescriptor {
+            italic: true,
+            ..geist_desc()
+        };
+        let s = spec(&["Geist", "monospace"], 400);
+        let mono = fonts.advance("Hello", &spec(&["monospace"], 400));
+        fonts.expect_web_fonts(
+            1,
+            [
+                ("normal".to_string(), geist_desc()),
+                ("italica".to_string(), slanted.clone()),
+            ],
+        );
+        assert!(fonts.register_web_font(1, &slanted, sfnt.clone()));
+        assert_eq!(fonts.advance("Hello", &s), mono);
+        let italic = FontSpec { italic: true, ..s };
+        let geist = fonts.advance("Hello", &italic);
+        assert_ne!(geist, mono);
+        assert!(fonts.register_web_font(1, &geist_desc(), sfnt));
+        assert_eq!(fonts.advance("Hello", &s), geist);
+        // A certa falhou: a que há serve.
+        fonts.unregister_web_font(1, &geist_desc());
+        fonts.expect_web_fonts(1, [("normal".to_string(), geist_desc())]);
+        assert_eq!(fonts.advance("Hello", &s), mono);
+        assert!(fonts.web_fonts_failed(1, ["normal"]));
+        assert_eq!(fonts.advance("Hello", &s), geist);
     }
 
     #[test]

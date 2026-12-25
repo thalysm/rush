@@ -7,6 +7,7 @@
 
 use crate::bits::{boxes, child, head, raw_children, Head, Rd};
 use crate::cenc::{self, InitData, KeyInfo, MoofCtx, SampleEncryption, TrackProtection};
+use crate::index::SampleLoc;
 use crate::mp4::{parse_moov, Trex};
 use crate::{fail, Event, MediaError, Res, Sample, TrackInfo, TrackKind};
 
@@ -183,7 +184,7 @@ impl FragmentedParser {
     }
 
     /// Lê o `moov`; devolve os dados de inicialização se houver faixa cifrada.
-    fn init(&mut self, moov: &[u8]) -> Res<Option<InitData>> {
+    pub(crate) fn init(&mut self, moov: &[u8]) -> Res<Option<InitData>> {
         let tracks = parse_moov(moov, 0)?;
         self.pending.clear();
         let old = std::mem::take(&mut self.tracks);
@@ -232,6 +233,26 @@ impl FragmentedParser {
             }
         }
         Ok(raw_children(moof, b"pssh")?.concat())
+    }
+
+    /// Só onde estão as amostras de um `moof` (id da faixa e lugar no
+    /// arquivo), para quem lê os bytes depois ([`crate::FileIndex`]).
+    pub(crate) fn locate(
+        &mut self,
+        moof: &[u8],
+        moof_start: u64,
+        body_start: u64,
+    ) -> Res<Vec<(u32, SampleLoc)>> {
+        self.moof(moof, moof_start, body_start)?;
+        let tracks = &self.tracks;
+        Ok(self
+            .pending
+            .drain(..)
+            .map(|p| {
+                let s = SampleLoc::new(p.offset, p.size, p.dts, p.pts, p.duration, p.key);
+                (tracks[p.track].id, s)
+            })
+            .collect())
     }
 
     /// Lê um `traf`; devolve o fim dos dados dele (base implícita do próximo).

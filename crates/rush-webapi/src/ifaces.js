@@ -915,7 +915,7 @@
   ['Location', 'Storage', 'MediaQueryList', 'MutationObserver', 'MutationRecord', 'IntersectionObserver', 'IntersectionObserverEntry',
     'ResizeObserver', 'ResizeObserverEntry', 'ResizeObserverSize', 'AbortSignal', 'AbortController', 'MessagePort', 'MessageChannel', 'Response', 'FormData',
     'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'FileReader', 'Worker', 'DOMRect', 'DOMRectReadOnly', 'EventSource', 'WebSocket', 'CryptoKey',
-    'FontFace', 'EventTarget', 'DOMException', 'SourceBufferList'].forEach(function (n) {
+    'FontFace', 'EventTarget', 'DOMException', 'SourceBufferList', 'CompressionStream', 'DecompressionStream'].forEach(function (n) {
     var P = G[n] && G[n].prototype;
     if (P && !Object.prototype.hasOwnProperty.call(P, Symbol.toStringTag)) tag(P, n);
   });

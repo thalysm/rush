@@ -127,7 +127,9 @@ struct BgOrigin {
 /// O que mudou num quadro.
 #[derive(Clone, Debug, Default)]
 pub struct Update {
-    /// Layout refeito: tudo mudou (inclusive a altura da página).
+    /// Layout refeito: tudo mudou (inclusive a altura da página). As áreas
+    /// são então as remendadas antes dele no mesmo quadro, que
+    /// [`Live::take_changes`] não vê.
     pub full: bool,
     /// Áreas mudadas no conteúdo que rola (px CSS do documento).
     pub page: Vec<Rect>,
@@ -322,6 +324,10 @@ pub struct Live {
     /// O que o motor pediu ao layout em cada elemento na última vez (marcas
     /// de cor, camada, caixa): o cache só vale para os mesmos pedidos.
     asks: rush_dom::NodeMap<(u8, u32, u8)>,
+    /// Elementos com camada que têm um posicionado antes deles: ganhar ou
+    /// perder o efeito troca quem fica por cima. `true`: subiu só enquanto
+    /// uma animação passageira durar.
+    after_placed: rush_dom::NodeMap<bool>,
     /// Elementos com valores animados postos direto no estilo do último
     /// layout.
     wrote: rush_dom::NodeSet,
@@ -672,6 +678,7 @@ impl Live {
             layout_cache: rush_layout::LayoutCache::new(),
             image_nodes: Default::default(),
             asks: rush_dom::NodeMap::default(),
+            after_placed: rush_dom::NodeMap::default(),
             wrote: rush_dom::NodeSet::default(),
             stats: LiveStats {
                 style_ms,
@@ -1577,7 +1584,10 @@ impl Live {
         // Virou (ou deixou de ser) contexto de empilhamento com `z-index`
         // dentro: muda a ordem, não só a camada.
         let own = cur.stacks() || (cur.is_positioned() && cur.z_index.is_some());
-        if !own && faded_or_moved(old) != faded_or_moved(cur) && self.has_ranked(page, n) {
+        if !own
+            && faded_or_moved(old) != faded_or_moved(cur)
+            && (self.after_placed.contains_key(&n) || self.has_ranked(page, n))
+        {
             return false;
         }
         for p in Prop::ALL {
@@ -1975,27 +1985,32 @@ impl Live {
         }
     }
 
+    /// Fim de um quadro com layout, depois de remendar `before`.
+    fn relaid(&mut self, view: Rect, before: Update) -> Update {
+        // O layout novo nasce sem os deslocamentos dos `sticky`. As áreas
+        // deles saem da comparação das duas árvores.
+        self.last_view = view;
+        let _ = self.sync_sticky(view, &mut Update::default());
+        Update {
+            full: true,
+            ..before
+        }
+    }
+
     /// Calcula um quadro em `now`. `view` é a parte visível do documento
     /// (px CSS); elementos fora dela não são atualizados.
     pub fn frame(&mut self, page: &Page, now: f64, view: Rect, m: &dyn TextMeasurer) -> Update {
         let dom = if !self.pending.is_empty() || self.sheets_changed || self.sheets_due {
-            let mut up = self.flush_dom(page, m, now);
+            let up = self.flush_dom(page, m, now);
             if up.full {
-                // O layout novo nasce sem os deslocamentos dos `sticky`.
-                self.last_view = view;
-                let _ = self.sync_sticky(view, &mut up);
-                return up;
+                return self.relaid(view, up);
             }
             up
         } else {
             Update::default()
         };
         let dom = match self.tick_vars(page, now, view, m) {
-            Some(mut up) if up.full => {
-                self.last_view = view;
-                let _ = self.sync_sticky(view, &mut up);
-                return up;
-            }
+            Some(up) if up.full => return self.relaid(view, dom),
             Some(up) => {
                 let mut all = dom;
                 all.merge(up);
@@ -2010,13 +2025,7 @@ impl Live {
                 eprintln!("[live] layout: documento marcado (stale)");
             }
             self.layout(page, m, now);
-            let mut up = Update {
-                full: true,
-                ..Default::default()
-            };
-            self.last_view = view;
-            let _ = self.sync_sticky(view, &mut up);
-            return up;
+            return self.relaid(view, dom);
         }
         let nodes: Vec<NodeId> = self.state.keys().copied().collect();
         // Caminho lento: alguma faixa visível que só o layout aplica.
@@ -2041,13 +2050,7 @@ impl Live {
             }
             self.layout(page, m, now);
             self.drop_finished(now);
-            let mut up = Update {
-                full: true,
-                ..Default::default()
-            };
-            self.last_view = view;
-            let _ = self.sync_sticky(view, &mut up);
-            return up;
+            return self.relaid(view, dom);
         }
         let mut up = dom;
         let t_anim = std::time::Instant::now();
@@ -2354,6 +2357,12 @@ impl Live {
             self.version += u64::from(st.tracks.trans.len() != before);
         }
         self.state.retain(|_, s| s.dirty || !s.tracks.is_empty());
+        // Acabou a animação que punha o elemento por cima de um posicionado
+        // anterior: ele volta para baixo.
+        let over = |n: &NodeId| self.change_window(*n).map_or(true, |(_, end)| end <= now);
+        if self.after_placed.iter().any(|(n, up)| *up && over(n)) {
+            self.stale = true;
+        }
     }
 
     /// Quando o próximo quadro é necessário (ms da linha do tempo), ou
@@ -2493,6 +2502,10 @@ impl Live {
         } else {
             rush_dom::NodeSet::default()
         };
+        let holds = |b: &ComputedStyle| b.is_positioned() || b.stacks();
+        // Quem já teve um posicionado dentro, na ordem do documento.
+        let mut placed = rush_dom::NodeSet::default();
+        self.after_placed.clear();
         let mut drawings: rush_dom::NodeMap<Vec<NodeId>> = Default::default();
         let mut parts = Vec::new();
         for &n in self.state.keys() {
@@ -2529,6 +2542,14 @@ impl Live {
                     tag == "dialog" || doc.element(n).is_some_and(|e| e.attr("popover").is_some());
                 if popup || !self.state.get(&n).is_some_and(left) {
                     continue;
+                }
+            }
+            if base.is_positioned() {
+                let mut up = parent;
+                while let Some(p) = up.filter(|p| placed.insert(*p)) {
+                    up = doc
+                        .parent(p)
+                        .filter(|_| !self.base.get(p).is_some_and(holds));
                 }
             }
             let heir_of = parent.map_or(0, |p| {
@@ -2669,6 +2690,19 @@ impl Live {
                 let turns = live && props.iter().any(|p| p.is_layer() && *p != Prop::Opacity);
                 let held = self.state.get(&n).is_some_and(|st| stays(&st.tracks));
                 ready_layer(s, turns, held);
+                // Um posicionado antes dele, até quem segura os dois.
+                let moving = live && props.iter().any(|p| p.is_layer());
+                let mut up = parent.filter(|_| !holds(base) && !placed.is_empty());
+                while let Some(p) = up {
+                    if placed.contains(&p) {
+                        self.after_placed.insert(n, moving && !s.anim_stacks);
+                        s.anim_waits = !moving && !s.anim_stacks;
+                        break;
+                    }
+                    up = doc
+                        .parent(p)
+                        .filter(|_| !self.base.get(p).is_some_and(holds));
+                }
                 self.layer_nodes.insert(n);
             }
             // Fundo que anda (`background-position`, ex. "shimmer"): os
@@ -2716,7 +2750,8 @@ impl Live {
             let flags = s.will_animate as u8
                 | (s.anim_contains as u8) << 1
                 | (s.anchor as u8) << 2
-                | (s.anim_stacks as u8) << 3;
+                | (s.anim_stacks as u8) << 3
+                | (s.anim_waits as u8) << 4;
             if s.paint_tag != 0 || flags != 0 {
                 asks.insert(n, (s.paint_tag, s.tag_node, flags));
             }
@@ -2819,7 +2854,7 @@ impl Live {
                 while let Some(t) = tags.next_if(|t| t.index <= i) {
                     if t.index == i {
                         let prop = tag_prop(t.prop);
-                        let origin = match it {
+                        let origin = match it.picture() {
                             DisplayItem::Gradient { rect, .. }
                             | DisplayItem::Image { rect, .. }
                                 if prop == Prop::BackgroundPosition =>
@@ -3187,7 +3222,7 @@ impl Live {
                 // Ladrilho de fundo: desloca pela diferença de posição (em
                 // eixos repetidos, módulo o ladrilho).
                 if let DisplayItem::Gradient { rect, clip, .. }
-                | DisplayItem::Image { rect, clip, .. } = it
+                | DisplayItem::Image { rect, clip, .. } = it.picture_mut()
                 {
                     let shift = |axis: usize, size: f32, tile: f32| {
                         let p = shown.bg_position[axis];
@@ -3328,7 +3363,7 @@ fn content_max_alpha(list: &[DisplayItem], start: usize) -> f32 {
     let mut depth = 0usize;
     let mut best = 0.0f32;
     for it in list.iter().skip(start + 1).take(4096) {
-        let a = match it {
+        let a = match it.picture() {
             DisplayItem::Rect { color, .. }
             | DisplayItem::RoundRect { color, .. }
             | DisplayItem::RoundBorder { color, .. }
@@ -3342,7 +3377,9 @@ fn content_max_alpha(list: &[DisplayItem], start: usize) -> f32 {
                 let m = gradient.stops.iter().map(|s| s.0.a).max().unwrap_or(0);
                 m as f32 / 255.0 * alpha
             }
-            DisplayItem::Image { .. } | DisplayItem::Frame { .. } => return 1.0,
+            DisplayItem::Image { .. } | DisplayItem::Frame { .. } | DisplayItem::Tiles(_) => {
+                return 1.0
+            }
             DisplayItem::BoxShadow { shadow, .. } => shadow.color.a as f32 / 255.0,
             DisplayItem::Clip(_) => 0.0,
             DisplayItem::PushLayer(l) => {
@@ -4012,6 +4049,82 @@ mod tests {
             _ => None,
         };
         l.tree.items.iter().filter_map(red).collect()
+    }
+
+    /// atlastreino.com: o script move uma etiqueta e, no mesmo quadro, outra
+    /// animação pede layout. A etiqueta também tem de ser repintada.
+    #[test]
+    fn a_patch_before_the_layout_of_the_same_frame_is_repainted() {
+        let mut p = page(
+            "<style>body{margin:0} div{height:20px}
+             #m{width:50px;background:red} #m:hover{opacity:.9}
+             #o{width:10px;transition:width 1s linear} #o.on{width:200px}</style>
+             <div id=m style='transform:translateX(1px)'></div><div id=o></div>",
+        );
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let (m, o) = (el(&p, "m"), el(&p, "o"));
+        p.doc.set_attr(o, "class", "on");
+        l.invalidate_subtree(&p, o);
+        l.frame(&p, 10.0, view, &Mono);
+        l.frame(&p, 100.0, view, &Mono);
+        l.take_changes();
+        p.doc.set_attr(m, "style", "transform:translateX(100px)");
+        l.invalidate_attr(&p, m, "style");
+        let up = l.frame(&p, 500.0, view, &Mono);
+        assert!(up.full, "a largura pede layout");
+        let (mut seen, _) = l.take_changes().expect("comparável");
+        seen.extend(up.page);
+        let hit = |x: f32| seen.iter().any(|r| r.contains(x, 10.0));
+        assert!(hit(10.0) && hit(140.0), "{seen:?}");
+    }
+
+    /// react.dev: a lupa posicionada antes do campo sumia atrás dele, só
+    /// porque o campo pode esmaecer no hover. No hover ele passa por cima.
+    #[test]
+    fn a_layer_waiting_for_hover_stays_under_what_is_placed_before_it() {
+        let p = page(
+            "<style>body{margin:0} #w{position:relative;height:100px}
+             #i{position:absolute;width:20px;height:20px;background:rgb(2,0,0)}
+             #f{height:50px;background:rgb(1,0,0)} #f:hover{opacity:.8}</style>
+             <div id=w><div id=i></div><div><div id=f></div></div></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        assert!(find_layer(&l, el(&p, "f")).is_some(), "camada pronta");
+        assert_eq!(painted(&l), [1, 2]);
+        let inside = Some(((30.0, 30.0), (30.0, 30.0)));
+        l.hover_at(&p, inside, &Mono, 10.0).expect("hover mudou");
+        assert_eq!(painted(&l), [2, 1]);
+        l.hover_at(&p, None, &Mono, 20.0).expect("saiu");
+        assert_eq!(painted(&l), [1, 2]);
+    }
+
+    /// Com transição, o campo fica por cima até ela acabar.
+    #[test]
+    fn a_fading_layer_goes_back_under_when_it_ends() {
+        let p = page(
+            "<style>body{margin:0} #w{position:relative;height:100px}
+             #i{position:absolute;width:20px;height:20px;background:rgb(2,0,0)}
+             #f{height:50px;background:rgb(1,0,0);transition:opacity .1s}
+             #f:hover{opacity:.8}</style>
+             <div id=w><span><div id=i></div></span><div id=f></div></div>",
+        );
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        assert_eq!(painted(&l), [1, 2]);
+        let inside = Some(((30.0, 30.0), (30.0, 30.0)));
+        l.hover_at(&p, inside, &Mono, 10.0).expect("hover mudou");
+        l.frame(&p, 200.0, view, &Mono);
+        l.hover_at(&p, None, &Mono, 300.0).expect("saiu");
+        l.frame(&p, 350.0, view, &Mono);
+        assert_eq!(painted(&l), [2, 1], "ainda some aos poucos");
+        let mut now = 500.0;
+        while l.next_frame(now, view).is_some() {
+            l.frame(&p, now, view, &Mono);
+            now += 16.0;
+            assert!(now < 700.0, "não para de pedir quadros");
+        }
+        assert_eq!(painted(&l), [1, 2]);
     }
 
     /// A camada pronta para um `:hover` não vira contexto de empilhamento: o

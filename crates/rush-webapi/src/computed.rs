@@ -876,6 +876,17 @@ fn item(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(js_str(rt, name))
 }
 
+/// `estilo[0]`: o nome da propriedade naquela posição.
+pub(crate) const POSITIONS: rush_js::embed::ExoticOps = rush_js::embed::ExoticOps {
+    len: |_, _| property_names().len() as u32,
+    index: |rt, _, i| {
+        let name = property_names().get(i as usize)?;
+        Some(rt.new_string(name))
+    },
+    named: None,
+    names: None,
+};
+
 fn read_only(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Err(crate::dom::dom_err(
         rt,

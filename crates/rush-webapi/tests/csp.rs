@@ -323,3 +323,28 @@ fn integrity_is_checked_per_element() {
     t.settle();
     assert_eq!(t.eval("got.sort().join()"), "erro,ok,ok");
 }
+
+/// Quem busca a mídia é outro processo: a carga leva as regras dela.
+#[test]
+fn a_media_load_carries_the_rules_of_the_page() {
+    let load = |html: &str| {
+        let rules = [
+            (false, "media-src 'self' https://cdn.test"),
+            (false, "img-src 'none'"),
+        ];
+        let html = format!("<meta name=referrer content=no-referrer>{html}");
+        let cmds = Tab::open(&rules, &html).web.take_media_commands();
+        cmds.into_iter().find_map(|c| match c.1 {
+            rush_webapi::MediaCmd::Load(l) => Some(l),
+            _ => None,
+        })
+    };
+    let l = load("<video src=a.mp4></video>").unwrap();
+    assert_eq!(l.sources, ["'self' https://cdn.test"]);
+    assert_eq!(
+        (l.url.as_str(), l.page.as_str()),
+        ("https://a.test/a.mp4", "https://a.test/")
+    );
+    assert_eq!(l.referrer, Referrer::code(Some(Referrer::NoReferrer)));
+    assert!(load("<video src=https://fora.test/a.mp4></video>").is_none());
+}

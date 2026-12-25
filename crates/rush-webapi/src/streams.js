@@ -764,6 +764,8 @@
     def(ctrl, '_rc', rc);
     def(ctrl, '_rs', readable);
     def(ctrl, '_fail', fail);
+    // `null`, ou a promessa de que alguém voltou a ler.
+    def(ctrl, '_room', function () { return backpressure ? (bpWait = bpWait || deferred()).promise : null; });
     def(ctrl, '_after', function () { if (!rsShouldPull(readable)) backpressure = true; });
     def(ctrl, '_terminate', function () {
       try { rc.close(); } catch (x) { /* já fechado */ }
@@ -846,6 +848,56 @@
   getter(TextEncoderStream.prototype, 'writable', function () { return this._ts.writable; });
   getter(TextEncoderStream.prototype, 'encoding', function () { return 'utf-8'; });
   G.TextEncoderStream = TextEncoderStream;
+
+  // ------------------------------------- CompressionStream e o inverso
+  // O trabalho é do lado nativo (flate.rs); daqui se puxa um pedaço por
+  // vez, e só enquanto alguém lê o outro lado.
+  function flateStream(self, name, args, compress) {
+    var fail = "Failed to construct '" + name + "': ";
+    if (!args.length) throw new TypeError(fail + '1 argument required, but only 0 present.');
+    var format = String(args[0]);
+    if (['gzip', 'deflate', 'deflate-raw'].indexOf(format) < 0) throw new TypeError(fail + "Unsupported compression format: '" + format + "'");
+    var id = 0;
+    function open() { if (!id) id = N.flateNew(format, compress); }
+    function free() { if (id > 0) N.flateFree(id); id = -1; }
+    function drain(c) {
+      for (;;) {
+        var out = id > 0 ? N.flatePull(id) : null;
+        if (out === null) return undefined;
+        if (typeof out === 'string') { free(); throw new TypeError(out); }
+        c.enqueue(out);
+        var room = c._room();
+        if (room) return room.then(function () { return drain(c); });
+      }
+    }
+    def(self, '_ts', new TransformStream({
+      transform: function (chunk, c) {
+        if (!G.ArrayBuffer.isView(chunk) && !(chunk instanceof G.ArrayBuffer)) { free(); throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'"); }
+        open();
+        if (id > 0) N.flatePush(id, asBytes(chunk));
+        return drain(c);
+      },
+      flush: function (c) {
+        open();
+        if (id > 0) N.flatePush(id);
+        return settled(drain(c)).then(free, function (e) { free(); throw e; });
+      },
+      cancel: free
+    }));
+  }
+  function CompressionStream(format) {
+    if (!new.target) throw new TypeError("Failed to construct 'CompressionStream': Please use the 'new' operator.");
+    flateStream(this, 'CompressionStream', arguments, true);
+  }
+  function DecompressionStream(format) {
+    if (!new.target) throw new TypeError("Failed to construct 'DecompressionStream': Please use the 'new' operator.");
+    flateStream(this, 'DecompressionStream', arguments, false);
+  }
+  [CompressionStream, DecompressionStream].forEach(function (C) {
+    getter(C.prototype, 'readable', function () { return this._ts.readable; });
+    getter(C.prototype, 'writable', function () { return this._ts.writable; });
+    G[C.name] = C;
+  });
 
   // ------------------------------------------------- corpo vindo da rede
   // Os pedaços ficam no lado Rust (ids) até alguém pedir: `text()` junta e

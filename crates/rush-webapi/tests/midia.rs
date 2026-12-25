@@ -734,7 +734,7 @@ fn media_loads_from_source_children_and_out_of_the_page() {
         web.run_tasks(&mut page, Duration::from_secs(1));
         let cmds = web.take_media_commands().into_iter();
         cmds.filter_map(|c| match c.1 {
-            MediaCmd::Load(u) => Some(u.replace("https://exemplo.test/", "")),
+            MediaCmd::Load(l) => Some(l.url.replace("https://exemplo.test/", "")),
             _ => None,
         })
         .collect()
@@ -756,4 +756,131 @@ fn media_loads_from_source_children_and_out_of_the_page() {
         loads(html, "document.querySelector('video').play(); 0"),
         ["f.mp4"]
     );
+}
+
+/// O arquivo chega aos poucos: os eventos e o `readyState` contam o que há.
+#[test]
+fn a_file_that_arrives_in_parts_tells_the_page_how_it_goes() {
+    use rush_ipc::MediaFileMsg;
+    let mut t = Tab::new("<body><video src=/a.mp4></video>");
+    t.js("v.src = '/b.mp4'; 0");
+    t.settle();
+    let Some(MediaCmd::Load(load)) = t.take().1.pop() else {
+        panic!("sem carga");
+    };
+    t.js(
+        "['loadstart', 'progress', 'suspend', 'stalled', 'loadedmetadata', 'loadeddata',
+          'canplay', 'canplaythrough', 'waiting', 'playing', 'seeking', 'error', 'resize',
+          'pause', 'emptied'].forEach(k => v.addEventListener(k, () => seen.push(k)));
+         seen.length = 0;
+         window.st = () => [v.readyState, v.networkState, v.buffered.length &&
+           v.buffered.start(0) + '-' + v.buffered.end(0), v.videoWidth, v.error && v.error.code].join();",
+    );
+    let file = |load: u32, end: f64| MediaFileMsg {
+        load,
+        loading: true,
+        progress: true,
+        buffered: if end > 0.0 { vec![(0.0, end)] } else { vec![] },
+        ..MediaFileMsg::default()
+    };
+    // Conta um estado; devolve os eventos que saíram e o que a página lê.
+    let say = |t: &mut Tab, f: MediaFileMsg, ready: u8, at: f64, paused: bool| {
+        t.web.advance_clock(400.0);
+        let error = f.failure > 0;
+        let d = if ready > 0 { 60.0 } else { f64::NAN };
+        let id = t.id;
+        if t.web.apply_media_file(id, f) {
+            t.web
+                .apply_media_state(&mut t.page, id, ready, d, at, paused, false, error);
+        }
+        let seen = t.seen();
+        format!("{seen}|{}", t.js("st()"))
+    };
+    let n = load.load;
+    // Da carga anterior: não vale nada.
+    assert_eq!(say(&mut t, file(n - 1, 9.0), 4, 0.0, true), "|0,2,0,0,");
+    let f = MediaFileMsg {
+        size: Some((640, 360)),
+        ..file(n, 0.0)
+    };
+    assert_eq!(
+        say(&mut t, f, 1, 0.0, true),
+        "progress resize loadedmetadata|1,2,0,640,"
+    );
+    assert_eq!(
+        say(&mut t, file(n, 2.0), 3, 0.0, true),
+        "progress loadeddata canplay|3,2,0-2,640,"
+    );
+    t.js("v.play(); 0");
+    say(&mut t, file(n, 5.0), 3, 0.1, false);
+    // Faltou no meio, a rede parou, e voltou.
+    let f = MediaFileMsg {
+        stalled: true,
+        progress: false,
+        ..file(n, 5.0)
+    };
+    assert_eq!(
+        say(&mut t, f, 2, 5.0, false),
+        "stalled waiting|2,2,0-5,640,"
+    );
+    assert_eq!(
+        say(&mut t, file(n, 30.0), 4, 5.1, false),
+        "progress canplay canplaythrough playing|4,2,0-30,640,"
+    );
+    // A busca só acaba quando há o que mostrar lá.
+    t.take();
+    t.js("v.currentTime = 50; 0");
+    let id = t.id;
+    assert!(matches!(t.take().1[..], [MediaCmd::Seek(s)] if s == 50.0));
+    say(&mut t, file(n, 30.0), 4, 5.2, false);
+    assert_eq!(t.js("v.currentTime + ',' + v.seeking"), "50,true");
+    let f = |seeking| MediaFileMsg {
+        seeks: 1,
+        seeking,
+        loading: seeking,
+        buffered: vec![(0.0, 30.0), (49.0, 60.0)],
+        ..file(n, 0.0)
+    };
+    say(&mut t, f(true), 1, 50.0, false);
+    assert_eq!(t.js("v.seeking"), "true");
+    let r = say(&mut t, f(false), 4, 50.1, false);
+    assert!(r.contains("suspend") && r.contains("seeked"), "{r}");
+    assert_eq!(t.js("v.seeking + ',' + v.networkState"), "false,1");
+    // A rede caiu.
+    let f = MediaFileMsg {
+        failure: 2,
+        ..f(false)
+    };
+    let r = say(&mut t, f, 2, 50.2, true);
+    assert!(r.contains("error") && r.ends_with(",2"), "{r}");
+    assert_eq!(
+        t.js("(v.error instanceof MediaError) + ',' + (v.error === v.error)"),
+        "true,true"
+    );
+    let _ = id;
+}
+
+#[test]
+fn preload_and_autoplay_decide_how_much_to_load() {
+    let load = |html: &str| {
+        let mut page = Page::from_html("https://exemplo.test/x", html, &Fake::default());
+        let mut web = WebRuntime::new(&mut page, Arc::new(Fake::default()), Options::default());
+        web.run_tasks(&mut page, Duration::from_secs(1));
+        let cmds = web.take_media_commands();
+        cmds.into_iter().find_map(|c| match c.1 {
+            MediaCmd::Load(l) => Some(l.metadata_only),
+            _ => None,
+        })
+    };
+    assert_eq!(load("<video src=a.mp4></video>"), Some(true));
+    assert_eq!(load("<video preload=none src=a.mp4></video>"), None);
+    for attr in [
+        "preload=auto",
+        "preload",
+        "autoplay",
+        "preload=metadata autoplay",
+    ] {
+        let l = load(&format!("<video {attr} src=a.mp4></video>"));
+        assert_eq!(l, Some(false), "{attr}");
+    }
 }

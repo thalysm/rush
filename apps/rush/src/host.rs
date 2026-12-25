@@ -1146,9 +1146,11 @@ fn spawn_reader(
                         let mut cmd = autoplay.filter(shared.id, id, cmd);
                         let kept = matches!(cmd, rush_ipc::MediaCommandKind::Play);
                         crate::pip::note(shared.id, id, &cmd);
-                        if let rush_ipc::MediaCommandKind::Load { url } = &mut cmd {
+                        let mut rules = Default::default();
+                        if let rush_ipc::MediaCommandKind::Load(load) = &mut cmd {
                             let lock = shared.lock.lock().ok().and_then(|l| l.clone());
                             let media = rush_filter::Kind::Media;
+                            let url = &mut load.url;
                             if crate::adblock::check(shared.id, lock.as_deref(), url, media)
                                 .is_err()
                             {
@@ -1156,12 +1158,11 @@ fn spawn_reader(
                                 // erro de sempre.
                                 *url = "about:bloqueado".into();
                             }
+                            rules = load.clone();
                         }
                         let sh = Arc::clone(&shared);
-                        let l: Arc<dyn rush_engine::ResourceLoader> = Arc::new(MediaLoader {
-                            shared: Arc::downgrade(&shared),
-                            loader: Arc::clone(&loader),
-                        });
+                        let l: Arc<dyn rush_engine::ResourceLoader> =
+                            Arc::new(MediaLoader::new(&shared, &loader, rules));
                         let fwd = Arc::new(Mutex::new(FrameForward::default()));
                         let dispose = matches!(cmd, rush_ipc::MediaCommandKind::Dispose);
                         // Reprodução automática bloqueada para o site: sem
@@ -1173,7 +1174,7 @@ fn spawn_reader(
                             }
                             m => {
                                 if let ToRenderer::MediaState(st) = &m {
-                                    let on = !st.paused && !st.ended && !st.error;
+                                    let on = !st.paused && !st.ended && !st.error && st.audible;
                                     if sh.audio.update(st.id, on).is_some() {
                                         (sh.sink)(sh.id, HostEvent::Audio);
                                     }
@@ -2495,12 +2496,17 @@ mod tests {
             let mut h = Hostile::with(lock, 1, net.clone());
             h.say(&ToBrowser::MediaCommand {
                 id: 1,
-                cmd: rush_ipc::MediaCommandKind::Load { url: url.into() },
+                cmd: rush_ipc::MediaCommandKind::Load(rush_ipc::MediaLoadMsg {
+                    url: url.into(),
+                    ..Default::default()
+                }),
             });
             loop {
                 let m = read_message(&mut h.from_host).unwrap().unwrap();
                 if let ToRenderer::MediaState(s) = ToRenderer::decode(&m).unwrap() {
-                    return s.error;
+                    if s.error || s.ready_state >= 1 {
+                        return s.error;
+                    }
                 }
             }
         };
@@ -2526,6 +2532,98 @@ mod tests {
         assert!(!load("file:///C:/pagina.html", &url));
         assert!(load(&page, "about:settings"));
         let _ = std::fs::remove_file(wav);
+    }
+
+    /// Cada faixa e cada redirecionamento da mídia seguem o `media-src`, a
+    /// `Referrer-Policy` e os cookies do documento que pediu.
+    #[test]
+    fn every_media_range_and_redirect_follows_the_page() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (tx, heads) = std::sync::mpsc::channel();
+        // `/vai` desvia para `/a.wav`, que corta a primeira resposta no meio.
+        std::thread::spawn(move || {
+            let mut b = b"RIFF\x24\xfa\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+            b.extend_from_slice(&8000u32.to_le_bytes());
+            b.extend_from_slice(&16000u32.to_le_bytes());
+            b.extend_from_slice(b"\x02\0\x10\0data");
+            b.extend_from_slice(&64000u32.to_le_bytes());
+            b.resize(64044, 0);
+            for c in server.incoming() {
+                let mut c = c.unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                let from = head
+                    .split_once("range: bytes=")
+                    .and_then(|r| r.1.split('-').next()?.parse::<usize>().ok());
+                let reply = match (head.starts_with("get /vai"), from) {
+                    (true, _) => "302 Found\r\nLocation: /a.wav\r\nContent-Length: 0".into(),
+                    (_, Some(a)) => format!(
+                        "206 Partial Content\r\nContent-Range: bytes {a}-64043/64044\r\n\
+                         Content-Length: {}",
+                        64044 - a
+                    ),
+                    _ => "400 Bad Request\r\nContent-Length: 0".into(),
+                };
+                let _ = tx.send(head.clone());
+                let _ = write!(c, "HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n");
+                if let (false, Some(a)) = (head.starts_with("get /vai"), from) {
+                    let to = if a == 0 { 30_000 } else { b.len() };
+                    let _ = c.write_all(&b[a..to]);
+                }
+            }
+        });
+        let site = format!("http://127.0.0.1:{port}");
+        let net = AppLoader {
+            net: rush_net::NetLoader::new(),
+        };
+        net.set_document_cookie(&site, "sessao=1; SameSite=Strict");
+        let load = |rules: rush_ipc::MediaLoadMsg| {
+            let mut h = Hostile::with(&format!("{site}/p?q=1"), 1, net.clone());
+            h.say(&ToBrowser::MediaCommand {
+                id: 1,
+                cmd: rush_ipc::MediaCommandKind::Load(rules),
+            });
+            loop {
+                let m = read_message(&mut h.from_host).unwrap().unwrap();
+                if let ToRenderer::MediaState(s) = ToRenderer::decode(&m).unwrap() {
+                    let f = s.file.unwrap();
+                    if s.error || f.buffered.iter().any(|r| r.1 > 3.9) {
+                        return s.error;
+                    }
+                }
+            }
+        };
+        let rules = |sources: &[&str], referrer| rush_ipc::MediaLoadMsg {
+            url: format!("{site}/vai"),
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            page: format!("{site}/p"),
+            referrer: Referrer::code(referrer),
+            ..Default::default()
+        };
+        assert!(!load(rules(&["'self'"], Some(Referrer::Origin))));
+        let seen: Vec<String> = heads.try_iter().collect();
+        let of = |p: &str| seen.iter().filter(|h| h.starts_with(p)).count();
+        // Uma vez do começo e outra de onde parou, as duas pelo desvio.
+        assert_eq!((of("get /vai"), of("get /a.wav")), (2, 2), "{seen:#?}");
+        assert!(seen[2].contains("range: bytes=30000-"), "{}", seen[2]);
+        for h in &seen {
+            assert!(h.contains("cookie: sessao=1"), "{h}");
+            assert!(h.contains(&format!("referer: {site}/\r\n")), "{h}");
+        }
+        load(rules(&[], Some(Referrer::NoReferrer)));
+        assert!(heads.try_iter().all(|h| !h.contains("referer:")));
+        // O fim do desvio fora da lista: nada do corpo é lido.
+        assert!(load(rules(&["https://cdn.test"], None)));
+        assert!(load(rules(&["'none'"], None)));
     }
 
     /// O renderer diz em que endereço está; só vale dentro do documento.

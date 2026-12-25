@@ -1488,3 +1488,25 @@ fn a_proxy_asks_for_its_own_login() {
         None
     );
 }
+
+#[test]
+fn a_local_file_is_served_from_the_point_asked() {
+    let dir = std::env::temp_dir().join(format!("rush-net-faixa-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("v.bin");
+    std::fs::write(&path, b"0123456789").unwrap();
+    let url = url::Url::from_file_path(&path).unwrap();
+    let ask = |range: &str| {
+        let mut req = nav(url.as_str());
+        req.headers.push(("range".into(), range.into()));
+        let mut tl = Timeline::default();
+        NetLoader::new().request_streaming(&req, &mut tl).unwrap();
+        let body: Vec<u8> = tl.chunks.iter().flat_map(|c| c.1.clone()).collect();
+        (tl.head.unwrap().1, body)
+    };
+    assert_eq!(ask("bytes=0-"), (206, b"0123456789".to_vec()));
+    assert_eq!(ask("bytes=7-"), (206, b"789".to_vec()));
+    assert_eq!(ask("bytes=2-4"), (206, b"234".to_vec()));
+    assert_eq!(ask("bytes=10-"), (416, Vec::new()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

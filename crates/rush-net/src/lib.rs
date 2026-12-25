@@ -52,7 +52,7 @@ mod ws;
 mod tests_local;
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -1917,30 +1917,53 @@ fn entry_response(e: &cache::Entry) -> Response {
     }
 }
 
-fn file(url: &Url) -> Result<Resource, String> {
-    let path = url
-        .to_file_path()
-        .map_err(|_| "caminho de arquivo inválido".to_string())?;
-    if path.is_dir() {
-        return Ok(Resource {
-            url: url.to_string(),
-            status: 200,
-            content_type: "text/html".into(),
-            body: directory_listing(&path).into_bytes(),
-        });
-    }
+/// Um arquivo a partir do ponto pedido, em partes e sem teto: a mídia não
+/// guarda o arquivo inteiro.
+fn file_range(url: &Url, req: &Request, sink: &mut dyn BodySink) -> Result<(), String> {
+    let path = file_path(url)?;
     let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let mut body = Vec::new();
-    f.by_ref()
-        .take(http::MAX_BODY)
-        .read_to_end(&mut body)
-        .map_err(|e| e.to_string())?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut r = Response::from_resource(Resource {
+        url: url.to_string(),
+        status: 206,
+        content_type: file_type(&path).into(),
+        body: Vec::new(),
+    });
+    let span = cache::byte_range(req.header("range").unwrap_or_default(), len);
+    let Some(Ok((a, b))) = span else {
+        r.status = 416;
+        sink.head(&r);
+        return Ok(());
+    };
+    r.headers
+        .push(("content-range".into(), format!("bytes {a}-{b}/{len}")));
+    if !sink.head(&r) {
+        return Ok(());
+    }
+    f.seek(SeekFrom::Start(a)).map_err(|e| e.to_string())?;
+    let mut f = f.take(b - a + 1);
+    let mut buf = vec![0u8; 256 << 10];
+    loop {
+        match f.read(&mut buf).map_err(|e| e.to_string())? {
+            0 => return Ok(()),
+            n if !sink.data(&buf[..n]) => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn file_path(url: &Url) -> Result<std::path::PathBuf, String> {
+    url.to_file_path()
+        .map_err(|_| "caminho de arquivo inválido".to_string())
+}
+
+fn file_type(path: &std::path::Path) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let content_type = match ext.as_str() {
+    match ext.as_str() {
         "html" | "htm" | "xhtml" => "text/html",
         "css" => "text/css",
         "js" | "mjs" => "text/javascript",
@@ -1957,11 +1980,29 @@ fn file(url: &Url) -> Result<Resource, String> {
         "ttf" => "font/ttf",
         "otf" => "font/otf",
         _ => "application/octet-stream",
-    };
+    }
+}
+
+fn file(url: &Url) -> Result<Resource, String> {
+    let path = file_path(url)?;
+    if path.is_dir() {
+        return Ok(Resource {
+            url: url.to_string(),
+            status: 200,
+            content_type: "text/html".into(),
+            body: directory_listing(&path).into_bytes(),
+        });
+    }
+    let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut body = Vec::new();
+    f.by_ref()
+        .take(http::MAX_BODY)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
     Ok(Resource {
         url: url.to_string(),
         status: 200,
-        content_type: content_type.into(),
+        content_type: file_type(&path).into(),
         body,
     })
 }
@@ -2051,6 +2092,7 @@ impl ResourceLoader for NetLoader {
         let parsed = Url::parse(&req.url).map_err(|e| format!("URL inválida: {e}"))?;
         match parsed.scheme() {
             "http" | "https" => self.inner.http_fetch(req, true)?.stream(&self.inner, sink),
+            "file" if req.header("range").is_some() => file_range(&parsed, req, sink),
             _ => {
                 let mut r = self.request(req)?;
                 let body = std::mem::take(&mut r.body);

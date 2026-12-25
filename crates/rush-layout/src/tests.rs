@@ -2705,6 +2705,19 @@ fn fixed_boxes_go_under_what_the_page_puts_over_them() {
     // O último não encosta em nada da página, mas o véu passa por cima dele.
     assert_eq!(tones(&tree.items), [1, 5, 2, 3]);
     assert_eq!(tones(&tree.fixed), [4]);
+    // Stripe: o aviso de cookies é um fixo com dois filhos, um deles de vidro
+    // fosco, e o véu de vidro do menu ainda está aparecendo (é do motor).
+    let tree = lay(
+        "<div class=f style='bottom:0;z-index:9'><p>x</p><div class=g></div></div>\
+         <div class='f g' style='top:0;height:100%;z-index:10;will-change:opacity'></div>\
+         <div class=m></div>",
+        "body,p{margin:0}.f{position:fixed;left:0;width:200px}\
+         .g{height:50px;background:#020202;backdrop-filter:blur(5px)}\
+         .m{position:absolute;top:0;z-index:11;width:150px;height:600px;background:#030303}",
+        200.0,
+    );
+    assert_eq!(tones(&tree.items), [2, 2, 3]);
+    assert!(tree.fixed.is_empty());
 }
 
 /// Correios: o rodapé vem depois de um `<div style="clear:both">` vazio.

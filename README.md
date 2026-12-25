@@ -129,6 +129,10 @@ Situação em 22 de dezembro de 2026.
 - Controles próprios em `<video controls>` e `<audio controls>`: linha do tempo
   com o trecho já carregado, volume, velocidade, tela cheia e teclado (espaço,
   setas, `M`, `F`, `C`). Num vídeo estreito, some primeiro o menos importante.
+- Vídeo e som de arquivo único (MP4, WebM, MP3, WAV, FLAC) começam a tocar com
+  o cabeçalho e um pouco de dados; o resto chega tocando, por faixas quando o
+  servidor aceita, inclusive ao pular adiante. O vídeo de WebM e de MP4 que
+  não é H.264 precisa do `ffmpeg` instalado.
 - Legendas de `<track>` (WebVTT) e as que a página cria (`addTextTrack`), com
   menu para escolher. O arquivo de outra origem segue o CORS.
 - Picture-in-picture: o vídeo numa janela pequena, sempre por cima, que segue
