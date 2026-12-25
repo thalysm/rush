@@ -45,13 +45,16 @@ impl Renderer {
     /// Roda `f` com o JS da página, atendendo a rolagem no meio dele.
     pub(super) fn run_js<R>(&mut self, f: impl FnOnce(&mut PageJs, &mut Page) -> R) -> Option<R> {
         let can = self.can_breathe();
+        let now = self.now();
         let p = self.page.as_mut()?;
         let mut js = p.js.take()?;
+        js.sync_animated(p.live.as_mut(), now);
         self.wheels.note_listeners(&mut js, &p.page);
         if !can {
             // Um pedido que ninguém atende tiraria o motor do caminho rápido
             // até o fim do script.
             let r = breathe::with_hook(|| {}, || f(&mut js, &mut p.page));
+            js.give_animated(p.live.as_mut(), now);
             p.js = Some(js);
             return Some(r);
         }
@@ -70,8 +73,10 @@ impl Renderer {
         // SAFETY: o gancho já foi solto.
         let me = unsafe { &mut *me };
         me.in_js = false;
+        let at = me.now();
         if let Some(p) = me.page.as_mut() {
             me.blank = Some(std::mem::replace(&mut p.page, page));
+            js.give_animated(p.live.as_mut(), at);
             p.js = Some(js);
         }
         Some(r)

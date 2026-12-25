@@ -56,7 +56,7 @@ const MAX_LIVE_TOASTS: usize = 64;
 /// Garante que o processo tenha um MTA, sem mexer no apartamento da thread
 /// chamadora (uma thread STA continua STA; uma não inicializada passa a
 /// usar o MTA implícito). Uma vez por processo; o MTA vive até o fim.
-fn ensure_mta() {
+pub(super) fn ensure_mta() {
     static MTA: OnceLock<()> = OnceLock::new();
     MTA.get_or_init(|| {
         // SAFETY: sem pré-condições; o cookie é descartado de propósito (o

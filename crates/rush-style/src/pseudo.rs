@@ -6,7 +6,7 @@
 use rush_dom::{Document, NodeData, NodeId};
 
 use crate::ext::{format_counter, ContentItem};
-use crate::{ComputedStyle, Display, Float, Styles, TAG_TEXT};
+use crate::{part, ComputedStyle, Display, Float, Styles, TAG_TEXT};
 
 /// Tag dos elementos gerados para `::before`/`::after`.
 pub const PSEUDO_TAG: &str = "rush-pseudo";
@@ -368,9 +368,10 @@ impl Gen<'_> {
                 let el = self.out.create_element(PSEUDO_TAG);
                 self.out.insert_before(n, el, before_pos);
                 self.styles.put(el, b.clone());
+                self.note(el, n, part::BACKDROP);
             }
             if let Some(b) = s.pseudo.as_ref().and_then(|p| p.before.as_ref()) {
-                self.generate(n, s, b, before_pos);
+                self.generate(n, s, (part::BEFORE, b), before_pos);
             }
         }
         if shown || style.is_none() {
@@ -380,7 +381,7 @@ impl Gen<'_> {
         }
         if let Some(s) = style.filter(|_| shown) {
             if let Some(a) = s.pseudo.as_ref().and_then(|p| p.after.as_ref()) {
-                self.generate(n, s, a, None);
+                self.generate(n, s, (part::AFTER, a), None);
             }
         }
         // Fim do escopo dos contadores criados pelos filhos de `n`.
@@ -445,12 +446,19 @@ impl Gen<'_> {
         }
     }
 
+    /// `el` faz as vezes de um pseudo-elemento de `host` que o motor anima.
+    fn note(&mut self, el: NodeId, host: NodeId, which: u32) {
+        if self.styles.get(el).is_some_and(|s| s.anchor) {
+            self.styles.parts.insert(el, part::of(host, which));
+        }
+    }
+
     /// Cria o elemento de um pseudo-elemento de `host` antes de `before`.
     fn generate(
         &mut self,
         host: NodeId,
         host_style: &ComputedStyle,
-        ps: &ComputedStyle,
+        (which, ps): (u32, &ComputedStyle),
         before: Option<NodeId>,
     ) {
         self.counter_ops(ps, Some(host));
@@ -504,12 +512,17 @@ impl Gen<'_> {
         self.out.insert_before(host, el, before);
         let mut style = ps.clone();
         style.pseudo = None;
-        // Marcas do motor: o texto gerado segue a cor do dono.
-        if host_style.paint_tag & TAG_TEXT != 0 && style.color == host_style.color {
+        // Marcas do motor: o texto gerado segue a cor do dono, a não ser que
+        // o pseudo-elemento tenha as dele.
+        if style.paint_tag == 0
+            && host_style.paint_tag & TAG_TEXT != 0
+            && style.color == host_style.color
+        {
             style.paint_tag = TAG_TEXT;
             style.tag_node = host_style.tag_node;
         }
         self.styles.put(el, style);
+        self.note(el, host, which);
         let put_text = |g: &mut Self, text: &str| {
             if !text.is_empty() {
                 g.out.append_text(el, text);

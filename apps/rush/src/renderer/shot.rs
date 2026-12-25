@@ -172,7 +172,7 @@ impl Renderer {
         let p = self.page.as_ref()?;
         let live = p.live.as_ref()?;
         let (vw, vh) = (self.view.width, self.view.height);
-        let mut n = devtools::element_at(p, x, y)?;
+        let mut n = self.node_at(x, y)?;
         // Ícones e trechos miúdos sobem até um bloco que valha a captura.
         while let Some(a) = live.anchor(n) {
             if a.rect.w >= 40.0 && a.rect.h >= 16.0 {
@@ -186,7 +186,7 @@ impl Renderer {
                 _ => break,
             }
         }
-        let a = live.anchor(n)?;
+        let a = live.seen(&p.page.doc, self.now()).anchor(n)?;
         // A captura começa na coluna que a janela mostra.
         let (dx, dy) = if a.fixed {
             (0.0, p.scroll_y)

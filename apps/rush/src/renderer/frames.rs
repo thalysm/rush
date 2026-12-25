@@ -374,7 +374,7 @@ impl Renderer {
         let p = self.page.as_ref()?;
         let live = |n: &NodeId| p.page.frames.get(n).is_some_and(|f| f.live.is_some());
         if p.js.is_some() {
-            return devtools::element_at(p, x, y).filter(live);
+            return self.node_at(x, y).filter(live);
         }
         // Sem JS não há caixas por elemento: vale a área visível.
         let s = self.view.scale;

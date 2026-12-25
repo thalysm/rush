@@ -383,10 +383,9 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
   abaixo de 60 fps; sem MSAA nem texturas comprimidas por enquanto.
 - `Intl`: en-US e pt-BR são do próprio motor; os outros idiomas e os fusos vêm
   do Windows (10 versão 1903 em diante). `Intl.Segmenter` ainda não existe.
-- Eventos de transição (`transitionend`...) só saem nas propriedades que o Rush
-  anima (opacidade, transformações, cores, tamanho, posição); nas outras
-  (`max-height`, `margin`, `visibility`...) a mudança é imediata e sem evento.
-  As animações de `::before` e `::after` ainda não avisam.
+- Um `<dialog>` ou `popover` que fecha com transição de `display` some na hora
+  (falta a propriedade `overlay`); os eventos dela saem no tempo certo.
+  Dos pseudo-elementos, só `::before`, `::after` e `::backdrop` animam.
 - `<iframe>`: na impressão e no PDF saem vazios, e um quadro da mesma origem da
   página não dá acesso ao documento dele.
 - Sem extensões e sem sincronização de contas.

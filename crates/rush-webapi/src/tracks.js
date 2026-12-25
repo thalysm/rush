@@ -16,7 +16,7 @@
       });
     });
   }
-  function oneOf(list) { return function (v) { v = String(v); return list.indexOf(v) < 0 ? undefined : v; }; }
+  function among(list) { return function (v) { v = String(v); return list.indexOf(v) < 0 ? undefined : v; }; }
   function cueTime(v) {
     v = Number(v);
     if (v !== v || v === -Infinity) throw new TypeError('The provided double value is non-finite.');
@@ -34,12 +34,12 @@
   Object.setPrototypeOf(G.VTTCue, TextTrackCue);
   tag(G.VTTCue.prototype, 'VTTCue');
   cueFields(G.VTTCue.prototype, {
-    text: String, vertical: oneOf(['', 'rl', 'lr']), snapToLines: Boolean,
+    text: String, vertical: among(['', 'rl', 'lr']), snapToLines: Boolean,
     line: function (v) { return v === 'auto' ? v : cueTime(v); },
-    lineAlign: oneOf(['start', 'center', 'end']),
+    lineAlign: among(['start', 'center', 'end']),
     position: function (v) { return v === 'auto' ? v : cuePercent(v); },
-    positionAlign: oneOf(['line-left', 'center', 'line-right', 'auto']),
-    size: cuePercent, align: oneOf(['start', 'center', 'end', 'left', 'right'])
+    positionAlign: among(['line-left', 'center', 'line-right', 'auto']),
+    size: cuePercent, align: among(['start', 'center', 'end', 'left', 'right'])
   });
   def(G.VTTCue.prototype, 'getCueAsHTML', function () {
     var top = D.createDocumentFragment(), stack = [top];
