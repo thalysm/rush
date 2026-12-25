@@ -841,7 +841,7 @@ mod tests {
             URL.into(),
             false,
             Ok(Box::new(page)),
-            Vec::new(),
+            Default::default(),
             HashSet::new(),
             Some(data),
             None,

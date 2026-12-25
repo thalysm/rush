@@ -48,7 +48,7 @@ use crate::convert;
 use crate::js::{PageJs, WarmJs};
 use crate::platform_ipc::IpcPlatform;
 use crate::raster::{self, PageRaster};
-use crate::webfonts::{self, Fetch};
+use crate::webfonts::{self, Fetch, FirstFonts};
 
 // ------------------------------------------------------------ saída
 
@@ -482,7 +482,7 @@ enum Event {
         url: String,
         error: bool,
         result: Result<Box<Page>, String>,
-        fonts: Vec<WebFont>,
+        fonts: FirstFonts,
         requested_images: HashSet<String>,
         cosmetics: Option<filter::Cosmetics>,
         /// Um PDF: `result` é a página do leitor e este, o arquivo.
@@ -2218,7 +2218,7 @@ impl Renderer {
         url: String,
         error: bool,
         result: Result<Box<Page>, String>,
-        fonts: Vec<WebFont>,
+        fonts: FirstFonts,
         mut requested_images: HashSet<String>,
         pdf: Option<Vec<u8>>,
         prepared: Option<Box<(Prepared, StyleSeed)>>,
@@ -2239,7 +2239,10 @@ impl Renderer {
         requested_images.extend(page.images.keys().map(|k| k.to_string()));
         let font_owner = webfonts::owner(0, nav);
         let t0 = Instant::now();
-        let early = webfonts::register(&self.fonts, font_owner, fonts);
+        self.fonts.expect_web_fonts(font_owner, fonts.asked);
+        let early = webfonts::register(&self.fonts, font_owner, fonts.ready);
+        let failed = early.iter().filter(|f| !f.1).map(|f| f.0.as_str());
+        self.fonts.web_fonts_failed(font_owner, failed);
         page.stats.fonts = early.iter().filter(|f| f.1).count();
         page.stats.font_ms += t0.elapsed().as_millis() as u32;
         self.fonts.retain_owners(|o| o == font_owner);
@@ -5360,7 +5363,7 @@ mod tests {
             url.into(),
             false,
             Ok(Box::new(page)),
-            Vec::new(),
+            Default::default(),
             HashSet::new(),
             None,
             None,
@@ -5412,7 +5415,7 @@ mod tests {
                 "about:home".into(),
                 false,
                 Ok(Box::new(page)),
-                Vec::new(),
+                Default::default(),
                 HashSet::new(),
                 None,
                 None,
@@ -5463,7 +5466,7 @@ mod tests {
             "https://exemplo.test/".into(),
             false,
             Ok(Box::new(page)),
-            Vec::new(),
+            Default::default(),
             HashSet::new(),
             None,
             None,
@@ -5589,7 +5592,7 @@ mod tests {
             url.into(),
             false,
             Ok(Box::new(page)),
-            Vec::new(),
+            Default::default(),
             HashSet::new(),
             None,
             None,
