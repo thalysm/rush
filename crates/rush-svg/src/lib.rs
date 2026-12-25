@@ -860,11 +860,11 @@ impl<'a> Ctx<'a> {
         let Some(inv) = m.mul(place).invert() else {
             return;
         };
-        let mut tile = Surface::new(img.width as usize, img.height as usize);
-        for (d, s) in tile.px.iter_mut().zip(&img.px) {
+        let px = img.px.iter().map(|s| {
             let q = |shift: u32| ((s >> shift) & 0xff) as f32 / 255.0;
-            *d = [q(16), q(8), q(0), q(24)];
-        }
+            [q(16), q(8), q(0), q(24)]
+        });
+        let tile = Surface::full(img.width as usize, img.height as usize, px.collect());
         let area: Vec<Pt> = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
             .iter()
             .map(|p| m.apply(p.0, p.1))
@@ -1165,18 +1165,10 @@ pub fn rasterize_with<'a>(
     let mut surf = Surface::new(w as usize, h as usize);
     ctx.children(&mut surf, root, base, &p);
 
-    let px = surf
-        .px
-        .iter()
-        .map(|p| {
-            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-            (q(p[3]) << 24) | (q(p[0]) << 16) | (q(p[1]) << 8) | q(p[2])
-        })
-        .collect();
     Image {
         width: w,
         height: h,
-        px,
+        px: surf.pack(),
     }
 }
 
@@ -1269,6 +1261,60 @@ mod tests {
 
     fn alpha(img: &Image, x: u32, y: u32) -> u32 {
         img.px[(y * img.width + x) as usize] >> 24
+    }
+
+    /// Um desenho pequeno num quadro grande guarda (e percorre) só a janela
+    /// dele; quando ela cresce para os lados, nada se perde.
+    #[test]
+    fn a_small_drawing_on_a_big_canvas_holds_only_its_window() {
+        let square = |x: f32, y: f32| vec![(x, y), (x + 4.0, y), (x + 4.0, y + 4.0), (x, y + 4.0)];
+        let spots = [
+            (500, 500),
+            (700, 480),
+            (100, 900),
+            (996, 0),
+            (0, 996),
+            (3, 3),
+        ];
+        let mut s = Surface::new(1000, 1000);
+        for (n, (x, y)) in spots.into_iter().enumerate() {
+            let p = square(x as f32, y as f32);
+            let red = Shader::Solid([1.0, 0.0, 0.0, 1.0]);
+            s.fill(std::iter::once(&p[..]), false, &red, 1.0);
+            if n == 0 {
+                assert_eq!(s.held(), 16);
+            }
+            let img = s.pack();
+            assert_eq!(img.iter().filter(|p| **p != 0).count(), 16 * (n + 1));
+            for (x, y) in &spots[..=n] {
+                assert_eq!(img[(y + 3) * 1000 + x + 3], 0xffff_0000);
+            }
+        }
+        // Uma camada pequena, com máscara, composta fora da janela.
+        let mut top = Surface::new(1000, 1000);
+        let p = square(200.0, 20.0);
+        top.fill(
+            std::iter::once(&p[..]),
+            false,
+            &Shader::Solid([1.0; 4]),
+            1.0,
+        );
+        let mut half = Surface::new(1000, 1000);
+        let p = square(202.0, 20.0);
+        half.fill(
+            std::iter::once(&p[..]),
+            false,
+            &Shader::Solid([1.0; 4]),
+            1.0,
+        );
+        top.mask(&half, false);
+        let mut s = Surface::new(1000, 1000);
+        s.compose(&top, 0.5);
+        assert_eq!(s.held(), 16);
+        assert_eq!(
+            s.pack()[20 * 1000 + 200..][..5],
+            [0, 0, 0x8080_8080, 0x8080_8080, 0]
+        );
     }
 
     #[test]
