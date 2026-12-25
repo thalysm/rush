@@ -1570,6 +1570,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
     }
     crate::net::install(rt, n);
     crate::mse::install(rt, n);
+    crate::flate::install(rt, n);
     crate::tracks::install(rt, n);
     crate::pip::install(rt, n);
     crate::intersect::install(rt, n);

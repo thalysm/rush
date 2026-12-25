@@ -1923,6 +1923,7 @@ version = "0.1.2"
 name = "rush-webapi"
 version = "0.1.2"
 dependencies = [
+ "flate2",
  "rush-canvas",
  "rush-cdm",
  "rush-csp",

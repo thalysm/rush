@@ -885,6 +885,9 @@ pub(crate) struct State {
     pub(crate) source_buffers: HashMap<u32, crate::mse::SourceBufferState>,
     pub next_sb: u32,
     pub next_track_key: u32,
+    /// `CompressionStream`/`DecompressionStream` em andamento.
+    pub(crate) flates: HashMap<u32, crate::flate::Flate>,
+    pub next_flate: u32,
     /// Pedidos de EME para o CDM do navegador.
     pub cdm_requests: Vec<rush_ipc::eme::CdmRequest>,
     /// Respostas do CDM e `encrypted` do MSE esperando o gancho JS.
@@ -1125,6 +1128,8 @@ impl State {
             source_buffers: HashMap::new(),
             next_sb: 0,
             next_track_key: 0,
+            flates: HashMap::new(),
+            next_flate: 0,
             cdm_requests: Vec::new(),
             eme_inbox: VecDeque::new(),
             eme_hook: None,

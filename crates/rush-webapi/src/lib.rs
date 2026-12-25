@@ -40,6 +40,7 @@ mod edit;
 mod embedder;
 mod eme;
 mod fields;
+mod flate;
 mod fontset;
 pub mod frames;
 mod geom;
