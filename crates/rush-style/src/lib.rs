@@ -7,6 +7,7 @@
 
 mod ambient;
 pub mod anim;
+pub mod animatable;
 mod apply;
 mod computed;
 mod container;
@@ -15,12 +16,14 @@ mod ext;
 pub mod fields;
 mod forced;
 pub mod hidden;
+pub mod tracks;
 use rush_dom::fx;
 pub mod hit;
 pub mod inspect;
 mod invalidation;
 pub mod matched;
 mod par;
+pub mod part;
 mod pseudo;
 pub mod registered;
 mod sheets;
@@ -92,24 +95,42 @@ pub struct Styles {
     /// Nós de texto que mostram um trecho de outro (a primeira letra e o
     /// resto): o nó do documento e o byte em que o trecho começa.
     pub excerpts: rush_dom::NodeMap<(NodeId, u32)>,
+    /// O endereço ([`part`]) dos pseudo-elementos que viraram nós numa cópia
+    /// do documento, para os que o motor marcou.
+    pub parts: rush_dom::NodeMap<NodeId>,
 }
 
 impl Styles {
     pub fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
-        let i = *self.map.get(id.index())?;
-        self.table.get(i as usize).map(|s| &**s)
+        match self.map.get(id.index()) {
+            Some(&i) => self.table.get(i as usize).map(|s| &**s),
+            None => self.part(id),
+        }
+    }
+
+    #[cold]
+    fn part(&self, id: NodeId) -> Option<&ComputedStyle> {
+        let (host, which) = part::split(id)?;
+        self.get(host)?.pseudo.as_deref()?.part(which)
     }
 
     /// Como [`Styles::get`], para guardar sem copiar o estilo.
     pub fn shared(&self, id: NodeId) -> Option<Arc<ComputedStyle>> {
-        let i = *self.map.get(id.index())?;
-        self.table.get(i as usize).cloned()
+        match self.map.get(id.index()) {
+            Some(&i) => self.table.get(i as usize).cloned(),
+            None => self.part(id).cloned().map(Arc::new),
+        }
     }
 
     /// Estilo de `id` para mudar só este elemento (a entrada deixa de ser
     /// compartilhada com os irmãos). Usado pelo motor para aplicar valores
     /// animados antes do layout.
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut ComputedStyle> {
+        if let Some((host, which)) = part::split(id) {
+            self.part(id)?;
+            let p = self.get_mut(host)?.pseudo.as_mut()?;
+            return Arc::make_mut(p).part_mut(which);
+        }
         let i = *self.map.get(id.index())? as usize;
         let s = self.table.get(i)?.clone();
         self.table.push(s);
@@ -648,12 +669,17 @@ pub fn rule_matches(
     in_scope(doc, rule, el, || matches_selector(doc, sel, el))
 }
 
+/// As de `@starting-style` nunca valem no estilo do elemento.
 fn in_scope(
     doc: &Document,
     rule: &rush_css::StyleRule,
     el: NodeId,
     test: impl Fn() -> bool,
 ) -> bool {
+    !rule.starting && scoped(doc, rule, el, test)
+}
+
+fn scoped(doc: &Document, rule: &rush_css::StyleRule, el: NodeId, test: impl Fn() -> bool) -> bool {
     let Some(scopes) = &rule.scope else {
         return test();
     };
@@ -2119,12 +2145,23 @@ impl<'a> Cascade<'a> {
         let mut raw_vars: Vec<(u32, usize)> = Vec::new();
         // Declarações dos pseudo-elementos do elemento.
         let mut pseudo: Vec<(PseudoElement, Decl)> = Vec::new();
+        // As de `@starting-style`, dele e dos pseudo-elementos.
+        let mut starting: Vec<Starting> = Vec::new();
         let top = top_layer(el);
         for r in cands.iter() {
             if let Some(cq) = &r.rule.container {
                 if !container_matches(doc, id, cq, from.vars) {
                     continue;
                 }
+            }
+            if r.rule.starting {
+                if scoped(doc, r.rule, id, || matches_host(doc, r.sel, id)) {
+                    let pe = r.sel.pseudo_element();
+                    let decls = r.rule.declarations.iter();
+                    let ranked = |d| (r.origin, r.layer, r.sel.specificity, r.order, d);
+                    starting.extend(decls.map(|d| (pe, ranked(d))));
+                }
+                continue;
             }
             if let Some(pe) = r.sel.pseudo_element() {
                 if generated(pe, top.is_some())
@@ -2187,6 +2224,14 @@ impl<'a> Cascade<'a> {
         }
         for d in &inline {
             matched.push((AUTHOR, UNLAYERED, u32::MAX, u32::MAX, d));
+        }
+        // Uma forma do SVG que anima parte do que os atributos dela dizem.
+        let drawn = match svg_shape(&el.tag) && matched.iter().any(|m| moves(m.4)) {
+            true => svg_attributes(el),
+            false => Vec::new(),
+        };
+        for d in &drawn {
+            matched.push((HINTS, 0, 0, 0, d));
         }
         sort_cascade(&mut matched);
 
@@ -2290,7 +2335,20 @@ impl<'a> Cascade<'a> {
             s.ext_mut().top = Some(2 * n + 1);
         }
         if !pseudo.is_empty() {
-            s.pseudo = self.pseudos(el, id, &s, pseudo, &vars, from.root_font);
+            s.pseudo = self.pseudos(el, id, &s, (pseudo, &starting), &vars, from.root_font);
+        }
+        starting.retain(|(pe, _)| pe.is_none());
+        if !starting.is_empty() && s.transition.is_some() {
+            matched.extend(starting.iter().map(|(_, d)| *d));
+            sort_cascade(&mut matched);
+            let mut from_here = match parent_style {
+                Some(p) => ComputedStyle::inherit_from(p),
+                None => ComputedStyle::initial(),
+            };
+            let root = from.root_font;
+            self.cascade_decls(&mut from_here, id, &matched, &vars, root, parent_style);
+            from_here.finalize();
+            s.ext_mut().starting = Some(Arc::new(from_here));
         }
         if parent_style.is_none() {
             s.display = if s.display == Display::None {
@@ -2311,36 +2369,44 @@ impl<'a> Cascade<'a> {
             };
         }
         s.finalize();
-        if let Some(t) = &s.transition {
-            s.transition = Some(t.bind(&|n| {
-                self.registry
-                    .is_typed(n)
-                    .then(|| declared.get(n).cloned())?
-            }));
-        }
-        if s.animation.is_some() {
-            let vars = &declared;
-            let resolve = |v: &[Value]| {
-                if has_var(v) {
-                    let mut v = substitute(v, vars, 0)?;
-                    rush_css::math::fold(&mut v);
-                    Some(v)
-                } else {
-                    Some(v.to_vec())
-                }
-            };
-            let custom = |n: &str, v: Option<&[Value]>| match v {
-                Some(v) => self.registry.keyframe(n, v, vars, &c),
-                None => vars.get(n).cloned(),
-            };
-            self.keyframes
-                .bind(&mut s, &resolve, &custom, &c, parent_style);
-        }
+        self.bind_motion(&mut s, &declared, &c, parent_style);
         One {
             style: s,
             vars,
             raw,
         }
+    }
+
+    /// Liga as animações de `s` aos quadros das `@keyframes`, e as transições
+    /// aos valores das propriedades registradas que elas citam.
+    fn bind_motion(
+        &self,
+        s: &mut ComputedStyle,
+        vars: &Vars,
+        c: &LenCtx,
+        parent_style: Option<&ComputedStyle>,
+    ) {
+        if let Some(t) = &s.transition {
+            s.transition =
+                Some(t.bind(&|n| self.registry.is_typed(n).then(|| vars.get(n).cloned())?));
+        }
+        if s.animation.is_none() {
+            return;
+        }
+        let resolve = |v: &[Value]| {
+            if has_var(v) {
+                let mut v = substitute(v, vars, 0)?;
+                rush_css::math::fold(&mut v);
+                Some(v)
+            } else {
+                Some(v.to_vec())
+            }
+        };
+        let custom = |n: &str, v: Option<&[Value]>| match v {
+            Some(v) => self.registry.keyframe(n, v, vars, c),
+            None => vars.get(n).cloned(),
+        };
+        self.keyframes.bind(s, &resolve, &custom, c, parent_style);
     }
 
     /// Aplica as declarações já ordenadas pela cascata: primeiro o tamanho
@@ -2562,7 +2628,7 @@ impl<'a> Cascade<'a> {
         el: &ElementData,
         id: NodeId,
         host: &ComputedStyle,
-        mut decls: Vec<(PseudoElement, Decl)>,
+        (mut decls, starting): (Vec<(PseudoElement, Decl)>, &[Starting]),
         vars: &Vars,
         root_font: f32,
     ) -> Option<Arc<Pseudos>> {
@@ -2623,8 +2689,30 @@ impl<'a> Cascade<'a> {
             } else {
                 VarScope::child(vars, &own)
             };
+            // Os valores animados por cima, como no elemento.
+            let declared = scope.clone();
+            let which = match pe {
+                PseudoElement::Before => Some(part::BEFORE),
+                PseudoElement::After => Some(part::AFTER),
+                PseudoElement::Backdrop => Some(part::BACKDROP),
+                _ => None,
+            };
+            let shown = which.and_then(|w| registered::overlay(part::of(id, w), &scope));
+            let scope = shown.map_or(scope, |mut shown| {
+                self.registry.settle(&mut shown);
+                shown
+            });
             let mut ps = ComputedStyle::inherit_from(host);
-            self.cascade_decls(&mut ps, id, &list, &scope, root_font, Some(host));
+            let units = self.cascade_decls(&mut ps, id, &list, &scope, root_font, Some(host));
+            if ps.transition.is_some() && starting.iter().any(|(p, _)| *p == Some(pe)) {
+                let first = starting.iter().filter(|(p, _)| *p == Some(pe));
+                list.extend(first.map(|(_, d)| *d));
+                sort_cascade(&mut list);
+                let mut from_here = ComputedStyle::inherit_from(host);
+                self.cascade_decls(&mut from_here, id, &list, &scope, root_font, Some(host));
+                from_here.finalize();
+                ps.ext_mut().starting = Some(Arc::new(from_here));
+            }
             if pe == PseudoElement::FirstLetter {
                 // Só `float` o tira da linha (css-pseudo-4, 2.2).
                 ps.display = Display::Inline;
@@ -2637,6 +2725,7 @@ impl<'a> Cascade<'a> {
                 ps.ext_mut().top = host.ext().top.map(|t| t - 1);
             }
             ps.finalize();
+            self.bind_motion(&mut ps, &declared, &units, Some(host));
             let keep = match pe {
                 PseudoElement::Before | PseudoElement::After => {
                     ps.display != Display::None && ps.ext().content.is_some()
@@ -2690,6 +2779,36 @@ pub fn top_layer(el: &ElementData) -> Option<u32> {
         .max(of("data-rush-modal"))
 }
 
+/// As formas do SVG que costumam ser animadas sozinhas.
+fn svg_shape(tag: &str) -> bool {
+    matches!(
+        tag,
+        "path" | "circle" | "line" | "rect" | "ellipse" | "polyline" | "polygon" | "g" | "stop"
+    )
+}
+
+/// `d` faz o elemento animar?
+fn moves(d: &Declaration) -> bool {
+    let name = d.name.strip_prefix("-webkit-").unwrap_or(&d.name);
+    name.starts_with("transition") || name.starts_with("animation")
+}
+
+/// Os atributos de apresentação do SVG que também são propriedades: o
+/// desenho os lê direto, mas uma transição precisa saber de onde parte.
+fn svg_attributes(el: &ElementData) -> Vec<Declaration> {
+    let mut css = String::new();
+    for a in &el.attrs {
+        let known = &*a.name == "opacity"
+            || animatable::Other::ALL
+                .iter()
+                .any(|o| o.is_svg() && o.css() == [&*a.name]);
+        if known && !a.value.contains([';', '!', '}']) {
+            css.push_str(&format!("{}: {};", a.name, a.value));
+        }
+    }
+    parse_declarations(&css)
+}
+
 /// Uma declaração casada: (origem, camada, especificidade, ordem, declaração).
 type Decl<'a> = (u8, u32, u32, u32, &'a Declaration);
 
@@ -2706,6 +2825,9 @@ fn own_zoom(matched: &[Decl], vars: &Vars) -> Option<f32> {
     // Zero vale 1 (CSS Viewport § zoom).
     (z > 0.0 && z != 1.0).then_some(z)
 }
+
+/// Uma de `@starting-style`: do elemento ou de um pseudo-elemento dele.
+type Starting<'a> = (Option<PseudoElement>, Decl<'a>);
 
 /// Cascata: !important inverte a precedência de origem e de camada.
 fn sort_cascade(matched: &mut [Decl]) {
@@ -2757,6 +2879,7 @@ pub fn compute_styles_memo(
     let cascade = Cascade::new(doc, author, ctx);
     let mut styles = Styles {
         excerpts: Default::default(),
+        parts: Default::default(),
         map: vec![u32::MAX; doc.len()],
         table: Vec::new(),
         all_boxes: false,
@@ -3058,7 +3181,7 @@ impl Tree<'_> {
             if let Some(p) = from_id.filter(|p| {
                 self.styles
                     .get(*p)
-                    .is_some_and(|s| s.display == Display::None)
+                    .is_some_and(ComputedStyle::skips_children)
             }) {
                 self.styles.map[id.index()] = self.styles.map[p.index()];
                 continue;
@@ -3253,11 +3376,9 @@ pub fn restyle(
         let old_idx = styles.map[id.index()];
         let old = (old_idx != u32::MAX).then(|| styles.table[old_idx as usize].clone());
         let parent_style = from_id.and_then(|p| styles.shared(p));
-        if let Some(p) = from_id.filter(|_| {
-            parent_style
-                .as_ref()
-                .is_some_and(|s| s.display == Display::None)
-        }) {
+        if let Some(p) =
+            from_id.filter(|_| parent_style.as_ref().is_some_and(|s| s.skips_children()))
+        {
             // Dentro de `display: none`: mesma entrada do pai.
             let pi = styles.map[p.index()];
             styles.map[id.index()] = pi;

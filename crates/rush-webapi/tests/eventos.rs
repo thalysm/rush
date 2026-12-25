@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rush_engine::live::{AnimEvent, Control, Effect, Kind, Live, Watch};
+use rush_engine::live::{AnimEvent, Kind, Live, Watch};
 use rush_engine::{Page, Resource, ResourceLoader};
 use rush_gfx::{FontSpec, LineMetrics, TextMeasurer};
 use rush_webapi::{Button, Modifiers, Options, WebRuntime};
@@ -393,17 +393,14 @@ fn no(a: &Aba, id: &str) -> rush_dom::NodeId {
 /// com a página, como o renderer faz a cada rodada.
 fn animar(a: &mut Aba, live: &mut Live, w: &mut Watch, now: f64) -> Vec<AnimEvent> {
     let view = rush_gfx::Rect::new(0.0, 0.0, 800.0, 600.0);
-    for (node, id, what) in a.web.take_anim_commands() {
-        live.control(node, id, what, now);
-    }
+    a.web.give_tracks(live, now);
     live.frame(&a.page, now, view, &Dez);
-    let all: Vec<Effect> = live.effects();
+    a.web.sync_tracks(live, now);
     let out = match a.web.anim_interest(now) {
-        Some(want) => w.update(&all, now, want),
+        Some(want) => w.update(&a.web.anim_effects(), now, want),
         None => Vec::new(),
     };
     a.web.animation_events(out.clone());
-    a.web.set_effects(all, now);
     a.quieta();
     out
 }
@@ -492,7 +489,6 @@ fn get_animations_traz_as_do_css() {
         "paused,1250,1"
     );
     assert_eq!(a.js("an.effect.getComputedTiming().progress"), "0.25");
-    assert!(a.web.has_anim_commands());
     // O motor obedece: parada, não chega ao fim.
     animar(&mut a, &mut live, &mut w, 9000.0);
     assert_eq!(a.js("[an.playState, an.currentTime]"), "paused,1250");
@@ -512,10 +508,13 @@ fn get_animations_traz_as_do_css() {
     let mut w = Watch::default();
     animar(&mut a, &mut live, &mut w, 500.0);
     a.js("(an = a.getAnimations()[0], an.finished.catch(e => ordem.push(e.name)), an.cancel())");
-    let cmds = a.web.take_anim_commands();
-    assert!(matches!(cmds[..], [(_, _, Control::Cancel)]), "{cmds:?}");
     a.quieta();
     assert_eq!(a.anotado(), "AbortError");
+    // Sai do motor também, e não volta no próximo estilo.
+    a.js("document.getElementById('a').style.margin = '1px'");
+    animar(&mut a, &mut live, &mut w, 600.0);
+    let shown = live.shown(no(&a, "a"), 600.0).unwrap();
+    assert_eq!(shown.opacity, 1.0);
     assert_eq!(
         a.js("[an.playState, an.currentTime, a.getAnimations().length]"),
         "idle,,0"

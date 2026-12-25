@@ -394,7 +394,7 @@ pub(crate) static TERMS: [Entry; 66] = [
     e("grid-line", "auto | [ span? && [ <integer> || <name> ] ]"),
 ];
 
-pub(crate) static PROPS: [Entry; 439] = [
+pub(crate) static PROPS: [Entry; 440] = [
     // ---- gerais
     e("all", "inherit | initial | unset | revert | revert-layer"),
     e(
@@ -1037,6 +1037,7 @@ pub(crate) static PROPS: [Entry; 439] = [
     e("animation-direction", "<play-direction>#"),
     e("animation-fill-mode", "<fill-mode>#"),
     e("animation-play-state", "<play-state>#"),
+    e("animation-composition", "[ replace | add | accumulate ]#"),
     e("transition", "<transition-item>#"),
     e("transition-property", "none | <name>#"),
     e("transition-duration", "<time 0+>#"),

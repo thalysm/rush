@@ -310,6 +310,7 @@ fn same_rule(a: &StyleRule, b: &StyleRule) -> bool {
         && a.layer == b.layer
         && a.container == b.container
         && a.scope == b.scope
+        && a.starting == b.starting
 }
 
 fn mentions(vals: &[Value], names: &[&str]) -> bool {

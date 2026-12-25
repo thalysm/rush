@@ -655,9 +655,6 @@ impl PageJs {
         if self.live_boxes && self.web.has_box_scroll_requests() {
             return Some(Instant::now());
         }
-        if self.live_boxes && self.web.has_anim_commands() {
-            return Some(Instant::now());
-        }
         let timers = self.web.next_wake_time().map(|at| {
             let wait = (at - self.web.now()).max(0.0);
             Instant::now() + Duration::from_secs_f64(wait / 1000.0)
@@ -923,15 +920,21 @@ impl PageJs {
 
     /// `Live` aplicou as mudanças do DOM só remendando (sem layout): as
     /// caixas dadas por [`PageJs::sync_boxes`] continuam valendo.
-    pub fn boxes_unchanged(&mut self, page: &Page) {
-        self.web.boxes_unchanged(page);
+    pub fn boxes_unchanged(&mut self, page: &Page, live: &Live) {
+        if !self.web.boxes_unchanged(page) {
+            self.sync_boxes(page, live);
+        }
     }
 
-    /// Valores que as animações mostram em `now`, para o `getComputedStyle`.
-    /// Leva também os eventos das animações.
-    pub fn sync_animated(&mut self, live: &mut Live, now: f64) {
-        self.web.set_animated(live.animated(now));
+    /// Antes de rodar scripts: o que as animações mostram em `now` e os
+    /// eventos delas.
+    pub fn sync_animated(&mut self, live: Option<&mut Live>, now: f64) {
         self.anims.step(&mut self.web, live, now);
+    }
+
+    /// Depois: o que os scripts fizeram com elas.
+    pub fn give_animated(&mut self, live: Option<&mut Live>, now: f64) {
+        self.anims.give(&mut self.web, live, now);
     }
 
     /// Compartilha as caixas de `Live` com o runtime JS para evitar layouts duplicados.

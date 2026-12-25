@@ -644,8 +644,10 @@ fn animation_frames_follow_the_page_clock() {
         &[],
     );
     settle(&mut page, &mut web);
-    // Um intervalo maior do que o tempo real que o teste leva.
-    web.set_frame_interval(1000.0);
+    // Com o relógio de verdade, as 50 voltas numa máquina cheia passam de um
+    // quadro.
+    web.hold_clock();
+    web.run_animation_frame(&mut page);
     let before = eval(&mut page, &mut web, "frames_n");
     // Sem o relógio andar, nenhum quadro novo.
     for _ in 0..50 {
@@ -1030,7 +1032,7 @@ fn waapi_animate_progress_and_cancel() {
     let mid: f64 = eval(
         &mut page,
         &mut web,
-        "parseFloat(document.getElementById('box').style.opacity)",
+        "parseFloat(getComputedStyle(document.getElementById('box')).opacity)",
     )
     .parse()
     .unwrap();
@@ -1051,9 +1053,18 @@ fn waapi_animate_progress_and_cancel() {
         eval(
             &mut page,
             &mut web,
-            "document.getElementById('box').style.opacity"
+            "getComputedStyle(document.getElementById('box')).opacity"
         ),
         "1"
+    );
+    // O atributo é da página: a animação não escreve nele.
+    assert_eq!(
+        eval(
+            &mut page,
+            &mut web,
+            "document.getElementById('box').getAttribute('style')"
+        ),
+        "opacity:0"
     );
     assert_eq!(eval(&mut page, &mut web, "window.done"), "true");
     assert_eq!(eval(&mut page, &mut web, "window.aborted"), "true");
@@ -1297,8 +1308,6 @@ fn window_get_selection_syncs_and_clears() {
     );
 }
 
-/// O laço de eventos dá muitas voltas por segundo: o `timeupdate` sai a cada
-/// 250 ms de relógio, não uma vez por volta.
 #[test]
 fn html_media_element_playback_and_events() {
     let (mut page, mut web) = page_with(r#"<body><audio id="a" controls></audio></body>"#, &[]);

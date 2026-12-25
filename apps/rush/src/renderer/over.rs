@@ -35,7 +35,7 @@ fn hint_of(doc: &Document, n: NodeId) -> Option<String> {
 impl Renderer {
     /// O ponteiro está em `at` (`None`: saiu da página).
     pub(super) fn over(&mut self, at: Option<(f32, f32)>) {
-        let target = at.and_then(|(x, y)| devtools::element_at(self.page.as_ref()?, x, y));
+        let target = at.and_then(|(x, y)| self.node_at(x, y));
         let link = target.and_then(|n| {
             let href = self.href_of(self.link_above(n)?)?;
             self.page.as_ref()?.page.resolve(href, &*self.loader)

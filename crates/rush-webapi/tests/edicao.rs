@@ -310,3 +310,22 @@ fn a_button_keeps_the_selection_and_the_page_clears_it() {
     web.select_text(&mut page, String::new(), None);
     assert_eq!(eval(&mut page, &mut web, sel), "");
 }
+
+/// O segundo negrito desliga o primeiro, e o botão da página sabe disso.
+#[test]
+fn bold_toggles_and_reports_its_state() {
+    let (mut page, mut web) = editor("<p>abc</p>");
+    let src = "(() => { const r = [], d = document;
+        e.focus();
+        d.execCommand('selectAll');
+        for (let i = 0; i < 3; i++) {
+            r.push(d.queryCommandState('bold'), d.queryCommandValue('bold'));
+            d.execCommand('bold');
+        }
+        return r.join(' ');
+    })()";
+    assert_eq!(
+        eval(&mut page, &mut web, src),
+        "false false true true false false"
+    );
+}
