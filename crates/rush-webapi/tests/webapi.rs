@@ -1424,6 +1424,17 @@ fn html_media_element_playback_and_events() {
     assert!(t >= 2.0, "expected currentTime >= 2.0, got {t}");
     assert!(eval(&mut page, &mut web, "window.__events.join(',')").contains("timeupdate"));
 
+    // Com a página ocupada, os avisos de posição não se acumulam.
+    eval(&mut page, &mut web, "window.__events = []");
+    for t in [3.0, 3.5, 4.0] {
+        web.apply_media_state(&mut page, id, 4, 10.0, t, false, false, false);
+    }
+    settle_now(&mut page, &mut web);
+    assert_eq!(
+        eval(&mut page, &mut web, "window.__events.join(',')"),
+        "timeupdate"
+    );
+
     eval(&mut page, &mut web, "a.pause();");
     settle_now(&mut page, &mut web);
     assert_eq!(eval(&mut page, &mut web, "a.paused"), "true");

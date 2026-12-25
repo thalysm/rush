@@ -372,34 +372,51 @@ pub(crate) enum Task {
 /// Marca na fila de tarefas: um timer só passa na frente do que chegou
 /// depois do prazo dele. Sem isso, numa página ocupada, o `setTimeout` que
 /// aborta um pedido demorado rodava com a resposta já na fila.
+///
+/// A chegada é anotada a cada volta. Contar a fila inteira como um bloco só
+/// prendia o timer também atrás do que tinha chegado depois do prazo.
 #[derive(Default)]
 pub(crate) struct Served {
-    /// Tudo o que chegou antes disto já rodou.
-    pub until: f64,
-    /// Tarefas que faltam para a fila chegar a `next`.
-    left: usize,
-    next: f64,
+    /// Quantas tarefas chegaram em cada volta e desde quando podem ter chegado.
+    waves: VecDeque<(usize, f64)>,
+    /// A última vez em que a fila foi contada.
+    seen: f64,
 }
 
 impl Served {
-    /// As `len` tarefas da fila chegaram antes de `now`.
-    pub fn mark(&mut self, len: usize, now: f64) {
-        if self.left == 0 {
-            (self.left, self.next) = (len, now);
-            self.settle();
+    /// Agora (`now`) a fila tem `len` tarefas: as que ainda não tinham sido
+    /// contadas chegaram depois da contagem anterior.
+    pub fn count(&mut self, len: usize, now: f64) {
+        let mut known: usize = self.waves.iter().map(|w| w.0).sum();
+        if len > known {
+            self.waves.push_back((len - known, self.seen));
         }
+        // Alguém tirou tarefas da fila sem rodar.
+        while known > len {
+            let last = self.waves.back_mut().expect("há tarefas contadas");
+            let cut = last.0.min(known - len);
+            last.0 -= cut;
+            known -= cut;
+            if last.0 == 0 {
+                self.waves.pop_back();
+            }
+        }
+        self.seen = now;
     }
 
     /// Uma tarefa saiu da fila e rodou.
     pub fn ran(&mut self) {
-        self.left = self.left.saturating_sub(1);
-        self.settle();
+        if let Some(first) = self.waves.front_mut() {
+            first.0 -= 1;
+            if first.0 == 0 {
+                self.waves.pop_front();
+            }
+        }
     }
 
-    fn settle(&mut self) {
-        if self.left == 0 {
-            self.until = self.next;
-        }
+    /// Tudo o que chegou antes disto já rodou.
+    pub fn until(&self) -> f64 {
+        self.waves.front().map_or(self.seen, |w| w.1)
     }
 }
 

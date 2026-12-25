@@ -131,6 +131,29 @@ fn a_timer_does_not_overtake_an_answer_that_came_before_it() {
     assert_eq!(eval(&mut page, &mut web, "n"), "1000000000");
 }
 
+#[test]
+fn a_timer_does_not_wait_for_what_came_after_it() {
+    let (mut page, mut web) = open("");
+    web.hold_clock();
+    // Dez tarefas esperando, e cada uma põe outra no fim da fila.
+    eval(
+        &mut page,
+        &mut web,
+        "c = new MessageChannel(); n = 0; at = -1; c.port1.onmessage = () => { if (++n < 1e3) c.port2.postMessage(0) };
+         for (let i = 0; i < 10; i++) c.port2.postMessage(0); setTimeout(() => { at = n }, 5); 0",
+    );
+    let mut turns = 0;
+    while eval(&mut page, &mut web, "at") == "-1" {
+        turns += 1;
+        assert!(turns < 100);
+        web.advance_clock(4.0);
+        web.run_tasks(&mut page, Duration::ZERO);
+        web.run_timers(&mut page);
+    }
+    let at: usize = eval(&mut page, &mut web, "at").parse().unwrap();
+    assert!((10..=12).contains(&at), "{at}");
+}
+
 /// Entrega ao conjunto o fim de tudo o que foi pedido, com `ok`.
 fn finish_fonts(page: &mut Page, web: &mut WebRuntime, ok: bool) -> Vec<String> {
     let work = web.take_font_work(page);

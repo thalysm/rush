@@ -651,7 +651,7 @@ impl WebRuntime {
             }
             scripts::pump(rt);
             checkpoint(rt);
-            with(|s| s.served.mark(s.tasks.len(), seen));
+            with(|s| s.served.count(s.tasks.len(), seen));
             while let Some(task) = with(|s| s.tasks.pop_front()) {
                 run_task(rt, task);
                 checkpoint(rt);
@@ -686,7 +686,7 @@ impl WebRuntime {
             let now_us = with(|s| {
                 let until = match s.tasks.is_empty() {
                     true => s.now(),
-                    false => s.served.until,
+                    false => s.served.until(),
                 };
                 (until * 1000.0) as u64
             });
@@ -2144,6 +2144,9 @@ impl WebRuntime {
         let autoplay;
         let repeat;
         let mse = s.media.get(&node).is_some_and(|st| st.mse.is_some());
+        let waiting = s.tasks.iter().any(|t| {
+            matches!(t, Task::Event { target: Target::Node(n), kind: "timeupdate", .. } if *n == node)
+        });
         {
             let st = s.media.entry(node).or_default();
             let was_ready = st.ready_state;
@@ -2235,7 +2238,9 @@ impl WebRuntime {
             if !mse {
                 st.running = running;
             }
-            if (current_time - prev_time).abs() > 0.01 {
+            // Um aviso só na fila: com a página ocupada eles se acumulavam, e
+            // cada um roda os mesmos ouvintes para ler a mesma posição.
+            if (current_time - prev_time).abs() > 0.01 && !waiting {
                 events.push("timeupdate");
             }
             if !was_paused && paused {
