@@ -4552,6 +4552,7 @@ fn tell_volume(s: &mut State, id: NodeId) {
 }
 
 pub(crate) fn media_load(s: &mut State, id: NodeId) {
+    crate::play::finish(s, id, crate::play::Outcome::Aborted);
     crate::mse::detach(s, id);
     crate::tracks::jumped(s, id);
     let src = resolve_media_src(s, id);
@@ -4569,6 +4570,7 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
         st.ready_state = 0;
         st.duration = f64::NAN;
         st.running = false;
+        st.engine_plays = false;
         st.error = false;
         st.autoplay_started = false;
         st.seeking = false;
@@ -4606,6 +4608,7 @@ pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
         }
         let wp = st.paused;
         st.paused = false;
+        st.engine_plays &= !wp;
         wp
     };
     s.media_cmds.push((id.0, crate::state::MediaCmd::Play));
@@ -4627,6 +4630,7 @@ pub(crate) fn media_pause_node(s: &mut State, id: NodeId) {
     if !was_paused {
         queue_media_event(s, id, "pause");
     }
+    crate::play::settle(s, id);
     crate::media_ui::refresh(s, id);
 }
 
@@ -4684,7 +4688,11 @@ pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
 
 pub(crate) fn media_play_js(rt: &mut Runtime, _this: Value, args: &[Value]) -> R {
     let id = this_node(rt, arg(args, 0))?;
-    with(|s| media_play_node(s, id));
+    with(|s| {
+        media_play_node(s, id);
+        s.media.entry(id).or_default().play_waits = true;
+        crate::play::settle(s, id);
+    });
     Ok(Value::Undefined)
 }
 

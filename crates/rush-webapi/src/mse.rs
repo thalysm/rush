@@ -686,6 +686,7 @@ pub(crate) fn update_ready(s: &mut State, id: NodeId) {
             bubbles: false,
         });
     }
+    crate::play::settle(s, id);
 }
 
 /// Liga o elemento `id` ao `MediaSource` da URL `src`, se for uma URL de

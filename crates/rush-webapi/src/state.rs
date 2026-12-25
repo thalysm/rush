@@ -197,6 +197,10 @@ pub struct MediaElementState {
     pub src: String,
     /// O motor está tocando (`playing` já disparou).
     pub running: bool,
+    /// O motor já disse que toca: só então um "pausado" dele vale.
+    pub engine_plays: bool,
+    /// Há promessas de `play()` à espera (`play.rs`).
+    pub play_waits: bool,
     /// O motor externo já avisou que não consegue decodificar esta fonte.
     pub error: bool,
     /// `autoplay` só dispara uma vez por fonte carregada.
@@ -243,6 +247,8 @@ impl Default for MediaElementState {
             rate: 1.0,
             src: String::new(),
             running: false,
+            engine_plays: false,
+            play_waits: false,
             error: false,
             autoplay_started: false,
             mse: None,
@@ -346,6 +352,8 @@ pub(crate) enum Task {
     Cues(NodeId),
     /// O vídeo da janela flutuante ainda pode ficar nela? (`pip.rs`)
     Pip,
+    /// As promessas de `play()` de uma mídia têm resposta (`play.rs`).
+    Played(NodeId, crate::play::Outcome),
 }
 
 /// Marca na fila de tarefas: um timer só passa na frente do que chegou

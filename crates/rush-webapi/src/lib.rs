@@ -56,6 +56,7 @@ mod net;
 mod nodes;
 mod pip;
 mod platform;
+mod play;
 mod pointer;
 mod ranges;
 mod rendered;
@@ -1999,8 +2000,9 @@ impl WebRuntime {
                 st.ready_state = if duration.is_nan() { 0 } else { ready_state };
                 st.duration = duration;
                 st.current_time = current_time;
-                // Um `play()` feito durante a carga ainda não chegou lá.
-                st.paused = paused && (was_ready > 0 || st.paused || error);
+                // Um `play()` recente pode ainda não ter chegado lá.
+                st.engine_plays |= !paused;
+                st.paused = paused && (st.engine_plays || st.paused || ended || error);
                 st.ended = ended;
             }
             st.reported_at = Some(now);
@@ -2061,6 +2063,7 @@ impl WebRuntime {
         if mse {
             mse::update_ready(s, node);
         }
+        play::settle(s, node);
         tracks::moved(self.st_mut(), node);
         self.inside(page, |_| with(|s| media_ui::refresh(s, node)));
     }
@@ -2409,6 +2412,7 @@ fn run_task(rt: &mut Runtime, task: Task) {
         Task::Frame(n) => with(|s| frames::open_now(s, n)),
         Task::Cues(n) => tracks::run(rt, n),
         Task::Pip => pip::run(rt),
+        Task::Played(n, how) => play::run(rt, n, how),
         Task::Net(cb, result) => {
             let f = rt.rooted(cb);
             rt.unroot(cb);

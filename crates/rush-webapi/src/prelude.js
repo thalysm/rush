@@ -2681,10 +2681,24 @@
   });
   methods(G.HTMLMediaElement.prototype, {
     play: function () {
+      // Um fluxo ao vivo (câmera, WebRTC) ainda não tem quem o toque.
+      if (this.__srcObj && !(this.__srcObj instanceof MediaSource)) {
+        return rejected(new DOMException('The element has no supported sources.', 'NotSupportedError'));
+      }
+      if (!this.__plays) def(this, '__plays', []);
+      var waits = this.__plays;
+      var p = new Promise(function (ok, no) { waits.push([ok, no]); });
       N.mediaPlay(this);
-      return resolved(undefined);
+      return p;
     }
   });
+  function mediaPlayed(el, how) {
+    (el.__plays || []).splice(0).forEach(function (w) {
+      if (how === 0) w[0]();
+      else if (how === 1) w[1](new DOMException('The play() request was interrupted by a call to pause() or by a new load request.', 'AbortError'));
+      else w[1](new DOMException('Failed to load because no supported source was found.', 'NotSupportedError'));
+    });
+  }
   // ------------------------------------------- Media Source Extensions
   // As classes ficam aqui (eventos, `updating`, validações); o demuxer, as
   // faixas armazenadas e o envio das amostras ao motor de mídia ficam no
@@ -3293,6 +3307,7 @@
     mediaRate: mediaRate,
     mediaFullscreen: mediaFullscreen,
     mediaPip: mediaPip,
+    mediaPlayed: mediaPlayed,
     pipClose: pipClose,
     mediaTracks: function (el, jumped) { mediaTracks(el, jumped); },
     mediaCaption: function (el, i) { mediaCaption(el, i); },

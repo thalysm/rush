@@ -663,6 +663,44 @@ fn metadata_waits_for_the_real_duration() {
 }
 
 #[test]
+fn play_answers_when_there_is_something_to_play() {
+    let mut t = Tab::video();
+    let id = t.take().0;
+    t.js(
+        "window.r = []; window.go = () => v.play().then(() => r.push('ok ' + v.duration),
+        e => r.push(e.name)); v.addEventListener('pause', () => r.push('pause')); 0",
+    );
+    let step = |t: &mut Tab, js: &str| {
+        t.js(js);
+        t.settle();
+        t.js("r.splice(0).join()")
+    };
+    // Fonte nova: a promessa espera os metadados, e o "pausado" que o motor
+    // manda antes de receber a ordem não vira `pause`.
+    assert_eq!(step(&mut t, "v.src = '/b.mp4'; go(); 0"), "");
+    let say = |t: &mut Tab, ready, dur, paused, error| {
+        t.web
+            .apply_media_state(&mut t.page, id, ready, dur, 0.0, paused, false, error);
+    };
+    say(&mut t, 4, 9.0, true, false);
+    say(&mut t, 4, 9.0, true, false);
+    assert_eq!(step(&mut t, "0"), "ok 9");
+    say(&mut t, 4, 9.0, false, false);
+    assert_eq!(step(&mut t, "go(); 0"), "ok 9");
+    // Já tocando, quem para é o motor.
+    say(&mut t, 4, 9.0, true, false);
+    assert_eq!(step(&mut t, "0"), "pause");
+    assert_eq!(
+        step(&mut t, "v.src = '/c.mp4'; go(); v.pause(); 0"),
+        "pause,AbortError"
+    );
+    assert_eq!(step(&mut t, "go(); v.src = '/d.mp4'; 0"), "AbortError");
+    assert_eq!(step(&mut t, "go(); 0"), "");
+    say(&mut t, 0, f64::NAN, true, true);
+    assert!(step(&mut t, "0").ends_with("NotSupportedError"));
+}
+
+#[test]
 fn media_loads_from_source_children_and_out_of_the_page() {
     let loads = |html: &str, js: &str| -> Vec<String> {
         let mut page = Page::from_html("https://exemplo.test/", html, &Fake::default());

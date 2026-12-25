@@ -628,7 +628,7 @@
       // Comportamento padrão: o último elemento de mídia que tocou.
       var el = playingMedia[playingMedia.length - 1] || session.last || D.querySelector('video, audio');
       if (!el) return;
-      if (action === 'play') el.play();
+      if (action === 'play') el.play().catch(function () {});
       else if (action === 'pause') el.pause();
       else if (action === 'stop') { el.pause(); el.currentTime = 0; }
       else if (action === 'seekforward') el.currentTime = el.currentTime + 10;
