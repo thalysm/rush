@@ -15,6 +15,17 @@ use crate::http::{Clock, Head};
 /// Teto do cabeçalho de uma resposta.
 const MAX_HEAD: usize = 256 * 1024;
 
+/// Uma leitura do soquete, com prazo.
+fn read_io(io: &mut Io, out: &mut [u8], clock: &Clock) -> io::Result<usize> {
+    io.tcp().set_read_timeout(Some(clock.wait()?))?;
+    match io.read(out) {
+        // O soquete fechado por quem desistiu parece um fim normal.
+        Ok(0) | Err(_) if crate::cancel::canceled() => Err(crate::cancel::error()),
+        Err(e) if is_timeout(&e) => Err(clock.timeout_error()),
+        r => r,
+    }
+}
+
 /// Uma conexão HTTP/1.1 com seu buffer de leitura.
 pub struct H1 {
     io: Io,
@@ -25,6 +36,8 @@ pub struct H1 {
     pub uses: u32,
     /// Desde quando está ociosa no grupo.
     pub idle_since: Instant,
+    /// Em uso por um pedido que pode ser cancelado.
+    watch: Option<crate::cancel::Watch>,
 }
 
 /// Erro ao ler a resposta: `nothing` diz se nenhum byte chegou (o pedido
@@ -43,6 +56,7 @@ impl H1 {
             end: 0,
             uses: 0,
             idle_since: Instant::now(),
+            watch: None,
         }
     }
 
@@ -93,6 +107,7 @@ impl H1 {
             out.extend_from_slice(b);
         }
         let tcp = self.io.tcp();
+        self.watch = crate::cancel::watch_socket(tcp);
         tcp.set_write_timeout(Some(clock.remaining()?))?;
         self.io.write_all(&out)?;
         self.io.flush()
@@ -113,16 +128,9 @@ impl H1 {
                 self.buf.resize(n * 2, 0);
             }
         }
-        let wait = clock.wait()?;
-        self.io.tcp().set_read_timeout(Some(wait))?;
-        match self.io.read(&mut self.buf[self.end..]) {
-            Ok(n) => {
-                self.end += n;
-                Ok(n)
-            }
-            Err(e) if is_timeout(&e) => Err(clock.timeout_error()),
-            Err(e) => Err(e),
-        }
+        let n = read_io(&mut self.io, &mut self.buf[self.end..], clock)?;
+        self.end += n;
+        Ok(n)
     }
 
     /// Lê o cabeçalho da resposta (os 1xx informativos são pulados).
@@ -178,8 +186,16 @@ impl H1 {
 
     /// Copia para `out` o que houver no buffer ou faz uma leitura.
     fn read_some(&mut self, out: &mut [u8], max: usize, clock: &Clock) -> io::Result<usize> {
-        if self.start == self.end && self.fill(clock)? == 0 {
-            return Ok(0);
+        if self.start == self.end {
+            // Um corpo grande vai direto para quem lê: menos cópias e pedaços
+            // maiores que o buffer daqui.
+            let n = out.len().min(max);
+            if n >= self.buf.len() {
+                return read_io(&mut self.io, &mut out[..n], clock);
+            }
+            if self.fill(clock)? == 0 {
+                return Ok(0);
+            }
         }
         let n = (self.end - self.start).min(out.len()).min(max);
         out[..n].copy_from_slice(&self.buf[self.start..self.start + n]);
@@ -362,6 +378,7 @@ impl H1Body {
         self.chunk = Chunk::Done;
         self.framing = Framing::Empty;
         if let (Some(mut c), Some(f)) = (self.conn.take(), self.on_done.take()) {
+            c.watch = None;
             if self.keep {
                 c.uses += 1;
                 c.idle_since = Instant::now();

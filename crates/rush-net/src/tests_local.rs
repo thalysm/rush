@@ -17,7 +17,7 @@ use rush_engine::{
 };
 
 use crate::h2::{code, encode_frame, flag, parse_frame, ty, PREFACE};
-use crate::{hpack, ws, Challenge, LoginAsk, NetLoader, Options};
+use crate::{hpack, ws, Cancel, Challenge, LoginAsk, NetLoader, Options};
 
 fn loader(h2c: bool) -> NetLoader {
     NetLoader::with_options(
@@ -1487,4 +1487,126 @@ fn a_proxy_asks_for_its_own_login() {
         loader(false).login_wanted("http://site.test/", 407, &h),
         None
     );
+}
+
+// ------------------------------------------------------------ desistência
+
+/// Faz `req` numa thread que se pode cancelar.
+fn cancelable(
+    net: &Arc<NetLoader>,
+    req: Request,
+) -> (Arc<Cancel>, mpsc::Receiver<Result<Response, String>>) {
+    let cancel = Arc::new(Cancel::default());
+    let (tx, rx) = mpsc::channel();
+    let (c, net) = (cancel.clone(), net.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(c.scope(|| net.request(&req)));
+    });
+    (cancel, rx)
+}
+
+fn until(what: &str, f: impl Fn() -> bool) {
+    let t0 = Instant::now();
+    while !f() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const LONG: Duration = Duration::from_secs(20);
+
+/// Seis pedidos presos ocupam o servidor; cancelados, soltam na hora as
+/// conexões e quem esperava vaga.
+#[test]
+fn canceled_requests_free_their_host() {
+    let srv = H1Server::start(|s, _, _| match s.path.as_str() {
+        "/ok" => Act::Reply(reply(200, &[], b"ok")),
+        _ => Act::Hang,
+    });
+    let net = Arc::new(loader(false));
+    let stuck: Vec<_> = (0..8)
+        .map(|i| {
+            cancelable(
+                &net,
+                Request::subresource(&srv.url(&format!("/{i}")), Destination::Image, None),
+            )
+        })
+        .collect();
+    until("os seis saem", || srv.conns.load(Ordering::SeqCst) == 6);
+    let (_c, ok) = cancelable(
+        &net,
+        Request::subresource(&srv.url("/ok"), Destination::Image, None),
+    );
+    assert!(ok.recv_timeout(Duration::from_millis(200)).is_err());
+    for (c, _) in &stuck {
+        c.cancel();
+    }
+    for (_, rx) in &stuck {
+        assert_eq!(rx.recv_timeout(LONG).unwrap().unwrap_err(), crate::CANCELED);
+    }
+    assert_eq!(ok.recv_timeout(LONG).unwrap().unwrap().body, b"ok");
+}
+
+#[test]
+fn a_canceled_h2_request_keeps_the_connection() {
+    let srv = H2Server::start(|s| Reply {
+        status: 200,
+        parts: match s.path.as_str() {
+            "/ok" => vec![b"ok".to_vec()],
+            _ => vec![b"um".to_vec(), b"dois".to_vec()],
+        },
+        gap: Duration::from_secs(60),
+        ..Reply::default()
+    });
+    let net = Arc::new(loader(true));
+    let (c, rx) = cancelable(&net, Request::get(&srv.url("/preso")));
+    until("o pedido chega", || !srv.seen.lock().unwrap().is_empty());
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    c.cancel();
+    assert_eq!(rx.recv_timeout(LONG).unwrap().unwrap_err(), crate::CANCELED);
+    let (_c, rx) = cancelable(&net, Request::get(&srv.url("/ok")));
+    assert_eq!(rx.recv_timeout(LONG).unwrap().unwrap().body, b"ok");
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 1);
+}
+
+/// Dois pedidos iguais andam juntos; desistir do que saiu não derruba o que
+/// pegou carona.
+#[test]
+fn a_canceled_request_does_not_take_its_twin() {
+    let srv = H1Server::start(|_, conn, _| match conn {
+        0 => Act::Hang,
+        _ => Act::Reply(reply(200, &[], b"ok")),
+    });
+    let net = Arc::new(loader(false));
+    let url = srv.url("/a.png");
+    let twin = || Request::subresource(&url, Destination::Image, None);
+    let (first, gone) = cancelable(&net, twin());
+    until("o primeiro sai", || srv.count("/a.png") == 1);
+    let (_c, second) = cancelable(&net, twin());
+    let (third_cancel, third) = cancelable(&net, twin());
+    assert!(second.recv_timeout(Duration::from_millis(200)).is_err());
+    // Um que só espera também pode desistir.
+    third_cancel.cancel();
+    assert_eq!(
+        third.recv_timeout(LONG).unwrap().unwrap_err(),
+        crate::CANCELED
+    );
+    first.cancel();
+    assert!(gone.recv_timeout(LONG).unwrap().is_err());
+    assert_eq!(second.recv_timeout(LONG).unwrap().unwrap().body, b"ok");
+}
+
+/// Um corpo grande chega em pedaços do tamanho que quem lê pede, não do
+/// buffer da conexão.
+#[test]
+fn a_large_h1_body_comes_in_large_pieces() {
+    let body: Vec<u8> = (0..8 << 20).map(|i: usize| (i % 251) as u8).collect();
+    let sent = body.clone();
+    let srv = H1Server::start(move |_, _, _| Act::Reply(reply(200, &[], &sent)));
+    let mut tl = Timeline::default();
+    loader(false)
+        .request_streaming(&Request::get(&srv.url("/g")), &mut tl)
+        .unwrap();
+    assert!(streamed_parts(&tl).0 == body);
+    assert!(tl.chunks.iter().any(|c| c.1.len() > 16 * 1024));
 }

@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
+use crate::cancel;
 use crate::conn::{self, Dial, Dns, Io, ProxyAddr};
 use crate::h1::{self, Framing, H1Body, RecvErr, H1};
 use crate::h2::{H2Body, H2Conn};
@@ -45,6 +46,14 @@ pub const PER_HOST: usize = 6;
 const HIGH_EXTRA: usize = 2;
 /// Prioridade a partir da qual um pedido pode usar as vagas extras.
 const HIGH_PRIORITY: u8 = 2;
+/// Prioridade de folhas de estilo e scripts: o desenho espera por eles.
+const BLOCKING_PRIORITY: u8 = 4;
+/// Imagens que podem começar num host que ainda entrega um desses. As outras
+/// vagas só dividiriam a banda: seis fotos grandes levavam um script de
+/// 0,6 s a mais de 2 s, com a página em branco à espera dele.
+const BESIDE_BLOCKING: usize = 2;
+/// Um script que não chega nunca não segura as imagens para sempre.
+const BLOCKING_WAIT: Duration = Duration::from_secs(4);
 /// Conexões HTTP/1.1 ociosas guardadas.
 const IDLE_PER_HOST: usize = 6;
 const IDLE_TOTAL: usize = 64;
@@ -188,6 +197,9 @@ struct Host {
     active: usize,
     /// Em uso por pedidos de prioridade baixa (imagens).
     active_low: usize,
+    /// Estilos e scripts em curso, e desde quando há algum.
+    blocking: usize,
+    blocking_since: Option<Instant>,
     /// Esperando: (prioridade, ordem de chegada).
     waiting: Vec<(u8, u64)>,
 }
@@ -209,47 +221,81 @@ pub struct Permit {
     inner: Arc<LimiterInner>,
     host: String,
     low: bool,
+    blocking: bool,
     /// Quanto esperou pela vaga.
     pub waited: Duration,
 }
 
 impl Limiter {
-    pub fn acquire(&self, host: &str, priority: u8) -> Permit {
+    /// `None`: desistiram do pedido durante a espera.
+    pub fn acquire(&self, host: &str, priority: u8) -> Option<Permit> {
         let t0 = Instant::now();
         let li = &self.inner;
+        let all = li.clone();
+        let _watch = cancel::watch(move || {
+            drop(lock(&all.hosts));
+            all.cv.notify_all();
+        });
         let mut g = lock(&li.hosts);
         g.1 += 1;
         let me = (priority, g.1);
         g.0.entry(host.to_string()).or_default().waiting.push(me);
         loop {
             let h = g.0.get_mut(host).expect("host registrado");
+            if cancel::canceled() {
+                h.waiting.retain(|w| *w != me);
+                if h.active == 0 && h.waiting.is_empty() {
+                    g.0.remove(host);
+                }
+                // Quem esperava atrás deste talvez já caiba.
+                li.cv.notify_all();
+                return None;
+            }
             // O melhor da fila: maior prioridade, depois quem chegou antes.
             let best = h
                 .waiting
                 .iter()
                 .copied()
                 .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            let low = priority < HIGH_PRIORITY;
+            // Quanto ainda falta para as imagens deixarem de dar passagem.
+            let yielding = h
+                .blocking_since
+                .filter(|_| low && h.active_low >= BESIDE_BLOCKING)
+                .and_then(|t| BLOCKING_WAIT.checked_sub(t.elapsed()))
+                .filter(|d| !d.is_zero());
             let room = h.active < PER_HOST
                 || (priority >= HIGH_PRIORITY
                     && h.active_low > 0
                     && h.active < PER_HOST + HIGH_EXTRA);
-            if best == Some(me) && room {
+            if best == Some(me) && room && yielding.is_none() {
                 h.waiting.retain(|w| *w != me);
                 h.active += 1;
-                let low = priority < HIGH_PRIORITY;
                 if low {
                     h.active_low += 1;
                 }
+                let blocking = priority == BLOCKING_PRIORITY;
+                if blocking {
+                    h.blocking += 1;
+                    h.blocking_since.get_or_insert_with(Instant::now);
+                }
                 // Quem vem atrás talvez também caiba (vagas extras).
                 li.cv.notify_all();
-                return Permit {
+                return Some(Permit {
                     inner: li.clone(),
                     host: host.to_string(),
                     low,
+                    blocking,
                     waited: t0.elapsed(),
-                };
+                });
             }
-            g = li.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = match yielding {
+                Some(d) => {
+                    let r = li.cv.wait_timeout(g, d);
+                    r.unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => li.cv.wait(g).unwrap_or_else(|e| e.into_inner()),
+            };
         }
     }
 }
@@ -261,6 +307,12 @@ impl Drop for Permit {
             h.active -= 1;
             if self.low {
                 h.active_low -= 1;
+            }
+            if self.blocking {
+                h.blocking -= 1;
+                if h.blocking == 0 {
+                    h.blocking_since = None;
+                }
             }
             if h.active == 0 && h.waiting.is_empty() {
                 g.0.remove(&self.host);
@@ -301,6 +353,9 @@ impl Body {
                 Err(e) => {
                     self.inner = None;
                     self.permit = None;
+                    if cancel::canceled() {
+                        return Err(cancel::CANCELED.into());
+                    }
                     return Err(format!("corpo: {e}"));
                 }
             }
@@ -689,6 +744,7 @@ impl Transport {
                     raw.retries = retries;
                     return Ok(raw);
                 }
+                Err(_) if cancel::canceled() => return Err(cancel::CANCELED.into()),
                 Err(f) => {
                     let again = (f.nothing && idempotent) || f.unprocessed || f.want_h1;
                     if !again || retries as usize + 1 >= ATTEMPTS || hop.clock.remaining().is_err()
@@ -815,7 +871,7 @@ impl Transport {
                 }
                 let mut p = lock(&self.pool.st);
                 let waiting = p.connecting.contains(&key) && p.proto.get(&key) != Some(&Proto::H1);
-                if !waiting {
+                if !waiting || cancel::canceled() {
                     break;
                 }
                 let wait = hop
@@ -834,7 +890,10 @@ impl Transport {
         }
         // 3: vaga HTTP/1.1.
         let limiter_host = format!("{host}:{}", url.port_or_known_default().unwrap_or(0));
-        let permit = self.limiter.acquire(&limiter_host, hop.priority);
+        let permit = self
+            .limiter
+            .acquire(&limiter_host, hop.priority)
+            .ok_or_else(|| Fail::io(cancel::error(), false))?;
         let waited = permit.waited;
         if use_h2 {
             if let Some(c) = self.h2_for(&key, url, proxy.is_some()) {
@@ -1258,7 +1317,7 @@ mod tests {
             for _ in 0..20 {
                 let (lim, peak, cur) = (lim.clone(), peak.clone(), cur.clone());
                 s.spawn(move || {
-                    let _p = lim.acquire("h:443", 0);
+                    let _p = lim.acquire("h:443", 0).unwrap();
                     let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(n, Ordering::SeqCst);
                     // Segura a vaga até todas encherem: em máquina ocupada as
@@ -1276,12 +1335,38 @@ mod tests {
         });
         assert_eq!(peak.load(Ordering::SeqCst), PER_HOST);
         // Com as 6 vagas tomadas por imagens, um script entra numa extra.
-        let held: Vec<_> = (0..PER_HOST).map(|_| lim.acquire("i:443", 0)).collect();
-        let p = lim.acquire("i:443", 4);
+        let held: Vec<_> = (0..PER_HOST)
+            .map(|_| lim.acquire("i:443", 0).unwrap())
+            .collect();
+        let p = lim.acquire("i:443", 4).unwrap();
         assert!(p.waited < Duration::from_millis(50));
         drop(p);
         drop(held);
         assert!(lim.inner.hosts.lock().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn images_make_way_for_a_script_but_not_forever() {
+        let lim = Limiter::default();
+        let script = lim.acquire("h:80", BLOCKING_PRIORITY).unwrap();
+        let held: Vec<_> = (0..BESIDE_BLOCKING)
+            .map(|_| lim.acquire("h:80", 0).unwrap())
+            .collect();
+        assert!(held.iter().all(|p| p.waited < BLOCKING_WAIT / 4));
+        // A terceira imagem espera o script; um `fetch` não.
+        let third = std::thread::spawn({
+            let lim = lim.clone();
+            move || lim.acquire("h:80", 0).unwrap().waited
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!third.is_finished());
+        assert!(lim.acquire("h:80", HIGH_PRIORITY).unwrap().waited < BLOCKING_WAIT / 4);
+        drop(script);
+        let waited = third.join().unwrap();
+        assert!(waited >= Duration::from_millis(50) && waited < BLOCKING_WAIT);
+        // Um script preso: as imagens seguem depois do prazo.
+        let _stuck = lim.acquire("h:80", BLOCKING_PRIORITY).unwrap();
+        assert!(lim.acquire("h:80", 0).unwrap().waited > BLOCKING_WAIT / 2);
     }
 
     #[test]
