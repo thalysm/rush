@@ -622,6 +622,9 @@ fn navigator_and_window_interfaces() {
             "Object.getOwnPropertyNames(navigator).length === 0",
             "Object.prototype.toString.call(navigator) === '[object Navigator]'",
             concat!("navigator.userAgent.endsWith(' Rush/", env!("CARGO_PKG_VERSION"), "')"),
+            // Só o nome do Rush, nunca o de outro navegador.
+            "!/chrom|firefox|safari|edg|opr/i.test(navigator.userAgent + navigator.appVersion + navigator.vendor + JSON.stringify(navigator.userAgentData))",
+            "typeof window.chrome === 'undefined'",
             "(function () { try { Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.call({}); } catch (e) { return e instanceof TypeError; } })()",
             "navigator.plugins instanceof PluginArray && navigator.plugins.length === 0",
             "navigator.mimeTypes instanceof MimeTypeArray && navigator.mimeTypes.length === 0",

@@ -2216,6 +2216,17 @@ impl NetLoader {
 mod tests {
     use super::*;
 
+    /// O Rush não se passa por outro navegador, nem por compatibilidade
+    /// (decisão do dono do projeto).
+    #[test]
+    fn user_agent_names_only_rush() {
+        let ua = user_agent();
+        assert!(ua.ends_with(concat!(" Rush/", env!("CARGO_PKG_VERSION"))));
+        for other in ["Chrome", "Chromium", "Firefox", "Safari", "Edg", "OPR"] {
+            assert!(!ua.contains(other), "{other} em {ua}");
+        }
+    }
+
     #[test]
     fn resolves_relative_urls() {
         let n = NetLoader::new();
