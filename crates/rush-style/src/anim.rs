@@ -58,13 +58,7 @@ pub fn compute_styles_hover(
     ctx: &StyleContext,
     hovered: &[NodeId],
 ) -> Styles {
-    let mut set = hovered.to_vec();
-    set.sort_unstable();
-    set.dedup();
-    HOVER.with(|h| *h.borrow_mut() = set);
-    let st = crate::compute_styles(doc, author, ctx);
-    HOVER.with(|h| h.borrow_mut().clear());
-    st
+    hovering(hovered, || crate::compute_styles(doc, author, ctx))
 }
 
 /// Elementos cujo estado de `:hover` pode mudar algum estilo: os que casam
@@ -204,10 +198,7 @@ pub fn compute_styles_hover_memo(
     ctx: &StyleContext,
     hovered: &[NodeId],
 ) -> (Styles, crate::StyleMemo) {
-    set_hover(hovered);
-    let st = crate::compute_styles_memo(doc, author, ctx);
-    HOVER.with(|h| h.borrow_mut().clear());
-    st
+    hovering(hovered, || crate::compute_styles_memo(doc, author, ctx))
 }
 
 /// Recalcula só `forced` (e quem depende deles) com os elementos de
@@ -222,8 +213,15 @@ pub fn restyle_hover(
     hovered: &[NodeId],
     forced: &[NodeId],
 ) -> Vec<(NodeId, Arc<ComputedStyle>)> {
+    hovering(hovered, || {
+        crate::restyle(doc, author, ctx, styles, memo, forced)
+    })
+}
+
+/// Roda `f` com os elementos de `hovered` casando `:hover`.
+pub fn hovering<R>(hovered: &[NodeId], f: impl FnOnce() -> R) -> R {
     set_hover(hovered);
-    let out = crate::restyle(doc, author, ctx, styles, memo, forced);
+    let out = f();
     HOVER.with(|h| h.borrow_mut().clear());
     out
 }

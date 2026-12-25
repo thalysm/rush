@@ -56,42 +56,51 @@ struct DeepHas {
     rel: HasRel,
     /// Quem o seletor alcança a partir do composto.
     pos: Pos,
-    reads: Reads,
+    /// Ver [`reads_outside`].
+    outside: bool,
 }
 
-/// Estado fora do documento que o composto consulta.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Reads {
-    Document,
-    Focus,
-    /// `:hover` e `:active`: o resultado não se guarda.
-    Pointer,
+/// O que o resultado de um composto consulta fora do documento: o foco, quem
+/// está em `:hover` e quem está em `:active` ou forçado.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Outside {
+    focus: Option<NodeId>,
+    hover: Vec<NodeId>,
+    pressed: crate::state::Snapshot,
+}
+
+impl Outside {
+    fn now() -> Self {
+        Outside {
+            focus: crate::focused(),
+            hover: crate::anim::hover_state().0,
+            pressed: crate::state::snapshot(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct Known {
     map: FxMap<NodeId, Vec<(u32, bool)>>,
-    focus: Option<NodeId>,
+    /// Com que estado de fora as respostas foram dadas.
+    outside: Outside,
 }
 
-fn reads(c: &Compound) -> Reads {
-    let sel = |s: &Selector| s.compounds.iter().map(reads).max();
-    let of = |p: &Pseudo| match p {
-        Pseudo::Hover | Pseudo::Active => Some(Reads::Pointer),
-        Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => Some(Reads::Focus),
-        Pseudo::Is(l) | Pseudo::Not(l) => l.iter().map(reads).max(),
-        Pseudo::Matches(l) | Pseudo::Where(l) | Pseudo::NotMatches(l) => {
-            l.iter().filter_map(sel).max()
-        }
-        Pseudo::Nth(n) => n.of.iter().filter_map(sel).max(),
-        Pseudo::Has(l) => l.iter().filter_map(|(_, s)| sel(s)).max(),
-        _ => None,
-    };
-    c.pseudos
-        .iter()
-        .filter_map(of)
-        .max()
-        .unwrap_or(Reads::Document)
+/// O composto consulta o foco ou o ponteiro ([`Outside`])?
+fn reads_outside(c: &Compound) -> bool {
+    let sel = |s: &Selector| s.compounds.iter().any(reads_outside);
+    c.pseudos.iter().any(|p| match p {
+        Pseudo::Hover
+        | Pseudo::Active
+        | Pseudo::Focus
+        | Pseudo::FocusVisible
+        | Pseudo::FocusWithin => true,
+        Pseudo::Is(l) | Pseudo::Not(l) => l.iter().any(reads_outside),
+        Pseudo::Matches(l) | Pseudo::Where(l) | Pseudo::NotMatches(l) => l.iter().any(sel),
+        Pseudo::Nth(n) => n.of.iter().any(sel),
+        Pseudo::Has(l) => l.iter().any(|(_, s)| sel(s)),
+        _ => false,
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -669,7 +678,7 @@ impl Invalidation {
     /// `c`, fora do sujeito, depende do que `rel` alcança.
     fn watch(&mut self, c: &Compound, pos: Pos, rel: HasRel) {
         let deep = DeepHas {
-            reads: reads(c),
+            outside: reads_outside(c),
             compound: c.clone(),
             rel,
             pos,
@@ -724,7 +733,7 @@ impl Invalidation {
         let _memo = crate::HasMemo::open();
         let mut known = self.known.borrow_mut();
         known.map.clear();
-        known.focus = crate::focused();
+        known.outside = Outside::now();
         for n in doc.deep_nodes() {
             self.learn_node(doc, n, &mut known);
         }
@@ -733,7 +742,7 @@ impl Invalidation {
     fn learn_node(&self, doc: &Document, n: NodeId, known: &mut Known) {
         let mut out = Vec::new();
         for (i, d) in self.deep_has.iter().enumerate() {
-            if d.reads != Reads::Pointer && crate::static_match(doc, &d.compound, n) {
+            if crate::static_match(doc, &d.compound, n) {
                 out.push((i as u32, crate::match_compound(doc, &d.compound, n)));
             }
         }
@@ -755,11 +764,13 @@ impl Invalidation {
         let _memo = crate::HasMemo::open();
         let mut known = self.known.borrow_mut();
         let known = &mut *known;
-        let focus = crate::focused();
-        if known.focus != focus {
-            known.focus = focus;
+        // Outro foco ou outro elemento sob o ponteiro: o que dependia disso
+        // volta a ser desconhecido.
+        let outside = Outside::now();
+        if known.outside != outside {
+            known.outside = outside;
             for v in known.map.values_mut() {
-                v.retain(|(i, _)| self.deep_has[*i as usize].reads != Reads::Focus);
+                v.retain(|(i, _)| !self.deep_has[*i as usize].outside);
             }
         }
         // Elementos novos: a subárvore deles já é recalculada.
@@ -828,14 +839,12 @@ impl Invalidation {
                 if !seen || !crate::static_match(doc, &d.compound, n) {
                     continue;
                 }
-                if d.reads != Reads::Pointer {
-                    let now = crate::match_compound(doc, &d.compound, n);
-                    let list = known.map.entry(n).or_default();
-                    match list.iter_mut().find(|(k, _)| *k == i as u32) {
-                        Some((_, was)) if *was == now => continue,
-                        Some((_, was)) => *was = now,
-                        None => list.push((i as u32, now)),
-                    }
+                let now = crate::match_compound(doc, &d.compound, n);
+                let list = known.map.entry(n).or_default();
+                match list.iter_mut().find(|(k, _)| *k == i as u32) {
+                    Some((_, was)) if *was == now => continue,
+                    Some((_, was)) => *was = now,
+                    None => list.push((i as u32, now)),
                 }
                 if d.pos == Pos::Has {
                     return None;
@@ -1118,5 +1127,36 @@ mod tests {
         doc.set_attr(it, "class", "");
         let t = [Touch::Children(list), touch(it, "on")];
         assert_eq!(i.flips(&doc, &t), Some(vec![m, list]));
+    }
+
+    /// `:has(:active)` alcança a página inteira (cnn.com): só o ponteiro o
+    /// vira, e as outras mudanças não recalculam tudo.
+    #[test]
+    fn deep_has_of_the_pointer_flips_only_with_it() {
+        let mut doc = rush_html::parse("<body><main id=m><p id=p>x</p></main></body>");
+        let find = |doc: &Document, id: &str| {
+            doc.descendants(NodeId::ROOT)
+                .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id)))
+                .unwrap()
+        };
+        let (m, p) = (find(&doc, "m"), find(&doc, "p"));
+        let i = inv("main:has(:active) .x{color:red} main:has(p:hover) i{color:red}");
+        i.learn(&doc);
+        let new = |doc: &mut Document| {
+            let n = doc.create_element("p");
+            doc.append(m, n);
+            [Touch::Subtree(n), Touch::Children(m)]
+        };
+        let t = new(&mut doc);
+        assert_eq!(i.flips(&doc, &t), Some(vec![]));
+        // Apertado: não se sabe mais, conta como virado uma vez.
+        crate::state::set_pressed(&doc, &[], Some(p));
+        assert_eq!(i.flips(&doc, &t), Some(vec![m]));
+        let t = new(&mut doc);
+        assert_eq!(i.flips(&doc, &t), Some(vec![]));
+        crate::state::set_pressed(&doc, &[], None);
+        assert_eq!(i.flips(&doc, &t), Some(vec![m]));
+        let over = || crate::anim::hovering(&[p], || i.flips(&doc, &t));
+        assert_eq!((over(), over()), (Some(vec![m]), Some(vec![])));
     }
 }

@@ -823,11 +823,17 @@ impl Live {
         }
     }
 
+    /// Refaz a memória dos `:has()` com quem está em hover agora.
+    fn learn(&self, doc: &rush_dom::Document) {
+        anim::hovering(&self.hover, || self.invalidation.learn(doc));
+    }
+
     /// Os elementos com `:has()` fora do sujeito que viraram entram em
     /// `pending` com a subárvore. `false`: melhor a cascata inteira.
     fn push_flips(&mut self, doc: &rush_dom::Document) -> bool {
         let touched = std::mem::take(&mut self.touched);
-        let Some(flips) = self.invalidation.flips(doc, &touched) else {
+        let inv = &self.invalidation;
+        let Some(flips) = anim::hovering(&self.hover, || inv.flips(doc, &touched)) else {
             return false;
         };
         if damage_debug() && !flips.is_empty() {
@@ -992,7 +998,7 @@ impl Live {
                 eprintln!("[live] cascata inteira (folhas ou documento inteiro mudaram)");
             }
             self.pending.clear();
-            self.invalidation.learn(&page.doc);
+            self.learn(&page.doc);
             return self.restyle(page, m, now, Restyle::Full, false);
         }
         let mut forced = std::mem::take(&mut self.pending);
@@ -1020,12 +1026,12 @@ impl Live {
         self.pending.extend(change.forced);
         if change.removed {
             self.invalidation = rush_style::Invalidation::new(&page.sheets);
-            self.invalidation.learn(doc);
+            self.learn(doc);
             self.hover_index = anim::HoverIndex::new(&page.sheets);
             self.match_all = true;
         } else {
             if self.invalidation.extend(&change.added) {
-                self.invalidation.learn(doc);
+                self.learn(doc);
             }
             self.hover_index.extend(&change.added);
         }
@@ -4362,7 +4368,8 @@ mod tests {
             .b:has(+ .c) ~ .a{height:3px} body:has(.d.c) .b{margin-left:4px}\
             .c:has(~ .a .b) .d{padding-left:5px} .d:has(.a .b){margin-top:6px}\
             .a:not(:has(.c)) .b{padding-top:7px} .b:has([title]) + .c .a{margin-right:8px}\
-            .d:has(> :first-child.a) .c{top:1px} .b:has(.c:only-child) + .b{left:2px}";
+            .d:has(> :first-child.a) .c{top:1px} .b:has(.c:only-child) + .b{left:2px}\
+            :has(:active) .d{bottom:3px} .c:has(.a:hover) .b{bottom:4px}";
         let more = if nested {
             ".c:has(.a:has(.b) .d) .b{padding-right:9px}"
         } else {
@@ -4386,7 +4393,17 @@ mod tests {
                 } else {
                     all[rnd(all.len())]
                 };
-                match rnd(6) {
+                match rnd(8) {
+                    // O ponteiro anda e aperta, com e sem mudança no meio.
+                    6 => {
+                        let on = (at != root).then_some(at);
+                        let hit = rush_style::state::set_pressed(&p.doc, &p.sheets, on);
+                        l.states_changed(&p, &hit, &Mono, step as f64);
+                    }
+                    7 => {
+                        let to = (rnd(20) as f32, rnd(60) as f32);
+                        l.hover_at(&p, Some((to, to)), &Mono, step as f64);
+                    }
                     0..=2 if all.len() < 60 => {
                         let n = p.doc.create_element("div");
                         let k = ["a", "b", "c", "d"][rnd(4)];
@@ -4422,12 +4439,14 @@ mod tests {
                 }
             }
             l.frame(&p, step as f64, view, &Mono);
-            let want = rush_style::compute_styles(&p.doc, &p.sheets, &ctx(400.0, 300.0));
+            let c = ctx(400.0, 300.0);
+            let want = anim::compute_styles_hover(&p.doc, &p.sheets, &c, &l.hover);
             for n in p.doc.descendants(root) {
                 assert_eq!(l.styles().get(n), want.get(n), "passo {step}, {n:?}");
             }
         }
         assert!(l.stats.restyles > 100);
+        rush_style::state::set_pressed(&p.doc, &p.sheets, None);
     }
 
     /// Estados de campos, idioma, direção e `::part()`: refazer só o que
