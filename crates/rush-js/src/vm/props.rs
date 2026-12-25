@@ -237,7 +237,10 @@ impl Runtime {
             }
             return Some(p);
         }
-        let (loc, attrs) = self.heap.find_own(o, key)?;
+        let Some((loc, attrs)) = self.heap.find_own(o, key) else {
+            let v = self.host_index(o, key)?;
+            return Some(OwnProp::Data(v, CONFIGURABLE | ENUMERABLE));
+        };
         let v = self.slot_value(o, loc);
         if attrs & ACCESSOR != 0 {
             let (g, s) = self.accessor_pair(v);
@@ -297,6 +300,8 @@ impl Runtime {
                     let (g, _) = self.accessor_pair(v);
                     return self.call_getter(g, receiver);
                 }
+                return Ok(v);
+            } else if let Some(v) = self.host_index(cur, key) {
                 return Ok(v);
             }
             match self.heap.obj(cur).proto() {
@@ -954,7 +959,10 @@ impl Runtime {
             if self.is_proxy(c) {
                 return self.proxy_has(c, key).unwrap_or(false);
             }
-            if self.virtual_own(c, key).is_some() || self.heap.find_own(c, key).is_some() {
+            if self.virtual_own(c, key).is_some()
+                || self.heap.find_own(c, key).is_some()
+                || self.host_index(c, key).is_some()
+            {
                 return true;
             }
             cur = self.heap.obj(c).proto();
@@ -966,7 +974,9 @@ impl Runtime {
         if self.is_proxy(o) {
             return self.proxy_get_own(o, key).ok().flatten().is_some();
         }
-        self.virtual_own(o, key).is_some() || self.heap.find_own(o, key).is_some()
+        self.virtual_own(o, key).is_some()
+            || self.heap.find_own(o, key).is_some()
+            || self.host_index(o, key).is_some()
     }
 
     /// [[OwnPropertyKeys]] com atributos (inclui virtuais).

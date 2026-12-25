@@ -528,3 +528,35 @@ fn propriedade_animada_vale_para_quem_a_usa() {
     eval(&mut w, &mut p, "an.cancel(); 0");
     assert_eq!(eval(&mut w, &mut p, read), "5");
 }
+
+/// Copiar os estilos de um elemento percorre-os por posição.
+#[test]
+fn estilos_por_posicao() {
+    check(
+        "<div id=d style='color:red;top:1px'></div>",
+        "var s = d.style, c = getComputedStyle(d)",
+        &[
+            (
+                "[s[0], s[1], s[2], 1 in s, 2 in s].join()",
+                "color,top,,true,false",
+            ),
+            (
+                "[...s].join() + '|' + [].slice.call(s).join()",
+                "color,top|color,top",
+            ),
+            ("[...c].length === c.length && c[0] === c.item(0)", "true"),
+            (
+                "[...c].includes('color') && c[c.length] === undefined",
+                "true",
+            ),
+            (
+                "[].map.call(c, k => c.getPropertyValue(k)).includes('rgb(255, 0, 0)')",
+                "true",
+            ),
+            (
+                "s.left = '2px'; s[2] + Object.prototype.hasOwnProperty.call(s, 2)",
+                "lefttrue",
+            ),
+        ],
+    );
+}

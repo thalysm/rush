@@ -207,6 +207,22 @@ impl Runtime {
         Some((t, id, ops))
     }
 
+    /// Posição `key` de um objeto simples do embutidor cuja etiqueta tem
+    /// [`ExoticOps`]: só os índices são virtuais, e o resto dele continua
+    /// no caminho rápido.
+    pub(crate) fn host_index(&mut self, o: ObjRef, key: Key) -> Option<Value> {
+        let (Key::Index(_), &ObjKind::Host { tag, id }) = (key, &self.heap.obj(o).kind) else {
+            return None;
+        };
+        let ops = self.exotics.iter().find(|(x, _)| *x == tag)?.1;
+        let id = id[0] as u64 | (id[1] as u64) << 32;
+        self.guarded(&[&o, &key], |rt| {
+            Ok(rt.exotic_own(o, id, &ops, key).map(|(v, _)| v))
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Propriedade virtual `key` de um objeto exótico.
     fn exotic_own(
         &mut self,

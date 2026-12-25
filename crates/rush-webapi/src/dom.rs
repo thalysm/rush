@@ -3097,6 +3097,17 @@ fn style_item(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(js_str(rt, &n))
 }
 
+/// `el.style[0]`: o nome da declaração naquela posição.
+pub(crate) const STYLE_POSITIONS: rush_js::embed::ExoticOps = rush_js::embed::ExoticOps {
+    len: |_, id| decls(NodeId(id as u32)).len() as u32,
+    index: |rt, id, i| {
+        let all = decls(NodeId(id as u32));
+        Some(rt.new_string(&all.get(i as usize)?.0))
+    },
+    named: None,
+    names: None,
+};
+
 fn style_parent_rule(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(Value::Null)
 }
