@@ -938,7 +938,7 @@
 
   // ---------------------------------------------------------- navigator
   // O mesmo de `rush_net::user_agent()`: Rush se apresenta como Rush.
-  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Rush/@versao@';
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Rush/@versao@';
   var brands = [{ brand: 'Rush', version: '0' }, { brand: 'Not_A Brand', version: '24' }];
   // Estado interno das interfaces abaixo (fora do alcance dos scripts).
   var priv = new WeakMap();

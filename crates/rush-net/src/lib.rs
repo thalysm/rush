@@ -96,7 +96,7 @@ pub fn user_agent() -> String {
         _ => "X11; Linux x86_64",
     };
     format!(
-        "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Rush/{}",
+        "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Rush/{}",
         env!("CARGO_PKG_VERSION")
     )
 }
