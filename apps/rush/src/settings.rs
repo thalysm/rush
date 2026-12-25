@@ -22,7 +22,7 @@ use crate::omnibox::keyword::{self, Keyword};
 /// Versão do esquema do arquivo. Arquivos mais antigos são migrados ao
 /// abrir; mais novos (de uma versão futura do Rush) são lidos com o que
 /// for reconhecido.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Espera entre a última mudança e a gravação.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -626,6 +626,18 @@ impl Settings {
                             .collect();
                     }
                 }
+                // Ação que o arquivo não conhece (nova nesta versão): o
+                // padrão dela não toma um atalho que a pessoa já usa.
+                let used: Vec<String> = out
+                    .iter()
+                    .filter(|(k, _)| m.iter().any(|(s, _)| s == k))
+                    .flat_map(|(_, v)| v.clone())
+                    .collect();
+                for (k, v) in &mut out {
+                    if !m.iter().any(|(s, _)| s == k) {
+                        v.retain(|c| !used.contains(c));
+                    }
+                }
                 out
             }
             _ => d.shortcuts.clone(),
@@ -1186,6 +1198,16 @@ pub fn migrate(mut j: Json) -> Json {
             }
         }
     }
+    if version < 4 {
+        // A tabela inteira vai para o arquivo: o `F6` de fábrica da barra
+        // de endereço passa a andar entre as áreas da janela.
+        let path = "shortcuts.focus_address";
+        let old = ["Ctrl+L", "F6"];
+        let list = j.path(path).and_then(Json::as_array);
+        if list.is_some_and(|l| l.iter().map(Json::as_str).eq(old.map(Some))) {
+            j.set_path(path, Json::Arr(vec![Json::str("Ctrl+L")]));
+        }
+    }
     j.set("version", Json::Num(SCHEMA_VERSION as f64));
     j
 }
@@ -1661,6 +1683,26 @@ mod tests {
         assert_eq!(
             s.to_json().get("version").and_then(Json::as_f64),
             Some(SCHEMA_VERSION as f64)
+        );
+    }
+
+    #[test]
+    fn f6_moves_to_the_areas_unless_the_person_uses_it() {
+        let load = |s: &str| Settings::from_json(&migrate(Json::parse(s).unwrap()));
+        let of = |s: &Settings, k: &str| {
+            let found = s.shortcuts.iter().find(|(a, _)| a == k);
+            found.unwrap().1.clone()
+        };
+        let s = load(r#"{"version":3,"shortcuts":{"focus_address":["Ctrl+L","F6"]}}"#);
+        assert_eq!(of(&s, "focus_address"), ["Ctrl+L"]);
+        assert_eq!(of(&s, "next_area"), ["F6"]);
+        // Escolhido pela pessoa: fica com ela, sem conflito na tabela.
+        let s = load(r#"{"version":3,"shortcuts":{"focus_address":["F6"],"find":["Shift+F6"]}}"#);
+        assert_eq!(of(&s, "focus_address"), ["F6"]);
+        assert!(of(&s, "next_area").is_empty() && of(&s, "prev_area").is_empty());
+        assert_eq!(
+            crate::shortcuts::validate(&s.shortcuts),
+            Vec::<String>::new()
         );
     }
 
