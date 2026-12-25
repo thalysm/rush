@@ -41,6 +41,8 @@ const LIVE_MAX_PX: usize = 4 << 20;
 
 /// Teto de pixels de um grupo guardado (itens por cima de uma camada viva).
 const GROUP_MAX_PX: usize = 6 << 20;
+/// Pixels que justificam mais uma thread numa pintura.
+const THREAD_PX: usize = 384 * 384;
 
 thread_local! {
     /// Estatísticas da última pintura: (camadas, maior buffer em bytes).
@@ -1271,6 +1273,13 @@ impl<'a> Canvas<'a> {
             })
             .collect();
         let iw = iw as usize;
+        // O caso comum (sem cantos, inteira, sobre a página), uma linha por
+        // vez: no tamanho da figura é só copiar; senão, a passada vertical
+        // numa linha só e depois a horizontal.
+        let plain = !nearest && ka >= 256 && !self.premul;
+        let exact = sx == 1.0 && cols.iter().all(|c| c.2 == 0);
+        let (ca, cb) = (cols[0].0, cols[cols.len() - 1].1);
+        let mut vrow: Vec<u32> = Vec::new();
         for y in b.y0..b.y1 {
             let py = y as f32 + 0.5;
             let fy = (py - dst.y) * sy - 0.5;
@@ -1293,6 +1302,22 @@ impl<'a> Canvas<'a> {
             };
             let corner_row = corners.row(py);
             let row = y as usize * w;
+            if plain && !corner_row {
+                let dst = &mut self.px[row + b.x0 as usize..][..cols.len()];
+                let (ra, rb) = (&img.px[r0 + ca..=r0 + cb], &img.px[r1 + ca..=r1 + cb]);
+                if exact && ty == 0 {
+                    for (d, &p) in dst.iter_mut().zip(ra) {
+                        *d = over_opaque(*d, p);
+                    }
+                    continue;
+                }
+                vrow.clear();
+                vrow.extend(ra.iter().zip(rb).map(|(&p, &q)| mix_px(p, q, ty)));
+                for (d, &(c0, c1, tx)) in dst.iter_mut().zip(&cols) {
+                    *d = over_opaque(*d, mix_px(vrow[c0 - ca], vrow[c1 - ca], tx));
+                }
+                continue;
+            }
             for (x, &(c0, c1, tx)) in (b.x0..b.x1).zip(&cols) {
                 let k = if corner_row {
                     (corners.cov(x as f32 + 0.5, py) * ka as f32) as u32
@@ -1391,8 +1416,10 @@ impl<'a> Canvas<'a> {
         let n_threads = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .clamp(1, 8);
-        let clip_h = (base.y1 - base.y0).max(0) as usize;
-        if n_threads <= 1 || clip_h < 128 {
+        // Criar e esperar as threads custa mais que pintar uma faixa de
+        // rolagem: cada uma leva um pedaço que valha a pena.
+        let n_threads = n_threads.min(px_of(&base) / THREAD_PX);
+        if n_threads <= 1 {
             self.draw_list_inner(items, ox, oy, scale, glyphs);
             return;
         }
@@ -3453,6 +3480,47 @@ mod tests {
         assert_ne!(px[3 * 8 + 3], 0xffffff, "ponta");
         assert_ne!(px[0], 0xff0000, "diagonal suavizada");
         assert_ne!(px[0], 0xffffff);
+    }
+
+    /// Uma figura pintada em pedaços (faixas da rolagem) é a mesma pintada
+    /// inteira, e no tamanho natural é uma cópia.
+    #[test]
+    fn image_in_pieces_equals_the_whole() {
+        let img = Image {
+            width: 40,
+            height: 30,
+            px: (0..1200u32)
+                .map(|i| match i % 7 {
+                    0 => 0,
+                    1 => 0x8040_2010,
+                    _ => 0xff00_0000 | i.wrapping_mul(0x9e_3779) & 0xff_ffff,
+                })
+                .collect(),
+        };
+        let paint = |dst: Rect, clips: &[IRect]| {
+            let mut px = vec![0x00ff_ffffu32; 100 * 80];
+            for c in clips {
+                let mut canvas = Canvas::new(&mut px, 100, 80);
+                canvas.clip = *c;
+                canvas.draw_image(&img, dst, dst, &Radii::default(), 1.0);
+            }
+            px
+        };
+        let r = |x0, y0, x1, y1| IRect { x0, y0, x1, y1 };
+        let pieces = [r(0, 0, 33, 41), r(33, 0, 100, 41), r(0, 41, 100, 80)];
+        for (x, y, w, h) in [(5., 7., 40., 30.), (3.4, 2.7, 90., 70.), (9., 9., 17., 11.)] {
+            let dst = Rect::new(x, y, w, h);
+            assert_eq!(
+                paint(dst, &[r(0, 0, 100, 80)]),
+                paint(dst, &pieces),
+                "{dst:?}"
+            );
+        }
+        let px = paint(Rect::new(5.0, 7.0, 40.0, 30.0), &[r(0, 0, 100, 80)]);
+        for (i, &p) in img.px.iter().enumerate() {
+            let at = (i / 40 + 7) * 100 + i % 40 + 5;
+            assert_eq!(px[at], over_opaque(0x00ff_ffff, p));
+        }
     }
 
     #[test]
