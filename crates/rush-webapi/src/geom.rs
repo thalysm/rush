@@ -346,14 +346,19 @@ fn forced_nodes(
             }
         }
     };
-    // `:has()` no sujeito: ancestrais e irmãos anteriores do nó.
-    let has_context = |mark: &mut Vec<bool>, node: NodeId| {
+    // `:has()` no sujeito: ancestrais e irmãos anteriores do nó. Quem já
+    // teve os seus marcados encerra a subida (uma lista que chega inteira).
+    let mut walked = rush_dom::NodeSet::default();
+    let mut has_context = |mark: &mut Vec<bool>, node: NodeId| {
         let mut cur = Some(node);
-        while let Some(c) = cur {
+        while let Some(c) = cur.filter(|c| walked.insert(*c)) {
             let mut sib = doc.prev_element_sibling(c);
             while let Some(x) = sib {
                 if let Some(m) = mark.get_mut(x.index()) {
                     *m = true;
+                }
+                if !walked.insert(x) {
+                    break;
                 }
                 sib = doc.prev_element_sibling(x);
             }

@@ -231,6 +231,9 @@ pub struct Live {
     match_dirty: Vec<NodeId>,
     /// Recalcular esses conjuntos no documento inteiro.
     match_all: bool,
+    /// Durante [`Live::apply_changes`], os nós cujos irmãos anteriores e
+    /// ancestrais já entraram por causa de `:has()`.
+    has_walked: Option<rush_dom::NodeSet>,
     /// Mudanças desde o último quadro, se há `:has()` fora do sujeito.
     touched: Vec<Touch>,
     /// Alvos de hover que mudam camada (transformação/opacidade/filtro) e
@@ -517,6 +520,7 @@ impl Live {
             Change::Attr { detail, .. } => detail.as_deref(),
             _ => None,
         }));
+        self.has_walked = Some(Default::default());
         for c in changes {
             match c {
                 Change::Attr { node, detail, .. } => {
@@ -527,6 +531,7 @@ impl Live {
                 Change::Full => {}
             }
         }
+        self.has_walked = None;
     }
 
     fn unlaid(p: Prepared, track_boxes: bool) -> Live {
@@ -582,6 +587,7 @@ impl Live {
             match_dirty: Vec::new(),
             match_all: false,
             touched: Vec::new(),
+            has_walked: None,
             hover_layers,
             hover_colors,
             invalidation,
@@ -761,7 +767,8 @@ impl Live {
                 sib = doc.next_element_sibling(s);
             }
         }
-        if self.invalidation.attr_reaches_ancestors(detail) {
+        let has = self.invalidation.attr_reaches_ancestors(detail);
+        if has {
             self.push_has_context(doc, node);
         }
         if damage_debug() && scope > rush_style::Scope::Node {
@@ -777,19 +784,26 @@ impl Live {
                 self.pending.len() - start
             );
         }
-        if !style_only {
+        if !style_only || has {
             self.match_dirty.extend_from_slice(&self.pending[start..]);
         }
     }
 
     /// `:has()` no sujeito de alguma regra: os ancestrais de `node` e os
-    /// irmãos anteriores (dele e deles) podem passar a casar.
+    /// irmãos anteriores (dele e deles) podem passar a casar. Quem já teve os
+    /// seus percorridos encerra a subida: numa lista que chega inteira, cada
+    /// item refaria o caminho do anterior.
     fn push_has_context(&mut self, doc: &rush_dom::Document, node: NodeId) {
+        let mut one = rush_dom::NodeSet::default();
+        let seen = self.has_walked.as_mut().unwrap_or(&mut one);
         let mut cur = Some(node);
-        while let Some(c) = cur {
+        while let Some(c) = cur.filter(|c| seen.insert(*c)) {
             let mut sib = doc.prev_element_sibling(c);
             while let Some(x) = sib {
                 self.pending.push(x);
+                if !seen.insert(x) {
+                    break;
+                }
                 sib = doc.prev_element_sibling(x);
             }
             cur = doc.parent(c);
@@ -4149,6 +4163,37 @@ mod tests {
         let prep = Prepared::new(&p, w, h);
         p.sheets.push(rush_css::parse_stylesheet("p{color:red}"));
         assert!(!prep.fits(&p, w, h));
+    }
+
+    /// Uma lista que chega inteira: o que fica marcado cresce com ela, e não
+    /// com o quadrado, mesmo quando um `:has()` olha os irmãos anteriores.
+    #[test]
+    fn a_long_list_marks_each_item_a_few_times() {
+        for css in [
+            "li{color:red}",
+            "li:has(+ .fim){color:red} ul:has(li){top:1px}",
+        ] {
+            let mut p = page(&format!("<style>{css}</style><ul id=u></ul><p>a</p>"));
+            let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+            let u = el(&p, "u");
+            let pos = p.doc.journal_pos();
+            const N: usize = 500;
+            for i in 0..N {
+                let li = p.doc.create_element("li");
+                if i == N - 1 {
+                    p.doc.set_attr(li, "class", "fim");
+                }
+                p.doc.append(u, li);
+            }
+            let ch = p.doc.changes_since(pos).unwrap().to_vec();
+            l.apply_changes(&p, &ch);
+            assert!(l.pending.len() < N * 5, "{css}: {}", l.pending.len());
+            l.frame(&p, 5.0, Rect::new(0.0, 0.0, 400.0, 300.0), &Mono);
+            let full = rush_style::compute_styles(&p.doc, &p.sheets, &ctx(400.0, 300.0));
+            for n in p.doc.descendants(NodeId::ROOT) {
+                assert_eq!(l.base.get(n), full.get(n), "{css}");
+            }
+        }
     }
 
     #[test]
