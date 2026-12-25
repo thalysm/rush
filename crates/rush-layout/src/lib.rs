@@ -247,9 +247,55 @@ struct CachedBlock {
     added: Vec<FloatBox>,
     items: Vec<It>,
     links: Vec<LinkArea>,
+    /// Absolutos à espera de um bloco contêiner mais de fora.
+    pend: Vec<Pending>,
+    /// Camadas e contextos de empilhamento abertos lá dentro.
+    layers: Vec<LNode>,
+    stack: Vec<SNode>,
+    /// Onde o bloco entrou na pintura: os índices acima e nos itens valem em
+    /// relação a isto.
+    at: Place,
     /// Trechos que não podem ser cortados entre colunas.
     breaks: Vec<(f32, f32)>,
     out: BoxOut,
+    /// O mesmo bloco com outras medidas: a célula de uma tabela é medida
+    /// numa altura e posta noutra, e uma apagava a outra a cada layout.
+    other: Option<Box<CachedBlock>>,
+}
+
+/// Lugar de um bloco na pintura: a chave, o contexto e a camada em volta, e
+/// quantos contextos e camadas já existiam.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    key: Key,
+    ctx: u32,
+    layer: u32,
+    stack: u32,
+    layers: u32,
+}
+
+impl Place {
+    /// Leva uma chave daqui para `to`. `None`: ela não é do bloco.
+    fn key(&self, key: Key, to: &Place) -> Option<Key> {
+        match (key / 2).checked_sub(self.stack) {
+            Some(i) => Some((to.stack + i) * 2 + key % 2),
+            None => (key == self.key).then_some(to.key),
+        }
+    }
+
+    fn ctx(&self, ctx: u32, to: &Place) -> Option<u32> {
+        match ctx.checked_sub(self.stack) {
+            Some(i) => Some(to.stack + i),
+            None => (ctx == self.ctx).then_some(to.ctx),
+        }
+    }
+
+    fn layer(&self, layer: u32, to: &Place) -> Option<u32> {
+        match layer.checked_sub(self.layers + 1) {
+            Some(i) => Some(to.layers + 1 + i),
+            None => (layer == self.layer).then_some(to.layer),
+        }
+    }
 }
 
 /// O que um bloco informa a quem o contém, além da altura.
@@ -550,7 +596,12 @@ pub fn layout_with_cache(
         layer: 0,
         key: CONTENT,
         ctx: 0,
-        stack: vec![SNode::default()],
+        stack: vec![SNode {
+            parent: 0,
+            z: 0,
+            seq: 0,
+            node: NodeId::ROOT,
+        }],
         alpha: 1.0,
         fixed_mode: false,
         cb_h: Some(viewport_h),
@@ -765,13 +816,14 @@ fn top_of(s: &ComputedStyle) -> Option<u32> {
 
 /// Elemento com lugar próprio na ordem de pintura (posicionado, com
 /// `z-index`, opacidade, transformação...).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct SNode {
     /// Contexto de empilhamento que o contém.
     parent: u32,
     z: i32,
     /// Posição na ordem do documento.
     seq: u32,
+    node: NodeId,
 }
 
 /// Posição de pintura de cada chave: em cada contexto, a caixa dele, os
@@ -1340,6 +1392,12 @@ impl Stats {
     fn bump(c: &std::cell::Cell<u32>) {
         c.set(c.get() + 1);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Blocos diagramados nesta thread, para os testes contarem.
+    static BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn resolve_clip_path(cp: &ClipPath, rect: Rect) -> ClipShape {
@@ -1940,6 +1998,37 @@ impl<'a> Lay<'a> {
         }
     }
 
+    fn place(&self) -> Place {
+        Place {
+            key: self.key,
+            ctx: self.ctx,
+            layer: self.layer,
+            stack: self.stack.len() as u32,
+            layers: self.layers.len() as u32,
+        }
+    }
+
+    /// O que foi gerado desde `from` só fala de si e do lugar em que entrou?
+    /// Aí pode ser repetido noutro layout. Ficam de fora os `fixed` já
+    /// postos, os espaços 3D e a camada de cima, que dependem da página.
+    fn self_contained(&self, from: &Mark, at: &Place) -> bool {
+        self.items[from.items..]
+            .iter()
+            .all(|it| at.key(it.key, at).is_some() && at.layer(it.layer, at).is_some())
+            && self.pend[from.pend..].iter().all(|p| {
+                !p.top
+                    && at.key(p.key, at).is_some()
+                    && at.ctx(p.ctx, at).is_some()
+                    && at.layer(p.layer, at).is_some()
+            })
+            && self.layers[from.layers..]
+                .iter()
+                .all(|n| n.space.is_none() && n.pin.is_none() && at.layer(n.parent, at).is_some())
+            && self.stack[at.stack as usize..]
+                .iter()
+                .all(|n| n.seq < 1 << 31 && at.ctx(n.parent, at).is_some())
+    }
+
     fn push(&mut self, d: DisplayItem) {
         self.push_tagged(d, None);
     }
@@ -2068,6 +2157,7 @@ impl<'a> Lay<'a> {
                 parent: self.ctx,
                 z,
                 seq,
+                node,
             });
             self.key = (self.stack.len() as u32 - 1) * 2 + CONTENT;
         }
@@ -2607,9 +2697,6 @@ impl<'a> Lay<'a> {
         let cacheable = self.use_block_cache
             && (node.0 as usize) < self.orig_nodes
             && !self.counted.contains(&node)
-            && s.position == Position::Static
-            && !s.has_transform()
-            && !s.will_animate
             && !s.grid_cols.as_ref().is_some_and(|g| g.subgrid)
             && !s.grid_rows.as_ref().is_some_and(|g| g.subgrid);
         let bkey = BlockKey {
@@ -2638,23 +2725,51 @@ impl<'a> Lay<'a> {
             false => Vec::new(),
         };
         if cacheable {
-            if let Some(cb) = self.block_cache.get(&node) {
+            let mut found = self.block_cache.get(&node);
+            while let Some(cb) = found {
+                found = cb.other.as_deref();
                 if cb.key == bkey && FloatBox::alike(&cb.beside, &beside) {
                     Stats::bump(&self.stats.cache_hits);
                     let dx = x - cb.x;
                     let dy = y - cb.y;
                     let moved = dx != 0.0 || dy != 0.0;
-                    let cur_key = self.key;
-                    let cur_layer = self.layer;
+                    let (from, to) = (&cb.at, &self.place());
+                    // Garantido na hora de guardar (`self_contained`).
+                    let moved_to = "chave de fora do bloco guardado";
                     self.items.reserve(cb.items.len());
                     for it in &cb.items {
                         let mut c = it.clone();
                         if moved {
                             c.translate(dx, dy);
                         }
-                        c.key = cur_key;
-                        c.layer = cur_layer;
+                        c.key = from.key(c.key, to).expect(moved_to);
+                        c.layer = from.layer(c.layer, to).expect(moved_to);
                         self.items.push(c);
+                    }
+                    for p in &cb.pend {
+                        self.pend.push(Pending {
+                            x: p.x + dx,
+                            y: p.y + dy,
+                            key: from.key(p.key, to).expect(moved_to),
+                            ctx: from.ctx(p.ctx, to).expect(moved_to),
+                            layer: from.layer(p.layer, to).expect(moved_to),
+                            ..*p
+                        });
+                    }
+                    for n in &cb.layers {
+                        let mut n = n.clone();
+                        n.parent = from.layer(n.parent, to).expect(moved_to);
+                        n.l.translate(dx, dy);
+                        self.layers.push(n);
+                    }
+                    for n in &cb.stack {
+                        // A ordem no documento muda com o que entra antes.
+                        let seq = self.order.get(n.node.0 as usize);
+                        self.stack.push(SNode {
+                            parent: from.ctx(n.parent, to).expect(moved_to),
+                            seq: seq.copied().unwrap_or(n.node.0),
+                            ..*n
+                        });
                     }
                     self.links.reserve(cb.links.len());
                     for l in &cb.links {
@@ -2679,11 +2794,12 @@ impl<'a> Lay<'a> {
             }
         }
         Stats::bump(&self.stats.blocks);
+        #[cfg(test)]
+        BLOCKS.with(Stats::bump);
         // Marca antes de `enter`: a camada do próprio elemento acompanha os
         // deslocamentos da caixa.
         let start = self.mark();
-        let entry_key = self.key;
-        let entry_layer = self.layer;
+        let at = self.place();
         let entry_volatile = self.volatile;
         let entry_floats = self.floats.len();
         let entry_kept = self.kept;
@@ -3273,14 +3389,14 @@ impl<'a> Lay<'a> {
             && (item_count <= 96 || (self.kept - entry_kept) * 2 < item_count)
             && asked >= y
             && self.volatile == entry_volatile
-            && self.pend.len() == start.pend
-            && self.layers.len() == start.layers
             && self.sticky_out.len() == start.sticky
             && self.scrolls_out.len() == start.scrolls
-            && self.items[start.items..]
-                .iter()
-                .all(|it| it.key == entry_key && it.layer == entry_layer)
+            && self.self_contained(&start, &at)
         {
+            let old = self.block_cache.remove(&node).map(|mut c| {
+                c.other = None;
+                Box::new(c)
+            });
             self.block_cache.insert(
                 node,
                 CachedBlock {
@@ -3295,11 +3411,16 @@ impl<'a> Lay<'a> {
                         .collect(),
                     items: self.items[start.items..].to_vec(),
                     links: self.links[start.links..].to_vec(),
+                    pend: self.pend[start.pend..].to_vec(),
+                    layers: self.layers[start.layers..].to_vec(),
+                    stack: self.stack[at.stack as usize..].to_vec(),
+                    at,
                     breaks: match &self.break_log {
                         Some(log) => log[start.breaks..].to_vec(),
                         None => Vec::new(),
                     },
                     out: self.out,
+                    other: old.filter(|c| c.key != bkey),
                 },
             );
             self.kept = entry_kept + item_count;

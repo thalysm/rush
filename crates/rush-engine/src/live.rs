@@ -3959,10 +3959,20 @@ mod tests {
             .t{overflow:hidden} .u{text-wrap:balance} i:hover{color:red} .v:hover{background:tan}\
             .w{transition:color 1s;color:navy}\
             .x{column-count:2;column-gap:8px} .y{position:sticky;top:0} .z{display:grid;grid-template-columns:1fr 1fr}\
-            .k{display:table} .j{overflow:auto;height:40px} .l{break-inside:avoid}</style><body>";
+            .k{display:table} .j{overflow:auto;height:40px} .l{break-inside:avoid}\
+            .A{position:absolute;top:5px;right:3px} .B{position:absolute;opacity:.9}\
+            .C{opacity:.5} .D{position:relative;z-index:-1} .E{transform:rotate(9deg)}\
+            .F{position:fixed;bottom:0} .G{transform:translate(5px,3px)}\
+            .H{filter:blur(2px)} .I{position:relative;z-index:2;overflow:hidden}\
+            .J{mix-blend-mode:multiply;border-radius:4px;overflow:hidden}\
+            .K{transform-style:preserve-3d;transform:rotateY(9deg)}</style><body>";
         const WORDS: &str =
             "um texto comprido que quebra em mais de uma linha ao lado do flutuante";
-        for round in 0..300 {
+        for round in 0..450 {
+            // Metade das rodadas tem posicionados, camadas e efeitos; nelas, a
+            // comparação é com a mesma página sem o cache (a camada que o motor
+            // já preparou para animar não existe numa página nova).
+            let effects = round >= 300;
             let mut p = page(CSS);
             let mut all = vec![p.doc.find_element("body").unwrap()];
             let add = |p: &mut Page, all: &mut Vec<NodeId>, rnd: &mut dyn FnMut(usize) -> usize| {
@@ -3971,7 +3981,8 @@ mod tests {
                 let class = [
                     "", "a", "b", "c", "d", "c d", "e", "f", "g", "h", "m", "n", "o", "q", "r",
                     "s", "t", "u", "v", "w", "f r", "q s", "x", "y", "z", "k", "j", "l", "x t",
-                ][rnd(29)];
+                    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "A g", "I a",
+                ][rnd(if effects { 42 } else { 29 })];
                 p.doc.set_attr(n, "class", class);
                 if tag == "img" {
                     p.doc.set_attr(n, "src", ["f1", "f2", "f3"][rnd(3)]);
@@ -4003,8 +4014,10 @@ mod tests {
                     }
                     4 => {
                         let n = all[1 + rnd(all.len() - 1)];
-                        let class =
-                            ["", "q", "f", "r", "s", "v", "w", "a", "t", "x", "y", "j"][rnd(12)];
+                        let class = [
+                            "", "q", "f", "r", "s", "v", "w", "a", "t", "x", "y", "j", "A", "B",
+                            "C", "D", "E", "I",
+                        ][rnd(if effects { 18 } else { 12 })];
                         p.doc.set_attr(n, "class", class);
                     }
                     5 => {
@@ -4038,8 +4051,6 @@ mod tests {
                 let view = Rect::new(-1e5, -1e5, 2e5, 2e5);
                 l.frame(&p, now, view, &Mono);
                 l.frame(&p, now + 5_000.0, view, &Mono);
-                let mut full = Live::new(&p, w, h, &Mono, 0.0);
-                full.frame(&p, 0.0, view, &Mono);
                 // Quem já mudou de cor ganha um fundo transparente de reserva.
                 let seen = |l: &Live| -> Vec<rush_gfx::DisplayItem> {
                     use rush_gfx::DisplayItem as Item;
@@ -4074,14 +4085,30 @@ mod tests {
                         // A camada cresce com o fundo de reserva.
                         if let Item::PushLayer(l) = &mut i {
                             l.bounds = Rect::default();
+                            // Nada para desfocar atrás: o lugar não conta.
+                            if l.backdrop.is_empty() {
+                                l.backdrop_rect = Rect::default();
+                            }
+                            // Mudar de lugar arredonda diferente de já
+                            // nascer lá.
+                            if let Some(t) = &mut l.transform {
+                                (t.e, t.f) = (t.e.round(), t.f.round());
+                            }
                         }
                         out.push(i);
                     }
                     out
                 };
-                let (got, want) = (seen(&l), seen(&full));
+                let (got, height) = (seen(&l), l.tree.height);
+                let mut fresh = Live::new(&p, w, h, &Mono, 0.0);
+                let full = if effects { &mut l } else { &mut fresh };
+                full.layout_cache.clear();
+                full.stale = true;
+                let at = if effects { now + 5_000.0 } else { 0.0 };
+                full.frame(&p, at, view, &Mono);
+                let want = seen(full);
                 let bad = (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i));
-                let tall = (l.tree.height != full.tree.height).then_some(got.len());
+                let tall = (height != full.tree.height).then_some(got.len());
                 if let Some(i) = bad.or(tall) {
                     let mut html = String::new();
                     for &n in &all[1..] {
@@ -4099,7 +4126,6 @@ mod tests {
                         want.get(i)
                     );
                 }
-                assert_eq!(l.tree.height, full.tree.height);
             }
         }
     }
