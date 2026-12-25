@@ -255,6 +255,13 @@ struct CachedBlock {
     /// Onde o bloco entrou na pintura: os índices acima e nos itens valem em
     /// relação a isto.
     at: Place,
+    /// Lugar do bloco na ordem do documento: a dos contextos acima vale em
+    /// relação a ele (a subárvore não mudou).
+    seq: u32,
+    /// Pseudo-elementos em `pend`, com o lugar deles a partir do bloco. O id
+    /// de um pseudo-elemento só vale num layout: vem depois dos da página, e
+    /// um elemento novo empurra todos.
+    made: Vec<(NodeId, u32)>,
     /// Trechos que não podem ser cortados entre colunas.
     breaks: Vec<(f32, f32)>,
     out: BoxOut,
@@ -584,6 +591,7 @@ pub fn layout_with_cache(
         .as_deref_mut()
         .map(|c| std::mem::take(&mut c.grids))
         .unwrap_or_default();
+    let (order, in_order) = tree_order(doc);
     let mut l = Lay {
         doc,
         st: styles,
@@ -600,7 +608,6 @@ pub fn layout_with_cache(
             parent: 0,
             z: 0,
             seq: 0,
-            node: NodeId::ROOT,
         }],
         alpha: 1.0,
         fixed_mode: false,
@@ -623,7 +630,8 @@ pub fn layout_with_cache(
         floats: Vec::new(),
         asked: std::cell::Cell::new(f32::INFINITY),
         numbers: RefCell::new(Default::default()),
-        order: tree_order(doc),
+        order,
+        in_order,
         frames,
         box_scrolls,
         canvas_from: None,
@@ -823,7 +831,6 @@ struct SNode {
     z: i32,
     /// Posição na ordem do documento.
     seq: u32,
-    node: NodeId,
 }
 
 /// Posição de pintura de cada chave: em cada contexto, a caixa dele, os
@@ -1256,6 +1263,8 @@ struct Lay<'a> {
     /// Os ids não servem: nós criados por script podem ter ids menores que
     /// os dos pais (React cria os filhos antes de anexá-los).
     order: Vec<u32>,
+    /// O inverso: o nó de cada posição.
+    in_order: Vec<NodeId>,
     st: &'a Styles,
     m: &'a dyn TextMeasurer,
     images: &'a Images,
@@ -1825,9 +1834,10 @@ fn native_edge(s: &ComputedStyle) -> [f32; 4] {
 }
 
 /// Ordem da árvore (pré-ordem) de cada nó, indexada pelo id; nós fora da
-/// árvore ficam com `u32::MAX`.
-fn tree_order(doc: &Document) -> Vec<u32> {
+/// árvore ficam com `u32::MAX`. E o inverso, o nó de cada posição.
+fn tree_order(doc: &Document) -> (Vec<u32>, Vec<NodeId>) {
     let mut order = vec![u32::MAX; doc.len()];
+    let mut nodes = vec![NodeId::ROOT];
     if let Some(o) = order.get_mut(NodeId::ROOT.0 as usize) {
         *o = 0;
     }
@@ -1835,8 +1845,9 @@ fn tree_order(doc: &Document) -> Vec<u32> {
         if let Some(o) = order.get_mut(n.0 as usize) {
             *o = i as u32 + 1;
         }
+        nodes.push(n);
     }
-    order
+    (order, nodes)
 }
 
 /// Máximo de ladrilhos por camada de máscara.
@@ -2171,16 +2182,12 @@ impl<'a> Lay<'a> {
             let (z, seq) = match top_of(s) {
                 // Acima até do maior `z-index`, na ordem em que entraram.
                 Some(n) => (i32::MAX, (1 << 31) | n),
-                None => (
-                    z.unwrap_or(0),
-                    self.order.get(node.0 as usize).copied().unwrap_or(node.0),
-                ),
+                None => (z.unwrap_or(0), self.seq(node)),
             };
             self.stack.push(SNode {
                 parent: self.ctx,
                 z,
                 seq,
-                node,
             });
             self.key = (self.stack.len() as u32 - 1) * 2 + CONTENT;
         }
@@ -2687,6 +2694,11 @@ impl<'a> Lay<'a> {
         self.block_ex(node, x, y, cb_w, force)
     }
 
+    /// Lugar de `node` na ordem do documento.
+    fn seq(&self, node: NodeId) -> u32 {
+        self.order.get(node.0 as usize).copied().unwrap_or(node.0)
+    }
+
     /// Como quem pediu o layout conhece `node`: um pseudo-elemento só tem nó
     /// na cópia do documento usada aqui.
     fn public(&self, node: NodeId) -> NodeId {
@@ -2778,8 +2790,12 @@ impl<'a> Lay<'a> {
                         c.layer = from.layer(c.layer, to).expect(moved_to);
                         self.items.push(c);
                     }
+                    let seq = self.seq(node);
                     for p in &cb.pend {
+                        let made = cb.made.iter().find(|m| m.0 == p.node);
+                        let now = made.and_then(|m| self.in_order.get((seq + m.1) as usize));
                         self.pend.push(Pending {
+                            node: now.copied().unwrap_or(p.node),
                             x: p.x + dx,
                             y: p.y + dy,
                             key: from.key(p.key, to).expect(moved_to),
@@ -2796,10 +2812,9 @@ impl<'a> Lay<'a> {
                     }
                     for n in &cb.stack {
                         // A ordem no documento muda com o que entra antes.
-                        let seq = self.order.get(n.node.0 as usize);
                         self.stack.push(SNode {
                             parent: from.ctx(n.parent, to).expect(moved_to),
-                            seq: seq.copied().unwrap_or(n.node.0),
+                            seq: seq + (n.seq - cb.seq),
                             ..*n
                         });
                     }
@@ -3334,7 +3349,7 @@ impl<'a> Lay<'a> {
                 self.layers[saved.own as usize - 1].space = Some(Box::new(SpaceNode {
                     node,
                     parent,
-                    seq: self.order.get(node.0 as usize).copied().unwrap_or(node.0),
+                    seq: self.seq(node),
                     rect,
                     m: s.transform_mat4(bw, bh),
                     own: rush_style::Space {
@@ -3447,6 +3462,12 @@ impl<'a> Lay<'a> {
                     layers: self.layers[start.layers..].to_vec(),
                     stack: self.stack[at.stack as usize..].to_vec(),
                     at,
+                    seq: self.seq(node),
+                    made: self.pend[start.pend..]
+                        .iter()
+                        .filter(|p| p.node.0 as usize >= self.orig_nodes)
+                        .map(|p| (p.node, self.seq(p.node) - self.seq(node)))
+                        .collect(),
                     breaks: match &self.break_log {
                         Some(log) => log[start.breaks..].to_vec(),
                         None => Vec::new(),

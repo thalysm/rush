@@ -1264,14 +1264,17 @@ fn cache_holds_positioned_and_beside_floats() {
     let sheets = vec![parse_stylesheet(
         ".f{float:right;width:90px;height:400px}.r{position:relative;z-index:1}\
          .a{position:absolute;top:2px;right:0}.o{opacity:.5}.t{transform:rotate(3deg)}\
-         td{vertical-align:middle}",
+         td{vertical-align:middle}.k{position:relative}.s{height:9px}\
+         .k:before,.s:before{content:'';position:absolute;top:0;width:9px;height:9px;background:#00f}\
+         .k i{position:absolute;top:0;width:9px;height:9px;background:#0f0}",
     )];
     let mut html = String::from("<body><p id=top>topo</p><div class=f>figura</div>");
     for i in 0..20 {
         html.push_str(&format!(
             "<p>texto {i} ao lado <span class=r>da<b class=a>{i}</b></span></p>\
              <div class=r>caixa <i class=a>x</i></div><div class=o>a<p class=t>b</p></div>\
-             <table><tr><td>um<td>dois<br>tres</table>"
+             <table><tr><td>um<td>dois<br>tres</table>\
+             <div class=k><i></i></div><div class=k><div class=s></div><i></i></div>"
         ));
     }
     html.push_str("<p id=end>fim</p>");
@@ -1312,8 +1315,11 @@ fn cache_holds_positioned_and_beside_floats() {
     };
     for who in ["end", "top"] {
         let n = id(&doc, who).unwrap();
-        let br = doc.create_element("br");
-        doc.append(n, br);
+        // Vários nós: os pseudo-elementos trocam de id com os que entram.
+        for _ in 0..7 {
+            let br = doc.create_element("br");
+            doc.append(n, br);
+        }
         doc.append_text(n, "mais");
         cache.invalidate_children(&doc, n);
         BLOCKS.with(|b| b.set(0));
@@ -1323,6 +1329,56 @@ fn cache_holds_positioned_and_beside_floats() {
         let full = run(&doc, None);
         assert_eq!(seen(&part), seen(&full), "{who}");
         assert_eq!(part.height, full.height, "{who}");
+    }
+}
+
+/// Um elemento novo muda o id de todos os pseudo-elementos (que vêm depois
+/// dos da página): o bloco guardado que tem um posicionado, ou à espera do
+/// contêiner, continua a pintar cada coisa na sua ordem.
+#[test]
+fn cached_pseudo_elements_survive_new_nodes() {
+    let sheets = vec![parse_stylesheet(
+        "div,b{position:relative;height:9px;width:9px}p{margin:0}\
+         .s{height:4px}.s:before,label:before,div:after{content:'';position:absolute;\
+         top:0;left:0;width:9px;height:9px;background:#00f}div:after{background:#0ff}\
+         label{display:block;height:9px}i{position:absolute;top:0;left:0;width:9px;\
+         height:9px;background:#0f0}b{display:block;background:#f00;margin-top:-9px}",
+    )];
+    let mut doc = rush_html::parse(
+        "<body><div><label></label><i></i></div>\
+         <div><p class=s></p><p id=in>x</p><i></i></div>\
+         <div style=height:auto><p id=mid><b></b></p><p><b></b></p></div>\
+         <div><label></label><i></i></div>",
+    );
+    let (images, scrolls) = (Images::new(), rush_dom::NodeMap::default());
+    let mut cache = LayoutCache::new();
+    let run = |doc: &Document, cache: Option<&mut LayoutCache>| {
+        let ctx = StyleContext {
+            viewport_w: 400.0,
+            viewport_h: 300.0,
+            dark: false,
+        };
+        let styles = compute_styles(doc, &sheets, &ctx);
+        let zero = [0.0, 0.0];
+        layout_with_cache(
+            doc, &styles, 400.0, 300.0, &Fixed, &images, None, zero, &scrolls, cache,
+        )
+    };
+    run(&doc, Some(&mut cache));
+    for who in ["in", "mid"] {
+        let all: Vec<NodeId> = doc.descendants(NodeId::ROOT).collect();
+        let n = all
+            .into_iter()
+            .find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some(who))
+            .unwrap();
+        for _ in 0..9 {
+            let u = doc.create_element("u");
+            let first = doc.children(n).next();
+            doc.insert_before(n, u, first);
+        }
+        cache.invalidate_children(&doc, n);
+        let part = run(&doc, Some(&mut cache));
+        assert_eq!(part.items, run(&doc, None).items, "{who}");
     }
 }
 
