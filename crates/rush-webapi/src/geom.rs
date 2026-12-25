@@ -227,10 +227,23 @@ fn is_fixed_in_doc(doc: &rush_dom::Document, styles: &rush_style::Styles, mut id
     }
 }
 
-/// Teto de tempo (ms por segundo) em layouts síncronos. Acima dele, as
-/// leituras devolvem as caixas de antes: uma página que muda e mede sem
-/// parar não trava a aba.
-const SYNC_BUDGET_MS: f64 = 500.0;
+/// Teto de tempo (ms) em layouts síncronos a cada [`SYNC_WINDOW_MS`]. Acima
+/// dele, as leituras devolvem as caixas de antes: uma página que muda e mede
+/// sem parar não trava a aba. Uma medida velha é uma resposta errada (a lista
+/// virtual fica com buracos), então o teto só pega quem passa de dois terços
+/// do tempo nisso.
+const SYNC_BUDGET_MS: f64 = 2000.0;
+const SYNC_WINDOW_MS: u128 = 3000;
+
+/// A janela que começou em `since` ainda corre em `now`?
+fn same_window(since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    since.is_some_and(|t| now.duration_since(t).as_millis() < SYNC_WINDOW_MS)
+}
+
+/// Os layouts síncronos desta janela já gastaram o teto?
+fn over_budget((since, spent): (Option<std::time::Instant>, f64), now: std::time::Instant) -> bool {
+    spent > SYNC_BUDGET_MS && same_window(since, now)
+}
 
 /// As caixas são de antes da última mudança do documento ou das folhas?
 fn needs_sync_layout(s: &State, id: NodeId) -> bool {
@@ -242,15 +255,14 @@ fn needs_sync_layout(s: &State, id: NodeId) -> bool {
     };
     let stale =
         s.sheets_dirty || s.sync_layout_sheets_gen != s.sheets_gen || *epoch != s.doc.epoch();
-    let (since, spent) = s.sync_spent;
-    stale && !(spent > SYNC_BUDGET_MS && since.is_some_and(|t| t.elapsed().as_millis() < 1000))
+    stale && !over_budget(s.sync_spent, std::time::Instant::now())
 }
 
-/// Soma `ms` ao tempo gasto em layouts síncronos neste segundo.
+/// Soma `ms` ao tempo gasto em layouts síncronos nesta janela.
 fn spend(s: &mut State, ms: f64) {
-    let fresh = |t: std::time::Instant| t.elapsed().as_millis() < 1000;
-    if !s.sync_spent.0.is_some_and(fresh) {
-        s.sync_spent = (Some(std::time::Instant::now()), 0.0);
+    let now = std::time::Instant::now();
+    if !same_window(s.sync_spent.0, now) {
+        s.sync_spent = (Some(now), 0.0);
     }
     s.sync_spent.1 += ms;
 }
@@ -1651,4 +1663,22 @@ pub(crate) fn install(rt: &mut Runtime, element: Value, html: Value) {
     acc(rt, html, "offsetLeft", offset_left, None);
     acc(rt, html, "offsetTop", offset_top, None);
     acc(rt, html, "offsetParent", offset_parent, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn measures_stay_exact_until_the_budget_is_gone() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        assert!(!over_budget((None, 0.0), t0));
+        // Doze trocas de uma lista de 5.000 itens cabem.
+        assert!(!over_budget((Some(t0), 1500.0), at(1600)));
+        assert!(over_budget((Some(t0), 2100.0), at(2200)));
+        // Na janela seguinte volta a medir de verdade.
+        assert!(!over_budget((Some(t0), 2100.0), at(3000)));
+    }
 }
