@@ -4047,7 +4047,11 @@ impl Renderer {
         }
         if up.full {
             let cost = t0.elapsed();
-            p.last_rebuild = Instant::now();
+            // O layout de uma animação não passa na frente do que já espera a
+            // vez: um a cada quadro adiaria a espera enquanto se rolasse.
+            if !p.dom_dirty && p.pending_image_keys.is_empty() {
+                p.last_rebuild = Instant::now();
+            }
             p.rebuild_cost = cost;
             p.layout_ms = cost.as_millis() as u32;
             if let Some(y) = p.want_scroll.take_if(|_| !p.dom_dirty) {
@@ -5286,6 +5290,24 @@ mod tests {
             sel_last_click: None,
         });
         (r, sent)
+    }
+
+    #[test]
+    fn a_layout_animation_does_not_postpone_waiting_changes() {
+        let css = "@keyframes k{from{width:9px}to{width:99px}} p{animation:k 9s infinite}";
+        let (mut r, _) = test_renderer(&format!("<style>{css}</style><p>a</p>"), false);
+        let mut since = |waiting: bool, now: f64| {
+            let past = Instant::now() - Duration::from_millis(50);
+            let p = r.page.as_mut().unwrap();
+            (p.dom_dirty, p.last_rebuild) = (waiting, past);
+            let layouts = p.live.as_ref().unwrap().stats.layouts;
+            r.tick(now);
+            let p = r.page.as_ref().unwrap();
+            assert!(p.live.as_ref().unwrap().stats.layouts > layouts);
+            p.last_rebuild == past
+        };
+        assert!(!since(false, 1000.0));
+        assert!(since(true, 3000.0));
     }
 
     #[test]

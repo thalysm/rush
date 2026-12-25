@@ -1969,7 +1969,9 @@ impl Live {
 
     fn visible(&self, n: NodeId, view: Rect) -> bool {
         match self.extent(n) {
-            None => !self.boxless.contains(&n),
+            // Sem estilo: a página já viu o `::before` nascer, e o motor
+            // ainda não. Layout nenhum o mostraria.
+            None => !self.boxless.contains(&n) && self.base.get(n).is_some(),
             Some((r, fixed)) => {
                 let v = if fixed {
                     Rect::new(0.0, 0.0, self.width, self.height)
@@ -4296,6 +4298,40 @@ mod tests {
         l.frame(&p, 6300.0, view, &Mono);
         l.frame(&p, 6400.0, view, &Mono);
         assert!(!names(&l).contains("opacity"), "terminou");
+    }
+
+    /// Wikipédia: a página entrega a animação do `::before` antes de o motor
+    /// saber dele. Pedir layout a cada quadro até lá adiava a própria mudança
+    /// que o traria.
+    #[test]
+    fn a_pseudo_the_engine_has_not_seen_asks_for_no_layout() {
+        let css = "<style>@keyframes k{from{opacity:0;transform:scale(0)}}\
+            .d::before{content:'';display:block;width:9px;height:9px;background:red;animation:k 3s infinite}";
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let known = page(&format!("{css}</style><p id=t class=d>a</p>"));
+        let tracks = Live::new(&known, 400.0, 300.0, &Mono, 0.0).tracks();
+        assert_eq!(tracks.len(), 1);
+        let mut p = page(&format!("{css}</style><p id=t>a</p>"));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let t = el(&p, "t");
+        let (_, tracks) = tracks.into_iter().next().unwrap();
+        let touched = Touched {
+            node: part::of(t, 0),
+            tracks,
+            seen: None,
+            entered: false,
+        };
+        l.adopt(vec![touched], 0.0);
+        let before = l.stats.layouts;
+        for i in 1..20 {
+            l.frame(&p, i as f64 * 100.0, view, &Mono);
+        }
+        assert_eq!(l.stats.layouts, before);
+        // Quando a classe chega, ele anima.
+        p.doc.set_attr(t, "class", "d");
+        l.invalidate_attr(&p, t, "class");
+        assert!(l.frame(&p, 2000.0, view, &Mono).full);
+        assert!(!l.frame(&p, 2100.0, view, &Mono).page.is_empty());
     }
 
     /// Link de texto (inline): ganha caixa por fragmento e `:hover` troca a
