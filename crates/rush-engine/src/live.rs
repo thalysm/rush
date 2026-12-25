@@ -28,6 +28,7 @@ use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
 use rush_layout::{snap, TagProp};
 use rush_style::anim::{self, AnimValue, AnimationSpec, FillMode, Prop};
 use rush_style::part;
+use rush_style::registered::{changed, with_animated, Animated};
 use rush_style::tracks::{self, Clock, Tracks};
 use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles, Touch};
 
@@ -203,6 +204,8 @@ pub struct Live {
     /// Os `<svg>` com algo animado dentro, e quem anima: o desenho é
     /// rasterizado de novo, sem layout.
     drawings: rush_dom::NodeMap<Vec<NodeId>>,
+    /// Propriedades personalizadas com valor de animação na última cascata.
+    vars: Arc<Animated>,
     anchors: rush_dom::NodeMap<Anchor>,
     /// Elementos inline com mais de um fragmento: os retângulos de cada um
     /// (o `Anchor` tem a união).
@@ -275,6 +278,21 @@ pub struct Live {
     /// layout.
     wrote: rush_dom::NodeSet,
     pub stats: LiveStats,
+}
+
+/// Passos de estilo e layout até os contêineres pararem de mudar: um por
+/// nível de contêiner dentro de contêiner. O limite só existe para uma
+/// página patológica não prender o quadro.
+pub const CONTAINER_PASSES: usize = 6;
+
+/// Content box de uma caixa de `w` por `h` com o estilo `s`.
+pub fn content_size(s: &ComputedStyle, w: f32, h: f32) -> (f32, f32) {
+    let bw = s.border_width;
+    let p = |i: usize| s.padding[i].or_zero(w);
+    (
+        (w - bw[1] - bw[3] - p(1) - p(3)).max(0.0),
+        (h - bw[0] - bw[2] - p(0) - p(2)).max(0.0),
+    )
 }
 
 fn ctx(w: f32, h: f32) -> StyleContext {
@@ -571,6 +589,7 @@ impl Live {
             ahead: rush_dom::NodeMap::default(),
             restyled: Vec::new(),
             drawings: rush_dom::NodeMap::default(),
+            vars: Arc::default(),
             anchors: rush_dom::NodeMap::default(),
             parts: rush_dom::NodeMap::default(),
             entered: rush_dom::NodeSet::default(),
@@ -1250,7 +1269,9 @@ impl Live {
         // Elementos que mudaram, com o estilo antigo (em ordem de documento).
         let mut changed: Vec<(NodeId, Arc<ComputedStyle>)> = match what {
             Restyle::Full => {
-                let (new, memo) = anim::compute_styles_hover_memo(doc, sheets, &c, &self.hover);
+                let (new, memo) = with_animated(&self.vars, || {
+                    anim::compute_styles_hover_memo(doc, sheets, &c, &self.hover)
+                });
                 let changed = doc
                     .deep_nodes()
                     .into_iter()
@@ -1271,15 +1292,17 @@ impl Live {
                 self.state.retain(|n, _| self.base.get(*n).is_some());
                 changed
             }
-            Restyle::Only(forced) => anim::restyle_hover(
-                doc,
-                sheets,
-                &c,
-                &mut self.base,
-                &mut self.memo,
-                &self.hover,
-                &forced,
-            ),
+            Restyle::Only(forced) => with_animated(&self.vars, || {
+                anim::restyle_hover(
+                    doc,
+                    sheets,
+                    &c,
+                    &mut self.base,
+                    &mut self.memo,
+                    &self.hover,
+                    &forced,
+                )
+            }),
         };
         self.sync_shadow_hover(page);
         self.stats.style_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1540,7 +1563,10 @@ impl Live {
 
     /// `p` de `n` tem onde ser remendada na lista de pintura?
     fn prepared(&self, n: NodeId, p: Prop) -> bool {
-        if p.is_layer() {
+        if matches!(p, Prop::Var(_)) {
+            // Entra pela cascata (`tick_vars`).
+            true
+        } else if p.is_layer() {
             self.layer_nodes.contains(&n) || self.blank_layers.contains(&n)
         } else {
             self.color_nodes.contains(&(n, p))
@@ -1885,6 +1911,19 @@ impl Live {
         } else {
             Update::default()
         };
+        let dom = match self.tick_vars(page, now, view, m) {
+            Some(mut up) if up.full => {
+                self.last_view = view;
+                let _ = self.sync_sticky(view, &mut up);
+                return up;
+            }
+            Some(up) => {
+                let mut all = dom;
+                all.merge(up);
+                all
+            }
+            None => dom,
+        };
         let t0 = std::time::Instant::now();
         self.settle_snap(&page.doc, now);
         if self.stale {
@@ -1970,6 +2009,51 @@ impl Live {
         let _ = t0;
         self.drop_finished(now);
         up
+    }
+
+    /// Propriedades personalizadas animadas: só a cascata sabe quem usa cada
+    /// uma, então o elemento e quem herda dele são recalculados quando o
+    /// valor muda.
+    fn tick_vars(
+        &mut self,
+        page: &Page,
+        now: f64,
+        view: Rect,
+        m: &dyn TextMeasurer,
+    ) -> Option<Update> {
+        let own = |p: Prop| matches!(p, Prop::Var(_));
+        let mut found = self.state.iter();
+        if self.vars.is_empty() && !found.any(|(_, s)| s.tracks.props().any(own)) {
+            return None;
+        }
+        let mut next = Animated::default();
+        for (&n, st) in &self.state {
+            if !st.tracks.props().any(own) {
+                continue;
+            }
+            let old = self.vars.get(&n);
+            // Fora da tela, fica no valor em que parou.
+            if let Some(old) = old.filter(|_| !self.visible(n, view)) {
+                next.insert(n, old.clone());
+                continue;
+            }
+            let vals: Vec<_> = self
+                .sampled(n, now)
+                .into_iter()
+                .filter_map(|(p, v)| match (p, v) {
+                    (Prop::Var(id), AnimValue::Tokens(Some(v))) => Some((id, v)),
+                    _ => None,
+                })
+                .collect();
+            if !vals.is_empty() {
+                next.insert(n, vals);
+            }
+        }
+        let mut forced = changed(&self.vars, &next);
+        forced.iter_mut().for_each(|n| *n = part::owner(*n));
+        forced.retain(|n| page.doc.is_connected(*n));
+        self.vars = Arc::new(next);
+        (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
     }
 
     /// Rola a caixa interna com `overflow: auto/scroll` sob `(x, y)` (px da
@@ -2240,49 +2324,55 @@ impl Live {
             let t0 = std::time::Instant::now();
             self.layout_cache.clear();
             let c = ctx(self.width, self.height);
-            let (base, memo) =
-                anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
+            let (base, memo) = with_animated(&self.vars, || {
+                anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover)
+            });
             self.base = base;
             self.memo = memo;
             self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
         self.layout_once(page, m, now);
-        // `@container`: com os contêineres medidos, a cascata pode mudar;
-        // um segundo passo aplica (as medidas do segundo valem no próximo).
-        if rush_style::uses_containers(&page.sheets) {
-            let found = self.measure_containers(page);
-            if found != rush_style::containers() {
-                rush_style::set_containers(found);
-                let t0 = std::time::Instant::now();
-                self.layout_cache.clear();
-                let c = ctx(self.width, self.height);
-                let (base, memo) =
-                    anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
-                self.base = base;
-                self.memo = memo;
-                self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                self.layout_once(page, m, now);
+        // `@container` e `cq*`: com os contêineres medidos, o estilo de quem
+        // está dentro pode mudar, e com ele o tamanho dos contêineres mais
+        // internos. Cada passo acerta um nível.
+        for _ in 0..CONTAINER_PASSES {
+            if !self.restyle_containers(page) {
+                break;
             }
+            self.sync_animations(page, now);
+            self.layout_once(page, m, now);
         }
     }
 
-    /// Content boxes dos elementos com `container-type` (do último layout).
-    fn measure_containers(&self, page: &Page) -> Vec<rush_style::ContainerBox> {
-        rush_style::container_elements(&page.doc, &self.base)
-            .into_iter()
-            .filter_map(|(n, names)| {
-                let a = self.anchors.get(&n)?;
-                let s = self.base.get(n)?;
-                let bw = s.border_width;
-                let p = |i: usize| s.padding[i].or_zero(a.rect.w);
-                Some(rush_style::ContainerBox {
-                    node: n,
-                    width: (a.rect.w - bw[1] - bw[3] - p(1) - p(3)).max(0.0),
-                    height: (a.rect.h - bw[0] - bw[2] - p(0) - p(2)).max(0.0),
-                    names,
-                })
-            })
-            .collect()
+    /// Mede os contêineres do último layout e recalcula quem está dentro dos
+    /// que mudaram. Devolve se algum estilo mudou.
+    fn restyle_containers(&mut self, page: &Page) -> bool {
+        if !rush_style::uses_containers() {
+            return false;
+        }
+        let t0 = std::time::Instant::now();
+        let found = rush_style::measure_containers(&page.doc, &self.base, |n| {
+            let r = self.anchors.get(&n)?.rect;
+            Some(content_size(self.base.get(n)?, r.w, r.h))
+        });
+        let forced = rush_style::container_changes(&page.doc, &rush_style::containers(), &found);
+        rush_style::set_containers(found);
+        let c = ctx(self.width, self.height);
+        let changed = with_animated(&self.vars, || {
+            anim::restyle_hover(
+                &page.doc,
+                &page.sheets,
+                &c,
+                &mut self.base,
+                &mut self.memo,
+                &self.hover,
+                &forced,
+            )
+        });
+        let nodes: Vec<NodeId> = changed.into_iter().map(|c| c.0).collect();
+        self.layout_cache.invalidate_nodes(&page.doc, &nodes);
+        self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        !nodes.is_empty()
     }
 
     fn layout_once(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) {
@@ -2315,10 +2405,10 @@ impl Live {
         let hover_layers: rush_dom::NodeSet = self.hover_layers.iter().copied().collect();
         let hover_colors: rush_dom::NodeSet = self.hover_colors.iter().copied().collect();
         // Contêineres de `@container`: o motor mede as caixas deles.
-        let containers: rush_dom::NodeSet = if rush_style::uses_containers(&page.sheets) {
-            rush_style::container_elements(doc, &self.base)
+        let containers: rush_dom::NodeSet = if rush_style::uses_containers() {
+            rush_style::measure_containers(doc, &self.base, |_| None)
                 .into_iter()
-                .map(|c| c.0)
+                .map(|c| c.node)
                 .collect()
         } else {
             rush_dom::NodeSet::default()
@@ -3052,13 +3142,14 @@ impl Live {
                 // Ícone: rasteriza de novo no mesmo tamanho com a cor nova.
                 let c = shown.color;
                 if c != drawn {
+                    let zoom = self.base.get(svg).map_or(1.0, |s| s.zoom());
                     *image = Arc::new(rush_layout::raster_svg(
                         doc,
                         styled.as_ref().unwrap_or(&self.base),
                         svg,
                         image.width,
                         image.height,
-                        Some((rect.w, rect.h)),
+                        Some((rect.w / zoom, rect.h / zoom)),
                         c,
                         Some(m),
                     ));
@@ -3725,6 +3816,25 @@ mod tests {
             }
         }
         assert_eq!(l.stats.layouts, 1);
+    }
+
+    #[test]
+    fn containers_settle_before_the_first_frame() {
+        // Sem `@container`, com `cqi` direto, em `var()` e no `style`; e um
+        // contêiner cujo tamanho depende de outro.
+        let html = "<style>body { margin: 0 } .c { container-type: inline-size; width: 100px }
+             .c i { display: block; width: 50cqi; height: 20px; background: red }
+             #d { container-type: inline-size; width: 50cqw }</style>
+             <div class=c><i id=a></i></div>
+             <div class=c style='--w: 50cqi'><i id=b style='width: var(--w)'></i></div>
+             <div class=c><div id=d><b id=e style='display: block; width: 50cqw; height: 1px; background: blue'></b></div></div>";
+        let p = page(html);
+        let mut l = Live::new_with_boxes(&p, 800.0, 600.0, &Mono, 0.0, true);
+        let w = |l: &Live, id: &str| l.anchors[&el(&p, id)].rect.w;
+        assert_eq!((w(&l, "a"), w(&l, "b")), (50.0, 50.0));
+        assert_eq!((w(&l, "d"), w(&l, "e")), (50.0, 25.0));
+        l.resize(&p, 400.0, 600.0, &Mono, 0.0);
+        assert_eq!((w(&l, "d"), w(&l, "e")), (50.0, 25.0));
     }
 
     #[test]
@@ -4633,6 +4743,144 @@ mod tests {
             }
         }
         assert!(l.stats.restyles > 100);
+    }
+
+    /// Estados de campos, idioma, direção e `::part()`: refazer só o que
+    /// mudou dá o mesmo que a cascata inteira.
+    #[test]
+    fn states_restyle_like_the_full_cascade() {
+        let css = "input:valid{width:10px} input:invalid{width:11px} input:user-invalid{top:1px}\
+            form:invalid{height:1px} form:valid > p{height:2px} fieldset:invalid b{left:1px}\
+            form:has(:invalid) i{left:2px} input:invalid + b{right:1px} :indeterminate{right:2px}\
+            input:default{bottom:1px} b:lang(pt){margin-top:1px} :lang(en) > i{margin-top:2px}\
+            i:dir(rtl){margin-left:3px} x-a:not(:defined){padding-top:1px} x-a:defined b{padding-top:2px}\
+            x-a::part(k){padding-left:3px} form:invalid x-a::part(k){padding-left:4px}\
+            .z::part(k m):lang(pt){padding-right:5px} section::part(ext){padding-right:6px}";
+        let html = format!(
+            "<style>{css}</style><body><div id=r><form id=f><p><b>x</b></p>\
+             <fieldset><input id=t required><b>x</b><i>y</i></fieldset>\
+             <input id=n type=number min=3 value=1><b>x</b><input id=c type=checkbox required>\
+             <input id=p name=g type=radio><input id=q name=g type=radio required checked>\
+             <x-a id=a class=z><template shadowrootmode=open><b part=k>x</b><i part='k m'>y</i>\
+             <section exportparts='k: ext'><template shadowrootmode=open><b part=k>x</b></template>\
+             </section></template><b>z</b></x-a></form><p lang=en><i>a</i><b>b</b></p></div>"
+        );
+        let mut p = page(&html);
+        let root = el(&p, "r");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut seed = 7u32;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        let mut mark = p.doc.journal_pos();
+        let [t, n, c, a] = ["t", "n", "c", "a"].map(|k| el(&p, k));
+        let radios = ["p", "q"].map(|k| el(&p, k));
+        for step in 0..500 {
+            let all: Vec<NodeId> = p
+                .doc
+                .deep_nodes()
+                .into_iter()
+                .filter(|&x| x != root && p.doc.element(x).is_some())
+                .collect();
+            let any = all[4 + rnd(all.len() - 4)];
+            let mut set = |n: NodeId, k: &str, vals: &[&str]| match vals[rnd(vals.len())] {
+                "-" => {
+                    p.doc.remove_attr(n, k);
+                }
+                v => p.doc.set_attr(n, k, v),
+            };
+            match step % 15 {
+                0 => set(t, "value", &["", "a", "-"]),
+                1 => set(n, "value", &["1", "3", "x", ""]),
+                2 => set(t, "required", &["", "-"]),
+                3 => set(any, "lang", &["pt", "en-US", "-"]),
+                4 => set(any, "dir", &["rtl", "ltr", "-"]),
+                5 => set(any, "part", &["k", "k m", "-"]),
+                6 => set(a, "class", &["z", "-"]),
+                7 => set(n, "disabled", &["", "-"]),
+                8 => {
+                    let on = rnd(2) == 0;
+                    p.doc.set_on(c, Some(on));
+                }
+                9 => {
+                    let (at, on) = (radios[rnd(2)], rnd(3) == 0);
+                    p.doc.set_on(at, Some(on));
+                    radios.iter().for_each(|&r| p.doc.touch_control(r));
+                }
+                10 => p
+                    .doc
+                    .set_control([t, n, c][rnd(3)], 1 << rnd(4), rnd(2) == 0),
+                11 if step > 200 => p.doc.define("x-a"),
+                12 => p.doc.set_value(t, [None, Some(""), Some("a")][rnd(3)]),
+                13 => p.doc.set_value(n, [None, Some("1"), Some("4")][rnd(3)]),
+                _ => set(c, "type", &["checkbox", "text"]),
+            }
+            let log: Vec<_> = p.doc.changes_since(mark).unwrap().to_vec();
+            mark = p.doc.journal_pos();
+            for ch in log {
+                match ch {
+                    rush_dom::Change::Attr { node, detail, .. } => {
+                        l.invalidate_change(&p, node, detail.as_deref())
+                    }
+                    rush_dom::Change::Subtree(n) => l.invalidate_subtree(&p, n),
+                    rush_dom::Change::Children(n) => l.invalidate_children(&p, n),
+                    rush_dom::Change::Full => l.invalidate_dom(),
+                }
+            }
+            l.frame(&p, step as f64, view, &Mono);
+            let want = rush_style::compute_styles(&p.doc, &p.sheets, &ctx(400.0, 300.0));
+            for x in p.doc.deep_nodes() {
+                let e = p.doc.element(x);
+                assert_eq!(l.styles().get(x), want.get(x), "passo {step}: {e:?}");
+            }
+        }
+    }
+
+    /// Uma `@property` animada muda quem a usa, em qualquer propriedade.
+    #[test]
+    fn registered_properties_animate() {
+        let mut p = page(
+            "<style>@property --a { syntax: '<angle>'; inherits: true; initial-value: 0deg }\
+             @property --n { syntax: '<integer>'; inherits: false; initial-value: 0 }\
+             @property --c { syntax: '<color>'; inherits: true; initial-value: black }\
+             @keyframes k { to { --a: 90deg; --n: 5 } } body { margin: 0 }\
+             #a { animation: k 1s linear; z-index: var(--n); --c: red; transition: --c 1s linear }\
+             #a.x { --c: blue } #b { height: 10px; rotate: var(--a); background: var(--c);\
+             z-index: var(--n) }</style><div id=a><div id=b></div></div>",
+        );
+        let (a, b) = (el(&p, "a"), el(&p, "b"));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        l.frame(&p, 500.0, view, &Mono);
+        let now = |l: &Live| {
+            let (a, b) = (l.styles().get(a).unwrap(), l.styles().get(b).unwrap());
+            (a.z_index, b.z_index, b.rotate.round(), b.background)
+        };
+        let red = rush_gfx::Color::rgb(255, 0, 0);
+        assert_eq!(now(&l), (Some(3), Some(0), 45.0, red));
+        assert!(l.next_frame(500.0, view).is_some());
+        p.doc.set_attr(a, "class", "x");
+        l.invalidate_attr(&p, a, "class");
+        l.frame(&p, 600.0, view, &Mono);
+        let names: Vec<_> = l
+            .effects()
+            .into_iter()
+            .map(|e| (e.transition, e.names))
+            .collect();
+        assert_eq!(
+            names,
+            [(true, vec!["--c".into()]), (false, vec!["k".into()])],
+            "a transição de `--c` tem os seus eventos"
+        );
+        l.frame(&p, 1100.0, view, &Mono);
+        let half = rush_gfx::Color::rgb(128, 0, 128);
+        assert_eq!(now(&l), (Some(0), Some(0), 0.0, half), "acabou a animação");
+        l.frame(&p, 1700.0, view, &Mono);
+        l.frame(&p, 1701.0, view, &Mono);
+        assert_eq!(now(&l).3, rush_gfx::Color::rgb(0, 0, 255));
+        assert!(l.next_frame(1701.0, view).is_none());
     }
 
     #[test]

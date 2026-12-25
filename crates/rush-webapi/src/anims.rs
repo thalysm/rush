@@ -12,8 +12,9 @@ use rush_css::Value as Css;
 use rush_dom::{NodeId, NodeMap};
 use rush_engine::live::{effects_of, AnimEvent, Effect, Interest, Live, Touched};
 use rush_js::{Runtime, Value};
-use rush_style::anim::{self, AnimationSpec, Direction, FillMode, Prop, Timing};
+use rush_style::anim::{self, AnimValue, AnimationSpec, Direction, FillMode, Prop, Timing};
 use rush_style::part;
+use rush_style::registered::{Animated, VarId};
 use rush_style::tracks::{Clock, Composite, Frame, Scripted, Tracks};
 use rush_style::ComputedStyle;
 
@@ -240,6 +241,7 @@ pub(crate) fn sync(s: &mut State, live: &mut Live, now: f64) {
         s.anims.tracks = live.tracks();
         s.anims.entered.clone_from(live.entered());
     }
+    custom(s);
     s.anims.check(&mut s.tasks);
     crate::geom::set_moves(s, live.moves(now));
 }
@@ -273,7 +275,29 @@ pub(crate) fn alone(s: &mut State) {
         t.trans.retain(|t| !t.finished(now));
         !t.is_empty()
     });
+    custom(s);
     s.anims.check(&mut s.tasks);
+}
+
+/// Põe em dia as propriedades personalizadas animadas: quem as usa só vê o
+/// valor pela cascata, na próxima leitura de estilos.
+fn custom(s: &mut State) {
+    let own = |p: Prop| matches!(p, Prop::Var(_));
+    let mut next = Animated::default();
+    for (&n, t) in s.anims.tracks.iter().filter(|(_, t)| t.props().any(own)) {
+        let Some(base) = s.styles().and_then(|x| x.get(n)) else {
+            continue;
+        };
+        let vals = t.sampled(base, s.anims.now, (0.0, 0.0)).into_iter();
+        let vals = vals.filter_map(|(p, v)| match (p, v) {
+            (Prop::Var(id), AnimValue::Tokens(Some(v))) => Some((id, v)),
+            _ => None,
+        });
+        next.insert(n, vals.collect());
+    }
+    if *s.animated_vars != next {
+        s.animated_vars = Arc::new(next);
+    }
 }
 
 /// Entrega um evento.
@@ -472,6 +496,9 @@ fn touch(s: &mut State, n: NodeId, before: &Tracks) {
     let mut props: Vec<Prop> = before.props().collect();
     props.extend(s.anims.tracks.get(&n).into_iter().flat_map(Tracks::props));
     crate::geom::tracks_changed(s, n, &props);
+    if props.iter().any(|p| matches!(p, Prop::Var(_))) {
+        custom(s);
+    }
 }
 
 // ------------------------------------------------------- `element.animate()`
@@ -532,14 +559,16 @@ fn resolve(s: &mut State, src: &Source) -> Vec<(Prop, Vec<Frame>)> {
             } else {
                 vals
             };
-            let got = anim::frame_values(
-                &s.doc,
-                target.id,
-                (&base, parent.as_deref()),
-                root_font,
-                &ctx,
-                (name, vals),
-            );
+            let got = if name.starts_with("--") {
+                let v = crate::resolved::typed(s, target, name, vals.to_vec());
+                let one = VarId::of(name).zip(v);
+                one.map(|(id, v)| (Prop::Var(id), AnimValue::Tokens(Some(v.into()))))
+                    .into_iter()
+                    .collect()
+            } else {
+                let styles = (&*base, parent.as_deref());
+                anim::frame_values(&s.doc, target.id, styles, root_font, &ctx, (name, vals))
+            };
             for (prop, value) in got {
                 let list = match out.iter().position(|(p, _)| *p == prop) {
                     Some(i) => &mut out[i].1,

@@ -245,7 +245,7 @@ pub fn effects_of(node: NodeId, tracks: &Tracks, out: &mut Vec<Effect>) {
             id: t.id,
             node,
             transition: true,
-            names: t.css_names().into_iter().map(Arc::from).collect(),
+            names: t.css_names(),
             clock: t.clock,
             delay: t.delay,
             duration: t.duration,

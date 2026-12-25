@@ -49,7 +49,7 @@ pub(crate) fn text(p: Prop, v: &AnimValue) -> Option<String> {
         },
         AnimValue::BgPos(p) => pair(place(p[0]), place(p[1]), true).to_string(),
         AnimValue::Rare(r) => rare(r)?,
-        AnimValue::Transform(_) | AnimValue::Colors(_) => return None,
+        AnimValue::Transform(_) | AnimValue::Colors(_) | AnimValue::Tokens(_) => return None,
     })
 }
 

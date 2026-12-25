@@ -881,6 +881,8 @@ pub(crate) struct State {
     pub canvas_dirty: bool,
     /// Um `<link rel="icon">` entrou ou mudou.
     pub icon_changed: bool,
+    /// Propriedades personalizadas com valor de animação: passam pela cascata.
+    pub animated_vars: std::sync::Arc<rush_style::registered::Animated>,
     /// Contextos WebGL (vazio até a página pedir um).
     pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
@@ -1106,6 +1108,7 @@ impl State {
             anim_boxes: false,
             moved_pending: false,
             geo_watch: false,
+            animated_vars: Default::default(),
             workers: HashMap::new(),
             next_worker: 0,
             dialogs: Default::default(),

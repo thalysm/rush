@@ -663,7 +663,7 @@
   // --------------------------------------------------------- matchMedia
   var mqls = [];
   function MediaQueryList(q) {
-    def(this, '_v', { media: q });
+    def(this, '_v', { media: N.mediaText(q) });
     def(this, '_m', N.matchMedia(q));
     mqls.push(this);
   }
@@ -2149,19 +2149,8 @@
   // travessias, Range, tabelas, DOMParser...; ver lib.rs)
 
   // ------------------------------------------------------ CSS e folhas
-  var cssProps = Object.create(null);
   G.CSS = {
-    supports: function (a, b) {
-      if (b === undefined) {
-        var m = /^\s*\(?\s*([-a-zA-Z]+)\s*:\s*(.+?)\s*\)?\s*$/.exec(String(a));
-        if (!m) return false;
-        a = m[1];
-      }
-      a = String(a).toLowerCase();
-      if (a.indexOf('--') === 0) return true;
-      if (!(a in cssProps)) cssProps[a] = a in D.documentElement.style || a.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); }) in D.documentElement.style;
-      return cssProps[a];
-    },
+    supports: function (a, b) { return b === undefined ? N.cssSupports(String(a)) : N.cssSupports(String(a), String(b)); },
     escape: function (s) {
       s = String(s);
       var out = '';
@@ -2175,7 +2164,18 @@
       }
       return out;
     },
-    registerProperty: function () {}
+    registerProperty: function (def) {
+      var fail = "Failed to execute 'registerProperty' on 'CSS': ";
+      if (Object(def) !== def) throw new TypeError(fail + "The provided value is not of type 'PropertyDefinition'.");
+      ['inherits', 'name'].forEach(function (k) {
+        if (def[k] === undefined) throw new TypeError(fail + "Failed to read the '" + k + "' property from 'PropertyDefinition': Required member is undefined.");
+      });
+      var name = String(def.name);
+      var bad = N.registerProperty(name, def.syntax === undefined ? '*' : String(def.syntax), !!def.inherits,
+        def.initialValue === undefined ? undefined : String(def.initialValue));
+      if (bad === 1) throw new DOMException(fail + 'The definition of ' + name + ' is not valid.', 'SyntaxError');
+      if (bad === 2) throw new DOMException(fail + 'The name provided has already been registered.', 'InvalidModificationError');
+    }
   };
   // @dom:cssom@ (cssom.js: folhas e regras; ver lib.rs)
 
@@ -2218,6 +2218,8 @@
   }
   function submitForm(form, submitter, checked) {
     var novalidate = form.hasAttribute('novalidate') || !!submitter && submitter.hasAttribute('formnovalidate');
+    // Quem tentou enviar já pode ver os erros (`:user-invalid`).
+    Array.from(form.elements).forEach(function (el) { N.setControl(el, 4, true); });
     if (!checked && !novalidate && !reportForm(form)) return;
     N.formSubmitting(form);
     trustedFlag = true;
@@ -2294,7 +2296,12 @@
   function preActivate(input) {
     if (input.localName !== 'input') return null;
     var type = (input.getAttribute('type') || '').toLowerCase();
-    if (type === 'checkbox') { var old = input.checked; input.checked = !old; return function (ok) { if (!ok) input.checked = old; else changed(input); }; }
+    if (type === 'checkbox') {
+      var old = input.checked, half = input.indeterminate;
+      input.checked = !old;
+      input.indeterminate = false;
+      return function (ok) { if (!ok) { input.checked = old; input.indeterminate = half; } else changed(input); };
+    }
     if (type === 'radio') {
       if (input.checked) return null;
       var prev = input.form ? Array.from(input.form.elements) : Array.from(D.querySelectorAll('input[type=radio]'));

@@ -913,24 +913,6 @@ fn commit(rt: &mut Runtime, id: NodeId, d: Draft) {
     }
 }
 
-/// O campo tem algo digitado que não forma um valor (`badInput`).
-pub(crate) fn bad_input(s: &State, id: NodeId) -> bool {
-    let Some(e) = s.doc.element(id) else {
-        return false;
-    };
-    let raw = e.value().unwrap_or("");
-    match shown::date_kind(e) {
-        Some(_) => raw.is_empty() && s.drafts.get(&id).is_some_and(Draft::any),
-        None => {
-            &*e.tag == "input"
-                && input_type(s, id) == "number"
-                && e.typed.is_some()
-                && !raw.is_empty()
-                && number::parse(raw).is_none()
-        }
-    }
-}
-
 // ------------------------------------------------------------------- valor
 
 /// O valor de um `<input>` como o JS e o envio do formulário o veem: o
@@ -1128,10 +1110,51 @@ pub(crate) fn js_open_picker(rt: &mut Runtime, _: Value, args: &[Value]) -> Resu
     Ok(Value::Undefined)
 }
 
-pub(crate) fn js_bad_input(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+/// `N.validity(el)`: os problemas do campo, um bit por membro de
+/// `ValidityState`, na ordem de `VALIDITY`.
+pub(crate) fn js_validity(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
     let id = dom::node_arg(rt, args, 0)?;
-    Ok(Value::Bool(with(|s| bad_input(s, id))))
+    let bits = with(|s| {
+        shown::set_drafts(s.drafts.clone());
+        rush_style::validity::problems(&s.doc, id)
+    });
+    Ok(Value::Number(bits.into()))
 }
+
+pub(crate) fn js_will_validate(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = dom::node_arg(rt, args, 0)?;
+    let yes = with(|s| rush_style::validity::will_validate(&s.doc, id));
+    Ok(Value::Bool(yes))
+}
+
+/// `N.hasControl(el, estado)` e `N.setControl(el, estado, ligado)`: ver
+/// `rush_dom::Control`.
+pub(crate) fn js_has_control(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = dom::node_arg(rt, args, 0)?;
+    let flag = control_flag(args);
+    Ok(Value::Bool(with(|s| s.doc.control(id).has(flag))))
+}
+
+pub(crate) fn js_set_control(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = dom::node_arg(rt, args, 0)?;
+    let flag = control_flag(args);
+    let on = matches!(args.get(2), Some(Value::Bool(true)));
+    with(|s| s.doc.set_control(id, flag, on));
+    Ok(Value::Undefined)
+}
+
+fn control_flag(args: &[Value]) -> u8 {
+    match args.get(1) {
+        Some(Value::Number(n)) => *n as u8,
+        _ => 0,
+    }
+}
+
+/// As conferências que os campos pedem ao motor de JS e à rede.
+pub(crate) const CHECKS: rush_style::validity::Checks = rush_style::validity::Checks {
+    pattern: rush_js::pattern_matches,
+    url: |s| crate::url::Url::parse(s).is_some(),
+};
 
 pub(crate) fn js_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
     let id = dom::node_arg(rt, args, 0)?;

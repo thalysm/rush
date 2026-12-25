@@ -279,3 +279,252 @@ fn propriedades_do_iframe_trocadas_pela_pagina() {
         ],
     );
 }
+
+#[test]
+fn conteineres_valem_na_mesma_leitura() {
+    check(
+        "<style>.c { container-type: inline-size; width: 400px } .d { container-type: inline-size; width: 50% }
+         .c p { width: 50cqi; height: 10px; color: red }
+         @container (max-width: 100px) { .d { width: 100% } #q { color: blue } }
+         @container (min-width: 300px) { .c p { color: lime } }</style>
+         <div class=c id=c><div class=d id=d><p id=p></div><p id=q></div><p id=fora>",
+        "",
+        &[
+            // Medido na primeira leitura, sem nenhum quadro antes.
+            ("getComputedStyle(q).color", "rgb(0, 255, 0)"),
+            ("p.offsetWidth + ' ' + q.offsetWidth", "100 200"),
+            ("c.style.width = '100px'; getComputedStyle(q).color", "rgb(0, 0, 255)"),
+            // Contêiner dentro de contêiner: dois níveis na mesma leitura.
+            ("d.offsetWidth + ' ' + p.offsetWidth", "100 50"),
+            ("getComputedStyle(p).color", "rgb(255, 0, 0)"),
+            ("getComputedStyle(c).containerType + getComputedStyle(fora).containerName", "inline-sizenone"),
+            ("c.style.containerType = 'normal'; getComputedStyle(q).color", "rgb(255, 0, 0)"),
+        ],
+    );
+}
+
+#[test]
+fn conteiner_que_e_item_de_flex_ou_de_grade() {
+    check(
+        "<style>.c { container-type: inline-size; width: 100px } i { width: 50cqi; display: block }</style>
+         <div style='display:grid'><span class=c><i id=a></i></span></div>
+         <div style='display:flex'><span class=c><i id=b></i></span></div>
+         <span class=c style='float:left'><i id=c></i></span>",
+        "",
+        &[("[a, b, c].map(x => x.offsetWidth).join()", "50,50,50")],
+    );
+}
+
+#[test]
+fn match_media_com_a_gramatica_inteira() {
+    check(
+        "<p>",
+        "const m = q => matchMedia(q).matches + '|' + matchMedia(q).media",
+        &[
+            ("m('(min-width:1px)')", "true|(min-width: 1px)"),
+            (
+                "m('(min-width:9999px) or (min-width:1px)')",
+                "true|(min-width: 9999px) or (min-width: 1px)",
+            ),
+            ("m('not all and (nada:1)')", "false|not all and (nada: 1)"),
+            ("m('(1px) and')", "false|not all"),
+            ("m('(scripting: enabled)')", "true|(scripting: enabled)"),
+            (
+                "m('(max-width: calc(1px + 1em * 1000))')",
+                "true|(max-width: calc(1px + 1em * 1000))",
+            ),
+            ("m('')", "true|"),
+        ],
+    );
+}
+
+#[test]
+fn valor_invalido_e_recusado() {
+    check(
+        "<!DOCTYPE html><style id=st>#a { color: red; color: nada; width: 10px; width: 12 }</style>
+         <div id=a style='top: 1px; top: x'></div>",
+        "var a = document.getElementById('a'), s = a.style;
+         function erro(f) { try { f(); return 'passou'; } catch (e) { return e.name; } }",
+        &[
+            ("getComputedStyle(a).color + getComputedStyle(a).width", "rgb(255, 0, 0)10px"),
+            ("s.top", "1px"),
+            ("s.width = '5px'; s.width = 'nada'; s.width = '7'; s.width", "5px"),
+            ("s.setProperty('width', '1px 2px'); s.setProperty('opa', '1'); s.cssText", "top: 1px; width: 5px;"),
+            ("s.setProperty('--x', 'qualquer (coisa)'); s.getPropertyValue('--x')", "qualquer (coisa)"),
+            ("s.cssText = 'left: 3px; left: x; -webkit-transform: none'; s.cssText", "left: 3px; transform: none;"),
+            ("s.left = ''; s.left", ""),
+            ("CSS.supports('display', 'grid') + ' ' + CSS.supports('display', 'nada')", "true false"),
+            ("CSS.supports('selector(:has(a))') + ' ' + CSS.supports('selector(:nada)')", "true false"),
+            ("CSS.supports('(display: grid) and (not (width: 3))')", "true"),
+            ("CSS.supports('--qualquer', 'x')", "true"),
+            ("erro(() => document.querySelector('a, :nada'))", "SyntaxError"),
+            ("erro(() => a.matches('::nada'))", "SyntaxError"),
+            ("erro(() => a.closest('> b'))", "SyntaxError"),
+            ("document.querySelector(':visited, ::before') === null", "true"),
+            ("st.sheet.insertRule('b { top: 0 }') + erro(() => st.sheet.insertRule('b:nada { top: 0 }'))", "0SyntaxError"),
+            ("st.sheet.cssRules[0].selectorText = 'c:nada'; st.sheet.cssRules[0].selectorText", "b"),
+            ("st.sheet.insertRule('@font-face { font-family: x; src: url(a.woff2) }'); st.sheet.cssRules[0].style.getPropertyValue('src')", "url(a.woff2)"),
+        ],
+    );
+}
+
+#[test]
+fn contas_em_qualquer_propriedade() {
+    let cases = [
+        ("z-index", "calc(-10)", "-10"),
+        ("z-index", "calc(10 * -1)", "-10"),
+        ("z-index", "var(--z)", "-3"),
+        ("z-index", "max(1, 3)", "3"),
+        ("order", "calc(2 + 1)", "3"),
+        ("opacity", "calc(1 / 2)", "0.5"),
+        ("opacity", "calc(25% * 2)", "0.5"),
+        ("flex-grow", "calc(1 + 1)", "2"),
+        ("flex-shrink", "calc(0 + 0)", "0"),
+        ("font-weight", "calc(500 + 200)", "700"),
+        ("column-count", "calc(1 + 1)", "2"),
+        ("grid-column-start", "calc(1 + 1)", "2"),
+        ("scale", "calc(1 + .5)", "1.5"),
+        ("animation-iteration-count", "calc(1 + 1)", "2"),
+        ("tab-size", "calc(2*2)", "4"),
+        ("width", "round(up, 101px, 25px)", "125px"),
+        ("width", "calc(100px * cos(60deg))", "50px"),
+        ("width", "mod(18px, 5px)", "3px"),
+        ("width", "rem(18px, -5px)", "3px"),
+        ("width", "calc(1px * sqrt(pow(3, 2) + pow(4, 2)))", "5px"),
+        ("width", "calc(1px * round(exp(log(8))))", "8px"),
+        ("margin-top", "calc(sign(-3px) * abs(-7px))", "-7px"),
+    ];
+    let expr = |(p, v, _): &(&str, &str, &str)| {
+        format!(
+            "(() => {{ const e = document.createElement('div'); \
+             e.style.cssText = '--z:calc(3 * -1);position:relative;{p}:{v}'; document.body.append(e); \
+             return getComputedStyle(e).getPropertyValue('{p}') }})()"
+        )
+    };
+    let exprs: Vec<String> = cases.iter().map(expr).collect();
+    let pairs: Vec<(&str, &str)> = exprs.iter().zip(&cases).map(|(e, c)| (&**e, c.2)).collect();
+    check("<!DOCTYPE html><body>", "", &pairs);
+}
+
+#[test]
+fn propriedades_registradas() {
+    check(
+        "<!DOCTYPE html><style>@property --l { syntax: '<length>'; inherits: true; initial-value: 7px }
+         @property --c { syntax: '<color>'; inherits: false; initial-value: red }
+         @property --i { syntax: '<integer>'; inherits: true; initial-value: 1 }
+         @property --livre { syntax: '*'; inherits: false }
+         #a { font-size: 20px; --l: 2em; --c: blue; --i: calc(5 / 2); --livre: x }
+         #b { font-size: 10px; width: var(--l); --i: azul }
+         #d { --l: azul; width: var(--l) }</style>
+         <div id=a><div id=b></div></div><div id=d></div>",
+        "const v = (e, k) => getComputedStyle(e).getPropertyValue(k);
+         const erro = d => { try { CSS.registerProperty(d); return 'ok' } catch (e) { return e.name } }",
+        &[
+            ("v(a, '--l')", "40px"),
+            ("v(b, '--l')", "40px"),
+            ("v(b, 'width')", "40px"),
+            ("v(d, 'width')", "7px"),
+            ("v(a, '--c')", "rgb(0, 0, 255)"),
+            ("v(b, '--c')", "rgb(255, 0, 0)"),
+            ("v(a, '--i') + v(b, '--i')", "33"),
+            ("v(a, '--livre') + '|' + v(b, '--livre')", "x|"),
+            ("erro({ name: '--n', syntax: '<length>', inherits: true })", "SyntaxError"),
+            ("erro({ name: '--n' })", "TypeError"),
+            ("d.style.setProperty('--n', '1em'); erro({ name: '--n', syntax: '<length>', inherits: true, initialValue: '1px' })", "ok"),
+            ("v(d, '--n') + v(a, '--n')", "16px1px"),
+            ("erro({ name: '--n', inherits: true })", "InvalidModificationError"),
+        ],
+    );
+}
+
+#[test]
+fn zoom_aumenta_a_caixa_e_nao_o_valor_lido() {
+    check(
+        "<!DOCTYPE html><style>html { font-size: 10px } body { margin: 0; line-height: 20px }
+         #a { zoom: 2; width: 50px; height: 10px; border: solid 1px; overflow: auto }
+         #b { zoom: 150%; width: 2rem; font-size: 1em; height: 2em; margin-left: calc(10% + 5px) }
+         #c { zoom: 0; width: 5px }</style>
+         <div id=a><div id=b></div><p style='height:50px'></p></div><div id=c></div>",
+        "const r = e => e.getBoundingClientRect(); const v = (e, k) => getComputedStyle(e)[k]",
+        &[
+            ("r(a).width + ',' + r(a).height", "104,24"),
+            ("r(b).width + ',' + r(b).height", "60,60"),
+            ("r(c).width", "5"),
+            (
+                "a.offsetWidth + ',' + a.clientHeight + ',' + b.offsetWidth",
+                "52,10,20",
+            ),
+            (
+                "v(a, 'width') + v(a, 'borderTopWidth') + v(a, 'lineHeight')",
+                "50px1px20px",
+            ),
+            (
+                "v(b, 'width') + v(b, 'fontSize') + v(b, 'height')",
+                "20px10px20px",
+            ),
+            ("a.scrollTop = 7, a.scrollTop", "7"),
+            ("v(a, 'zoom') + v(document.body, 'zoom')", "21"),
+        ],
+    );
+}
+
+#[test]
+fn rolagem_com_zoom_encaixa_e_respeita_as_margens() {
+    check(
+        "<!DOCTYPE html><style>body { margin: 0 } .c { zoom: 2; width: 50px; height: 50px; overflow: auto }
+         .c div { height: 100px } #s { scroll-snap-type: y mandatory } #s div { scroll-snap-align: start }
+         #m { scroll-padding-top: 5px } #d { scroll-margin-top: 10px }</style>
+         <div class=c id=s><div></div><div></div><div></div><div></div></div>
+         <div class=c id=m><div></div><div></div><div id=d></div><div></div></div>",
+        "",
+        &[
+            ("s.scrollTop = 80, s.scrollTop", "100"),
+            ("s.scrollBy(0, 10), s.scrollTop", "200"),
+            ("s.scrollTo({ top: 310 }), s.scrollTop", "300"),
+            ("s.scrollTo(0, 9999), s.scrollTop", "300"),
+            ("m.scrollTo(0, 30), m.scrollBy(0, 12), m.scrollTop", "42"),
+            ("d.scrollIntoView(), m.scrollTop", "185"),
+        ],
+    );
+}
+
+#[test]
+fn decoracao_do_texto_e_aceita_e_lida() {
+    check(
+        "<style>#a { zoom: 2; word-spacing: 3px; text-underline-offset: 4px;
+         text-decoration: underline wavy 2px; text-align-last: center }</style><p id=a>x</p>",
+        "const v = k => getComputedStyle(a)[k]; const ok = (p, x) => CSS.supports(p, x) + ''",
+        &[
+            ("v('wordSpacing') + v('textUnderlineOffset')", "3px4px"),
+            (
+                "v('textDecorationThickness') + v('textDecorationStyle')",
+                "2pxwavy",
+            ),
+            ("ok('text-decoration-style', 'wavy')", "true"),
+            ("ok('text-decoration', 'underline dotted red 2px')", "true"),
+            ("ok('text-decoration-thickness', 'from-font')", "true"),
+            (
+                "ok('text-underline-offset', '10%') + ok('word-spacing', '-1px')",
+                "truetrue",
+            ),
+            (
+                "ok('text-decoration-style', 'zigzag') + ok('word-spacing', 'auto')",
+                "falsefalse",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn propriedade_animada_vale_para_quem_a_usa() {
+    let (mut p, mut w) = page(
+        "<style>#a { --l: 5 } #b { z-index: var(--l) }</style><div id=a><div id=b></div></div>",
+    );
+    let read = "getComputedStyle(b).zIndex";
+    assert_eq!(eval(&mut w, &mut p, read), "5");
+    let start = "window.an = a.animate({ '--l': ['30', '30'] }, 1000); an.pause(); 0";
+    eval(&mut w, &mut p, start);
+    assert_eq!(eval(&mut w, &mut p, read), "30");
+    eval(&mut w, &mut p, "an.cancel(); 0");
+    assert_eq!(eval(&mut w, &mut p, read), "5");
+}

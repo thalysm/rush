@@ -516,4 +516,19 @@ pub fn carry(to: &mut ComputedStyle, from: &ComputedStyle, a: &ComputedStyle, b:
             anim::write(p, to, &anim::read(p, from));
         }
     }
+    // As personalizadas moram na lista de transições.
+    let vars = b.transition.as_deref().map_or(&[][..], |t| &t.vars);
+    for &(id, _) in vars {
+        let p = Prop::Var(id);
+        let (true, AnimValue::Tokens(Some(v))) =
+            (anim::read(p, a) != anim::read(p, b), anim::read(p, from))
+        else {
+            continue;
+        };
+        let list = to.transition.as_mut().map(Arc::make_mut);
+        let slot = list.and_then(|l| l.vars.iter_mut().find(|x| x.0 == id));
+        if let Some(slot) = slot {
+            slot.1 = v;
+        }
+    }
 }

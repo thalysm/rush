@@ -66,11 +66,16 @@ pub(crate) struct Cssom {
     pub adopted: rush_dom::NodeMap<Vec<NodeId>>,
     /// Elementos que fazem o papel de `rule.style` (ver `cssom.js`).
     pub rule_nodes: rush_dom::NodeSet,
+    /// Entre eles, os de `@font-face`, `@page`...: guardam descritores, que
+    /// não passam pela tabela de propriedades.
+    pub raw_nodes: rush_dom::NodeSet,
     /// Quantas vezes o texto de cada `<style>` mudou.
     pub revs: rush_dom::NodeMap<u32>,
     /// `<link>` e `<style>` de shadow roots a conferir em [`rebuild`]: o que
     /// trazem de arquivos (ver [`sync_linked`]).
     pub check: Vec<NodeId>,
+    /// `CSS.registerProperty()`: o nome e a regra `@property` equivalente.
+    pub registered: Vec<(Box<str>, String)>,
 }
 
 impl Cssom {
@@ -80,6 +85,7 @@ impl Cssom {
         self.disabled.remove(&id);
         self.adopted.remove(&id);
         self.rule_nodes.remove(&id);
+        self.raw_nodes.remove(&id);
         self.revs.remove(&id);
     }
 }
@@ -606,6 +612,11 @@ fn rebuild(s: &mut State) {
             want.push(SheetKey::Text(rules_text(s, n)));
         }
     }
+    if !s.cssom.registered.is_empty() {
+        // Por último: valem mais que as `@property` das folhas.
+        let rules: String = s.cssom.registered.iter().map(|r| &*r.1).collect();
+        want.push(SheetKey::Text(rules.into()));
+    }
     // As folhas que continuam só mudam de lugar; copiar folhas grandes a
     // cada `<style>` novo custaria caro.
     let mut have: HashMap<SheetKey, Vec<Stylesheet>> = HashMap::new();
@@ -634,6 +645,38 @@ fn rebuild(s: &mut State) {
             }
         }
     }
+}
+
+/// `N.registerProperty(nome, sintaxe, herda, valor inicial)`: 0 certo, 1
+/// definição inválida, 2 já registrada.
+pub(crate) fn js_register_property(
+    rt: &mut Runtime,
+    _: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let name = str_arg(rt, args, 0)?;
+    let syntax = str_arg(rt, args, 1)?;
+    let inherits = matches!(args.get(2), Some(Value::Bool(true)));
+    let initial = match args.get(3) {
+        Some(Value::String(_)) => Some(rush_css::parse_value(&str_arg(rt, args, 3)?)),
+        _ => None,
+    };
+    let Some(rule) = rush_css::PropertyRule::new(&name, &syntax, inherits, initial) else {
+        return Ok(Value::Number(1.0));
+    };
+    Ok(Value::Number(with(|s| {
+        if s.cssom.registered.iter().any(|r| *r.0 == *name) {
+            return 2.0;
+        }
+        let first = match &rule.initial {
+            Some(v) => format!(";initial-value:{}", rush_css::values_to_css(v)),
+            None => String::new(),
+        };
+        let text = format!("@property {name}{{syntax:\"{syntax}\";inherits:{inherits}{first}}}");
+        s.cssom.registered.push((name.into(), text));
+        s.sheets_dirty = true;
+        0.0
+    })))
 }
 
 fn make_sheet(s: &State, k: &SheetKey, base: &str) -> Stylesheet {
@@ -1007,6 +1050,13 @@ fn watch_style(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
+/// `N.rawStyle(el)`: o `style` de `el` guarda descritores, sem conferir.
+fn raw_style(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    with(|s| s.cssom.raw_nodes.insert(id));
+    Ok(Value::Undefined)
+}
+
 pub(crate) fn install(rt: &mut Runtime, n: Value) {
     for (name, f, len) in [
         ("sheetRules", sheet_rules as rush_js::NativeFn, 1),
@@ -1016,6 +1066,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("sheetDisable", sheet_disable, 2),
         ("adoptSheets", adopt_sheets, 2),
         ("watchStyle", watch_style, 1),
+        ("rawStyle", raw_style, 1),
     ] {
         rt.define_function(n, name, f, len);
     }

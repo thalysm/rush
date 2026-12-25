@@ -359,8 +359,8 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - `Intl`: en-US e pt-BR são do próprio motor; os outros idiomas e os fusos vêm
   do Windows (10 versão 1903 em diante). `Intl.Segmenter` ainda não existe.
 - Um `<dialog>` ou `popover` que fecha com transição de `display` some na hora
-  (falta a propriedade `overlay`); os eventos dela saem no tempo certo. Do
-  script, só `::before`, `::after` e `::backdrop` podem ser animados.
+  (falta a propriedade `overlay`); os eventos dela saem no tempo certo.
+  Dos pseudo-elementos, só `::before`, `::after` e `::backdrop` animam.
 - `<iframe>`: na impressão e no PDF saem vazios, e um quadro da mesma origem da
   página não dá acesso ao documento dele.
 - Sem extensões e sem sincronização de contas.

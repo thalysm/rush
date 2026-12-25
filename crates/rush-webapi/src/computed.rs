@@ -7,7 +7,7 @@
 //! `getComputedStyle` depois de mudar um elemento só recalcula o que a
 //! mudança alcança.
 
-use rush_css::PseudoElement;
+use rush_css::{property_names, PseudoElement};
 use rush_dom::NodeId;
 use rush_gfx::Color;
 use rush_js::{Runtime, Value};
@@ -20,7 +20,7 @@ use rush_style::{
 use crate::dom::{arg, js_str, str_arg, R};
 use crate::resolved::{self, Target as Style, Units};
 use crate::state::{with, State};
-use crate::style_decl::{self, PROPERTIES};
+use crate::style_decl;
 use crate::wrap::{node_of, TAG_COMPUTED};
 
 /// `getComputedStyle(el, pseudo)` (instalado como `N.computedStyle` e
@@ -129,7 +129,14 @@ pub(crate) fn color(c: Color) -> String {
     if c.a == 255 {
         format!("rgb({}, {}, {})", c.r, c.g, c.b)
     } else {
-        let a = (c.a as f32 / 255.0 * 100.0).round() / 100.0;
+        // Duas casas, ou três quando duas dariam outra cor (CSSOM § 6.7.2).
+        let round = |k: f32| (c.a as f32 / 255.0 * k).round() / k;
+        let two = round(100.0);
+        let a = if (two * 255.0).round() == c.a as f32 {
+            two
+        } else {
+            round(1000.0)
+        };
         format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(a))
     }
 }
@@ -395,6 +402,17 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
                 at(st.transform_origin[1], h)
             )
         }
+        "container-type" | "container-name" => {
+            let c = st.ext.as_ref().and_then(|e| e.container.as_ref());
+            let names = c.map_or(&[][..], |c| &c.names);
+            match c.map_or(0, |c| c.kind) {
+                _ if name == "container-name" && names.is_empty() => "none".into(),
+                _ if name == "container-name" => names.join(" "),
+                0 => "normal".into(),
+                1 => "inline-size".into(),
+                _ => "size".into(),
+            }
+        }
         "position" => match st.position {
             Position::Static => "static",
             Position::Relative => "relative",
@@ -562,6 +580,7 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
 /// Valor final de `name` para o elemento `id`.
 pub(crate) fn value(s: &mut State, id: NodeId, name: &str) -> String {
     ensure_styles(s);
+    crate::geom::settle_containers(s, id);
     value_of(s, Style { id, pseudo: None }, &style_decl::norm_name(name))
 }
 
@@ -602,18 +621,19 @@ fn needs_box(name: &str) -> bool {
 }
 
 /// Medidas e cor de que os comprimentos relativos dependem.
-fn units(s: &mut State, t: Style, name: &str) -> Units {
+pub(crate) fn units(s: &mut State, t: Style, name: &str) -> Units {
     let root = s.doc.document_element();
     let rem = root
-        .and_then(|r| Some(s.styles()?.get(r)?.font_size))
+        .and_then(|r| s.styles()?.get(r))
+        .map(|st| st.font_size / st.zoom())
         .unwrap_or(16.0);
-    let known = style_of(s, t).map(|st| (st.font_size, st.color));
+    let known = style_of(s, t).map(|st| (st.font_size / st.zoom(), st.color));
     let (em, color) = known.unwrap_or_else(|| {
         // Subárvore escondida: a fonte e a cor também vêm da cascata.
         let base = if matches!(name, "font-size" | "color") {
             s.styles()
                 .and_then(|x| x.get(t.id))
-                .map(|x| (x.font_size, x.color))
+                .map(|x| (x.font_size / x.zoom(), x.color))
         } else {
             let size = value_of(s, t, "font-size");
             let c = rush_css::parse_value(&value_of(s, t, "color"));
@@ -705,12 +725,13 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
     let id = t.id;
     let own = shown.iter().find(|(p, _)| p.css_names().contains(&name));
     let own = own.and_then(|(p, v)| crate::anim_text::text(*p, v));
+    let own = own.map(|v| unzoomed(v, st.zoom()));
     if t.pseudo.is_some() && needs_box(name) && name != "transform" {
         // O layout não diz onde ficou a caixa de um pseudo-elemento.
         return own.unwrap_or_else(|| resolved::longhand(s, t, name, &u));
     }
     if let Some(v) = modeled(s, id, &st, name) {
-        return v;
+        return unzoomed(v, st.zoom());
     }
     own.unwrap_or_else(|| resolved::longhand(s, t, name, &u))
 }
@@ -769,6 +790,28 @@ pub(crate) fn frame_text(
     resolved::longhand(s, t, name, &u)
 }
 
+/// As medidas do layout já têm o `zoom`; as que a página lê, não.
+fn unzoomed(v: String, zoom: f32) -> String {
+    if zoom == 1.0 {
+        return v;
+    }
+    let mut parts = v.split("px").peekable();
+    let mut out = String::with_capacity(v.len());
+    while let Some(p) = parts.next() {
+        if parts.peek().is_none() {
+            out += p;
+            break;
+        }
+        let digits = p.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-'));
+        out += digits;
+        match p[digits.len()..].parse::<f32>() {
+            Ok(n) => out += &px(n / zoom),
+            Err(_) => out += &p[digits.len()..],
+        }
+    }
+    out
+}
+
 /// `visible` num eixo só vira `auto` (e `clip`, `hidden`) quando o outro
 /// rola (CSS Overflow § 3).
 fn used_overflow(s: &mut State, t: Style, name: &str, u: &Units) -> String {
@@ -794,7 +837,7 @@ fn prop_get(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
         Value::Number(n) => n as usize,
         _ => return Ok(Value::Undefined),
     };
-    let name = PROPERTIES.get(i).copied().unwrap_or("");
+    let name = property_names().get(i).copied().unwrap_or("");
     Ok(js_str(rt, &read(id, name)))
 }
 
@@ -804,6 +847,7 @@ fn read(t: Option<Style>, name: &str) -> String {
     };
     with(|s| {
         ensure_styles(s);
+        crate::geom::settle_containers(s, t.id);
         value_of(s, t, &style_decl::norm_name(name))
     })
 }
@@ -819,13 +863,13 @@ fn ret_empty(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
 }
 
 fn length(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Number(PROPERTIES.len() as f64))
+    Ok(Value::Number(property_names().len() as f64))
 }
 
 fn item(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let i = crate::dom::num_arg(rt, args, 0)?;
     let name = if i >= 0.0 {
-        PROPERTIES.get(i as usize).copied().unwrap_or("")
+        property_names().get(i as usize).copied().unwrap_or("")
     } else {
         ""
     };
@@ -883,7 +927,7 @@ pub(crate) fn content_box(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 }
 
 pub(crate) fn install(rt: &mut Runtime, proto: Value) {
-    for (i, name) in PROPERTIES.iter().enumerate() {
+    for (i, name) in property_names().iter().enumerate() {
         let data = Value::Number(i as f64);
         let camel = style_decl::css_to_camel(name);
         rush_js::embed::define_accessor_data(rt, proto, &camel, prop_get, None, data);

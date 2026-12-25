@@ -10,6 +10,7 @@ pub mod anim;
 pub mod animatable;
 mod apply;
 mod computed;
+mod container;
 mod cursor;
 mod ext;
 pub mod fields;
@@ -23,9 +24,11 @@ pub mod matched;
 mod par;
 pub mod part;
 mod pseudo;
+pub mod registered;
 mod sheets;
 pub mod state;
 mod units;
+pub mod validity;
 
 use fx::FxMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -33,6 +36,11 @@ use std::sync::{Arc, OnceLock};
 
 pub use apply::LenCtx;
 pub use computed::*;
+pub use container::{
+    container_changes, containers, measure_containers, set_containers, uses_containers,
+    ContainerBox,
+};
+use container::{container_matches, container_size};
 pub use ext::*;
 pub use invalidation::{Invalidation, Present, Scope, Touch};
 pub use par::split_small_documents;
@@ -46,7 +54,7 @@ pub use units::{
 
 use rush_css::{
     parse_declarations, parse_stylesheet, AttrOp, AttrSelector, Combinator, Compound, Declaration,
-    MediaEnv, Pseudo, Selector, StyleRule, Stylesheet, Value, UNLAYERED,
+    MediaEnv, Pseudo, Selector, StyleRule, Stylesheet, Validity, Value, UNLAYERED,
 };
 use rush_dom::{Document, ElementData, NodeData, NodeId};
 
@@ -395,6 +403,8 @@ struct OwnedIndex {
     /// valem fora do shadow root da folha ([`Outside`]).
     host: Vec<IdxRef>,
     slotted: Vec<IdxRef>,
+    /// Regras de `::part()`: valem dentro do shadow root do host.
+    parts: Vec<IdxRef>,
 }
 
 impl OwnedIndex {
@@ -471,6 +481,10 @@ impl OwnedIndex {
                     self.slotted.push(r);
                     continue;
                 }
+                if subj.part.is_some() {
+                    self.parts.push(r);
+                    continue;
+                }
                 if subj.wants_host() {
                     self.host.push(r);
                     continue;
@@ -495,8 +509,8 @@ impl OwnedIndex {
     }
 }
 
-/// O seletor nunca contribui para a cascata: tem pseudo-classe desconhecida
-/// (`Pseudo::Never`, que nunca casa) ou estiliza um pseudo-elemento que
+/// O seletor nunca contribui para a cascata: tem pseudo-classe que aqui
+/// nunca casa (`Pseudo::Never`) ou estiliza um pseudo-elemento que
 /// [`Cascade::one`] não gera (`::-webkit-scrollbar`,
 /// `::-webkit-resizer`...). Esses seletores não têm classe nem tag no
 /// sujeito e caíam na lista universal, testada em todo elemento: no Tailwind
@@ -504,7 +518,8 @@ impl OwnedIndex {
 fn never_applies(sel: &Selector) -> bool {
     sel.compounds
         .iter()
-        .any(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Never)))
+        .chain(sel.subject().part.iter().map(|p| &p.state))
+        .any(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Never(_))))
         || !matches!(
             sel.pseudo_element(),
             None | Some(
@@ -523,6 +538,7 @@ fn never_applies(sel: &Selector) -> bool {
                     | PseudoElement::MeterBar
                     | PseudoElement::MeterValue
                     | PseudoElement::Slotted
+                    | PseudoElement::Part
                     | PseudoElement::Backdrop
             )
         )
@@ -625,8 +641,8 @@ thread_local! {
 }
 
 /// Roda `f` com `:host` valendo para `host`.
-pub(crate) fn with_host<T>(host: NodeId, f: impl FnOnce() -> T) -> T {
-    let old = HOST.with(|h| h.replace(Some(host)));
+pub(crate) fn with_host<T>(host: Option<NodeId>, f: impl FnOnce() -> T) -> T {
+    let old = HOST.with(|h| h.replace(host));
     let out = f();
     HOST.with(|h| h.set(old));
     out
@@ -712,29 +728,6 @@ fn scope_step(
     false
 }
 
-thread_local! {
-    /// Tamanhos dos contêineres de consulta (`container-type`) medidos no
-    /// último layout: elemento, largura, altura e nomes.
-    static CONTAINERS: std::cell::RefCell<Vec<ContainerBox>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Um contêiner de consulta medido pelo layout.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContainerBox {
-    pub node: NodeId,
-    /// Content box (px).
-    pub width: f32,
-    pub height: f32,
-    pub names: Vec<Box<str>>,
-}
-
-/// Informa os contêineres medidos (para as regras `@container` dos cálculos
-/// de estilo seguintes nesta thread). Sem medida, a condição é avaliada
-/// contra a janela.
-pub fn set_containers(list: Vec<ContainerBox>) {
-    CONTAINERS.with(|c| *c.borrow_mut() = list);
-}
-
 /// Tamanho mínimo de fonte (px) do navegador, como o "tamanho mínimo"
 /// das configurações de fontes do Chrome: tamanhos computados menores
 /// sobem para ele (0 fica 0). Bits de um `f32`; 0 = sem mínimo.
@@ -756,70 +749,8 @@ pub fn minimum_font_size() -> f32 {
     f32::from_bits(MIN_FONT_SIZE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Os contêineres informados por [`set_containers`].
-pub fn containers() -> Vec<ContainerBox> {
-    CONTAINERS.with(|c| c.borrow().clone())
-}
-
-/// Elementos com `container-type` (o motor mede as caixas deles).
-pub fn container_elements(doc: &Document, styles: &Styles) -> Vec<(NodeId, Vec<Box<str>>)> {
-    doc.descendants(NodeId::ROOT)
-        .filter_map(|n| {
-            let c = styles.get(n)?.ext.as_ref()?.container.as_ref()?;
-            (c.kind != 0 && doc.element(n).is_some()).then(|| (n, c.names.clone()))
-        })
-        .collect()
-}
-
-/// As folhas têm regras `@container`?
-pub fn uses_containers(sheets: &[Stylesheet]) -> bool {
-    sheets
-        .iter()
-        .any(|s| s.rules.iter().any(|r| r.container.is_some()))
-}
-
-/// Todas as condições de `@container` valem para `id`? O contêiner é o
-/// ancestral medido mais próximo (com o nome pedido); sem medida, a janela.
-fn container_matches(doc: &Document, id: NodeId, conds: &[rush_css::ContainerQuery]) -> bool {
-    CONTAINERS.with(|c| {
-        let list = c.borrow();
-        conds.iter().all(|q| {
-            let mut cur = doc.parent(id);
-            while let Some(p) = cur {
-                if let Some(b) = list.iter().find(|b| b.node == p) {
-                    if q.name.as_ref().map_or(true, |n| b.names.contains(n)) {
-                        return q.matches(b.width, b.height);
-                    }
-                }
-                cur = doc.parent(p);
-            }
-            let (w, h) = VIEWPORT.with(|v| v.get());
-            q.matches(w, h)
-        })
-    })
-}
-
-/// Content box do contêiner de consulta mais próximo de `id` (unidades
-/// `cq*`); `None` sem contêiner medido.
-fn container_size(doc: &Document, id: NodeId) -> Option<(f32, f32)> {
-    CONTAINERS.with(|c| {
-        let list = c.borrow();
-        if list.is_empty() {
-            return None;
-        }
-        let mut cur = doc.parent(id);
-        while let Some(p) = cur {
-            if let Some(b) = list.iter().find(|b| b.node == p) {
-                return Some((b.width, b.height));
-            }
-            cur = doc.parent(p);
-        }
-        None
-    })
-}
-
 thread_local! {
-    /// Janela do cálculo de estilos em curso (contêiner de reserva).
+    /// Janela do cálculo de estilos em curso (`vw`, `vh` numa consulta de contêiner).
     static VIEWPORT: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1280.0, 800.0)) };
 }
 
@@ -1290,8 +1221,18 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
             }
         }
         Pseudo::Scope => SCOPE_ROOT.with(|s| s.get()).map_or(true, |r| r == id),
-        Pseudo::Always => true,
-        Pseudo::Never => false,
+        Pseudo::Defined => doc.is_defined(id),
+        Pseudo::Valid(want) => validity::valid(doc, id) == Some(*want),
+        Pseudo::UserValid(want) => validity::user_valid(doc, id) == Some(*want),
+        Pseudo::Indeterminate => validity::indeterminate(doc, id, el),
+        Pseudo::Default => validity::default(doc, id, el),
+        Pseudo::Lang(ranges) => validity::lang(doc, id, ranges),
+        Pseudo::Dir(d) => match &**d {
+            "ltr" => !validity::rtl(doc, id),
+            "rtl" => validity::rtl(doc, id),
+            _ => false,
+        },
+        Pseudo::Never(_) => false,
     })
 }
 
@@ -1317,7 +1258,13 @@ pub(crate) fn static_match(doc: &Document, c: &Compound, id: NodeId) -> bool {
         Pseudo::Matches(l) | Pseudo::Where(l) => {
             l.iter().any(|s| static_match(doc, s.subject(), id))
         }
-        Pseudo::Never => false,
+        Pseudo::Valid(_) | Pseudo::UserValid(_) => {
+            matches!(
+                &*el.tag,
+                "form" | "fieldset" | "input" | "select" | "textarea" | "button"
+            ) || el.tag.contains('-')
+        }
+        Pseudo::Never(_) => false,
         _ => true,
     })
 }
@@ -1817,6 +1764,8 @@ pub struct StyleMemo {
     shadows: std::collections::HashMap<Vec<SheetText>, Arc<ShadowSheets>>,
     /// As folhas de cada shadow root; sai quando algo muda dentro dele.
     roots: FxMap<NodeId, Arc<ShadowSheets>>,
+    /// As regras de `::part()` das folhas do documento.
+    parts: Option<Arc<ShadowSheets>>,
 }
 
 /// Texto de uma folha de shadow root.
@@ -1877,16 +1826,121 @@ struct ShadowSheets {
     /// Compostos com `:hover` (e os argumentos de `::slotted()` com ele).
     hover: Vec<Compound>,
     slotted_hover: Vec<Compound>,
+    /// O que vem depois de `::part()`, quando tem `:hover`.
+    part_hover: Vec<Compound>,
 }
 
-/// Uma folha de shadow root que alcança um elemento de fora dele: o host ou,
-/// com `slot`, um nó que o slot recebeu.
+impl ShadowSheets {
+    fn new(doc: &Document, sheets: Vec<Stylesheet>, env: &MediaEnv) -> Arc<ShadowSheets> {
+        let owned = Arc::new(OwnedIndex::build(doc, &sheets, env));
+        let [hover, slotted_hover, part_hover] = anim::shadow_hover_compounds(&sheets);
+        Arc::new(ShadowSheets {
+            sheets,
+            owned,
+            hover,
+            slotted_hover,
+            part_hover,
+        })
+    }
+
+    /// As regras de `::part()` das folhas do documento, se há alguma.
+    fn parts(
+        doc: &Document,
+        author: &[Stylesheet],
+        owned: &OwnedIndex,
+        env: &MediaEnv,
+    ) -> Option<Arc<ShadowSheets>> {
+        if owned.parts.is_empty() || !doc.has_shadows() {
+            return None;
+        }
+        let picked = |(i, s): (usize, &Stylesheet)| {
+            let mut at: Vec<u32> = owned
+                .parts
+                .iter()
+                .filter(|r| r.sheet == i as u32)
+                .map(|r| r.rule)
+                .collect();
+            at.dedup();
+            Stylesheet {
+                rules: Arc::new(at.iter().map(|&k| s.rules[k as usize].clone()).collect()),
+                layers: s.layers.clone(),
+                user: s.user,
+                ..Stylesheet::default()
+            }
+        };
+        let sheets = author.iter().enumerate().map(picked).collect();
+        Some(ShadowSheets::new(doc, sheets, env))
+    }
+}
+
+/// Uma folha de outra árvore que alcança um elemento: a de um shadow root
+/// fala do host e do que os slots receberam, e a de fora fala das partes.
 struct Outside {
     sheets: Arc<ShadowSheets>,
-    host: NodeId,
-    slot: Option<NodeId>,
-    /// Quantos shadow roots para dentro (1 = o do próprio host).
-    depth: u8,
+    /// De quem é o shadow root da folha (`None`: ela é do documento).
+    host: Option<NodeId>,
+    reach: Reach,
+    /// Quantas árvores para dentro da do elemento a folha está (negativo:
+    /// para fora). A de fora vence.
+    depth: i8,
+}
+
+enum Reach {
+    /// `:host` no próprio elemento.
+    Host,
+    /// `::slotted()` no elemento que este slot recebeu.
+    Slot(NodeId),
+    /// `::part()`: o host que o elemento vê daquela árvore e os nomes com
+    /// que ele aparece nela.
+    Part(NodeId, Vec<Box<str>>),
+}
+
+impl Outside {
+    fn list(&self) -> &[IdxRef] {
+        let owned = &self.sheets.owned;
+        match self.reach {
+            Reach::Host => &owned.host,
+            Reach::Slot(_) => &owned.slotted,
+            Reach::Part(..) => &owned.parts,
+        }
+    }
+
+    fn origin(&self) -> u8 {
+        AUTHOR.saturating_add_signed(-self.depth)
+    }
+
+    /// A regra vale para `id`? O pseudo-elemento dele que ela estiliza, se
+    /// for o caso. Chamar com `:host` já apontado ([`with_host`]).
+    fn hit(&self, doc: &Document, r: &RuleRef, id: NodeId) -> Option<Option<PseudoElement>> {
+        let last = r.sel.subject();
+        let (subject, pseudo) = match &self.reach {
+            Reach::Host => (id, last.pseudo_element),
+            Reach::Slot(slot) => {
+                let ok = last.slotted.iter().any(|c| match_compound(doc, c, id));
+                (ok.then_some(*slot)?, None)
+            }
+            Reach::Part(host, names) => {
+                let p = last.part.as_ref()?;
+                let ok =
+                    p.names.iter().all(|n| names.contains(n)) && match_compound(doc, &p.state, id);
+                (ok.then_some(*host)?, p.state.pseudo_element)
+            }
+        };
+        in_scope(doc, r.rule, subject, || matches_host(doc, r.sel, subject)).then_some(pseudo)
+    }
+}
+
+/// Os nomes de `exportparts` com que o que se chama `names` dentro de um
+/// host aparece do lado de fora dele.
+fn exported(host: &ElementData, names: &[Box<str>]) -> Vec<Box<str>> {
+    let list = host.attr("exportparts").unwrap_or("");
+    list.split(',')
+        .filter_map(|p| {
+            let (from, to) = p.split_once(':').unwrap_or((p, p));
+            let from = from.trim();
+            names.iter().any(|n| **n == *from).then(|| to.trim().into())
+        })
+        .collect()
 }
 
 /// Regras e contexto de um cálculo de estilos.
@@ -1899,10 +1953,41 @@ struct Cascade<'a> {
     /// Propriedades registradas com `inherits: false` e o valor inicial
     /// delas (`initial` quando não há `initial-value`).
     non_inherited: Vec<(Box<str>, Vec<Value>)>,
+    registry: registered::Registry<'a>,
     /// Altura de linha da raiz (`rlh`), em px.
     root_lh: AtomicU32,
     /// As folhas são do shadow root deste host.
     host: Option<NodeId>,
+}
+
+fn media_env(ctx: &StyleContext) -> MediaEnv {
+    MediaEnv {
+        width: ctx.viewport_w,
+        height: ctx.viewport_h,
+        dark: ctx.dark,
+    }
+}
+
+/// O pseudo-elemento ganha caixa no elemento (`top`: ele está na camada de
+/// cima)?
+fn generated(pe: PseudoElement, top: bool) -> bool {
+    matches!(
+        pe,
+        PseudoElement::Before
+            | PseudoElement::After
+            | PseudoElement::FirstLetter
+            | PseudoElement::Marker
+            | PseudoElement::Placeholder
+            | PseudoElement::Selection
+            | PseudoElement::Scrollbar
+            | PseudoElement::SpinButton
+            | PseudoElement::PickerIndicator
+            | PseudoElement::FileSelectorButton
+            | PseudoElement::ProgressBar
+            | PseudoElement::ProgressValue
+            | PseudoElement::MeterBar
+            | PseudoElement::MeterValue
+    ) || (pe == PseudoElement::Backdrop && top)
 }
 
 /// Resultado da cascata de um elemento.
@@ -1925,11 +2010,7 @@ struct Inherit<'s> {
 
 impl<'a> Cascade<'a> {
     fn new(doc: &'a Document, author: &'a [Stylesheet], ctx: &StyleContext) -> Self {
-        let env = MediaEnv {
-            width: ctx.viewport_w,
-            height: ctx.viewport_h,
-            dark: ctx.dark,
-        };
+        let env = media_env(ctx);
         let owned = Arc::new(OwnedIndex::build(doc, author, &env));
         Self::with_index(doc, author, ctx, owned)
     }
@@ -1941,11 +2022,7 @@ impl<'a> Cascade<'a> {
         ctx: &StyleContext,
         owned: Arc<OwnedIndex>,
     ) -> Self {
-        let env = MediaEnv {
-            width: ctx.viewport_w,
-            height: ctx.viewport_h,
-            dark: ctx.dark,
-        };
+        let env = media_env(ctx);
         let keyframes = anim::KeyframeIndex::new(author, &env);
         VIEWPORT.with(|v| v.set((ctx.viewport_w, ctx.viewport_h)));
         let index = RuleIndex { owned, author };
@@ -1978,8 +2055,18 @@ impl<'a> Cascade<'a> {
             ctx: *ctx,
             empty_vars,
             non_inherited,
+            registry: registered::Registry::new(author.iter().flat_map(|s| &s.properties)),
             root_lh: AtomicU32::new((16.0f32 * 1.2).to_bits()),
             host: None,
+        }
+    }
+
+    /// Algum valor não herdado difere do inicial: os filhos voltam a ele.
+    fn mark_sticky(&self, scope: &mut Vars) {
+        let mut all = self.non_inherited.iter();
+        let sticky = all.any(|(n, init)| scope.get(n).is_some_and(|v| v != init));
+        if let Some(s) = Arc::get_mut(scope) {
+            s.sticky = sticky;
         }
     }
 
@@ -2012,11 +2099,11 @@ impl<'a> Cascade<'a> {
         // Declarações dos pseudo-elementos do elemento.
         let mut pseudo: Vec<(PseudoElement, Decl)> = Vec::new();
         // As de `@starting-style`, dele e dos pseudo-elementos.
-        let mut starting: Vec<(Option<PseudoElement>, Decl)> = Vec::new();
+        let mut starting: Vec<Starting> = Vec::new();
         let top = top_layer(el);
         for r in cands.iter() {
             if let Some(cq) = &r.rule.container {
-                if !container_matches(doc, id, cq) {
+                if !container_matches(doc, id, cq, from.vars) {
                     continue;
                 }
             }
@@ -2030,24 +2117,9 @@ impl<'a> Cascade<'a> {
                 continue;
             }
             if let Some(pe) = r.sel.pseudo_element() {
-                let wanted = matches!(
-                    pe,
-                    PseudoElement::Before
-                        | PseudoElement::After
-                        | PseudoElement::FirstLetter
-                        | PseudoElement::Marker
-                        | PseudoElement::Placeholder
-                        | PseudoElement::Selection
-                        | PseudoElement::Scrollbar
-                        | PseudoElement::SpinButton
-                        | PseudoElement::PickerIndicator
-                        | PseudoElement::FileSelectorButton
-                        | PseudoElement::ProgressBar
-                        | PseudoElement::ProgressValue
-                        | PseudoElement::MeterBar
-                        | PseudoElement::MeterValue
-                ) || (pe == PseudoElement::Backdrop && top.is_some());
-                if wanted && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id)) {
+                if generated(pe, top.is_some())
+                    && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id))
+                {
                     for d in &r.rule.declarations {
                         pseudo.push((pe, (r.origin, r.layer, r.sel.specificity, r.order, d)));
                     }
@@ -2064,39 +2136,25 @@ impl<'a> Cascade<'a> {
             }
         }
         for o in outside {
-            let owned = &o.sheets.owned;
             let ix = RuleIndex {
-                owned: owned.clone(),
+                owned: o.sheets.owned.clone(),
                 author: &o.sheets.sheets,
             };
-            HOST.with(|h| h.set(Some(o.host)));
-            let list = if o.slot.is_some() {
-                &owned.slotted
-            } else {
-                &owned.host
-            };
-            let subject = o.slot.unwrap_or(id);
-            for r in list.iter().filter_map(|r| ix.resolve(r)) {
-                let pe = r
-                    .sel
-                    .pseudo_element()
-                    .filter(|p| *p != PseudoElement::Slotted);
-                let hit = in_scope(doc, r.rule, subject, || matches_host(doc, r.sel, subject))
-                    && (o.slot.is_none()
-                        || r.sel
-                            .subject()
-                            .slotted
-                            .iter()
-                            .any(|c| match_compound(doc, c, id)))
-                    && r.rule
-                        .container
-                        .as_ref()
-                        .map_or(true, |cq| container_matches(doc, id, cq));
-                if !hit {
+            HOST.with(|h| h.set(o.host));
+            for r in o.list().iter().filter_map(|r| ix.resolve(r)) {
+                let Some(pe) = o.hit(doc, &r, id) else {
+                    continue;
+                };
+                let fits = r
+                    .rule
+                    .container
+                    .as_ref()
+                    .map_or(true, |cq| container_matches(doc, id, cq, from.vars));
+                if !fits || pe.is_some_and(|p| !generated(p, top.is_some())) {
                     continue;
                 }
                 for d in &r.rule.declarations {
-                    let decl = (AUTHOR - o.depth, r.layer, r.sel.specificity, r.order, d);
+                    let decl = (o.origin(), r.layer, r.sel.specificity, r.order, d);
                     if let Some(pe) = pe {
                         pseudo.push((pe, decl));
                         continue;
@@ -2139,8 +2197,10 @@ impl<'a> Cascade<'a> {
             .iter()
             .chain(&inline)
             .any(|d| d.name.starts_with("--"));
-        let same =
-            !local_vars && !parent_vars.sticky && from.raw.is_some_and(|pr| **pr == raw_vars);
+        let same = !local_vars
+            && !parent_vars.sticky
+            && from.raw.is_some_and(|pr| **pr == raw_vars)
+            && !matched.iter().any(|m| self.registry.varies(m.4));
         // Registradas sem herança que o pai mudou: voltam ao inicial aqui.
         let resets: Vec<Declaration> = if parent_vars.sticky && !same {
             self.non_inherited
@@ -2150,12 +2210,13 @@ impl<'a> Cascade<'a> {
                     name: n.clone(),
                     value: init.clone(),
                     important: false,
+                    quirk: false,
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let vars = if same {
+        let mut vars = if same {
             parent_vars.clone()
         } else {
             // Só as que mudam entram no escopo do elemento; sem nenhuma, o
@@ -2177,19 +2238,27 @@ impl<'a> Cascade<'a> {
                 parent_vars.clone()
             } else {
                 let mut scope = VarScope::child(parent_vars, &own);
-                if !self.non_inherited.is_empty() {
-                    let sticky = self
-                        .non_inherited
-                        .iter()
-                        .any(|(n, init)| scope.get(n).is_some_and(|v| v != init));
-                    if let Some(sc) = Arc::get_mut(&mut scope) {
-                        sc.sticky = sticky;
-                    }
-                }
+                self.registry.compute(&mut scope, parent_vars, &|scope| {
+                    let mut s = match from.style {
+                        Some(p) => ComputedStyle::inherit_from(p),
+                        None => ComputedStyle::initial(),
+                    };
+                    self.cascade_decls(&mut s, id, &matched, scope, from.root_font, from.style)
+                });
+                self.mark_sticky(&mut scope);
                 scope
             }
         };
-        let raw = if local_vars {
+        // As animações põem os valores delas por cima dos declarados.
+        let declared = vars.clone();
+        let shown = registered::overlay(id, &vars);
+        let animated = shown.is_some();
+        if let Some(mut scope) = shown {
+            self.registry.settle(&mut scope);
+            self.mark_sticky(&mut scope);
+            vars = scope;
+        }
+        let raw = if local_vars || animated {
             None
         } else if same {
             from.raw.cloned()
@@ -2204,7 +2273,7 @@ impl<'a> Cascade<'a> {
         };
         let c = self.cascade_decls(&mut s, id, &matched, &vars, from.root_font, parent_style);
         if parent_style.is_none() {
-            self.set_root_lh(s.line_height_px());
+            self.set_root_lh(s.line_height_px() / s.zoom());
         }
         if (s.overflow_scroll[0] || s.overflow_scroll[1])
             && pseudo.iter().any(|(p, _)| *p == PseudoElement::Scrollbar)
@@ -2253,7 +2322,7 @@ impl<'a> Cascade<'a> {
             };
         }
         s.finalize();
-        self.bind_keyframes(&mut s, &vars, &c, parent_style);
+        self.bind_motion(&mut s, &declared, &c, parent_style);
         One {
             style: s,
             vars,
@@ -2261,25 +2330,36 @@ impl<'a> Cascade<'a> {
         }
     }
 
-    /// Liga as animações de `s` aos quadros das `@keyframes`.
-    fn bind_keyframes(
+    /// Liga as animações de `s` aos quadros das `@keyframes`, e as transições
+    /// aos valores das propriedades registradas que elas citam.
+    fn bind_motion(
         &self,
         s: &mut ComputedStyle,
         vars: &Vars,
         c: &LenCtx,
         parent_style: Option<&ComputedStyle>,
     ) {
+        if let Some(t) = &s.transition {
+            s.transition =
+                Some(t.bind(&|n| self.registry.is_typed(n).then(|| vars.get(n).cloned())?));
+        }
         if s.animation.is_none() {
             return;
         }
         let resolve = |v: &[Value]| {
             if has_var(v) {
-                substitute(v, vars, 0)
+                let mut v = substitute(v, vars, 0)?;
+                rush_css::math::fold(&mut v);
+                Some(v)
             } else {
                 Some(v.to_vec())
             }
         };
-        self.keyframes.bind(s, &resolve, c, parent_style);
+        let custom = |n: &str, v: Option<&[Value]>| match v {
+            Some(v) => self.registry.keyframe(n, v, vars, c),
+            None => vars.get(n).cloned(),
+        };
+        self.keyframes.bind(s, &resolve, &custom, c, parent_style);
     }
 
     /// Aplica as declarações já ordenadas pela cascata: primeiro o tamanho
@@ -2295,27 +2375,35 @@ impl<'a> Cascade<'a> {
         root_font: f32,
         parent_style: Option<&ComputedStyle>,
     ) -> LenCtx {
+        if let Some(z) = own_zoom(matched, vars) {
+            s.zoom_by(z);
+        }
         let mut c = LenCtx::new(
             s.font_size,
-            root_font,
+            root_font * s.zoom(),
             self.ctx.viewport_w,
             self.ctx.viewport_h,
         );
+        c.zoom = s.zoom();
         c.quirks = self.doc.quirks;
         c.dark = self.ctx.dark;
         if parent_style.is_none() && self.meta_dark() {
             s.inh_mut().dark = true;
         }
-        c.rlh = self.root_lh();
+        c.rlh = self.root_lh() * c.zoom;
         c.lh = s.line_height_px();
         c.font = Some(s.font());
-        if let Some(cq) = container_size(self.doc, id) {
-            c.cq = cq;
-        }
+        c.cq = container_size(self.doc, id, c.cq);
         // `all` cobre tudo o que veio antes dele; o que vem depois vale. Fica
         // para trás só `direction` e, com `revert`, a folha do navegador.
-        let kept;
+        let strict;
         let mut matched = matched;
+        if !c.quirks && matched.iter().any(|m| m.4.quirk) {
+            let ok = matched.iter().copied().filter(|m| !m.4.quirk);
+            strict = ok.collect::<Vec<Decl>>();
+            matched = &strict;
+        }
+        let kept;
         if let Some(i) = matched.iter().rposition(|m| &*m.4.name == "all") {
             let (all, before) = (matched[i], &matched[..i]);
             let how = match &all.4.value[..] {
@@ -2341,6 +2429,8 @@ impl<'a> Cascade<'a> {
                 .collect::<Vec<Decl>>();
             matched = &kept;
         }
+        // Até a cor ser lida, `currentcolor` é a que veio do pai.
+        rush_css::set_current(s.color);
         for pass in 0..3 {
             for (at, (origin, layer, _, _, d)) in matched.iter().enumerate() {
                 // `font` define o tamanho na primeira volta e o peso, a
@@ -2361,8 +2451,14 @@ impl<'a> Cascade<'a> {
                 }
                 let resolved;
                 let vals: &[Value] = if has_var(&d.value) {
-                    match substitute(&d.value, vars, 0) {
-                        Some(v) => {
+                    let ok = |v: &Vec<Value>| match rush_css::validity(&d.name, v) {
+                        Validity::Valid => true,
+                        Validity::Quirk => c.quirks,
+                        Validity::Invalid => false,
+                    };
+                    match substitute(&d.value, vars, 0).filter(ok) {
+                        Some(mut v) => {
+                            rush_css::math::fold(&mut v);
                             resolved = v;
                             &resolved
                         }
@@ -2401,6 +2497,7 @@ impl<'a> Cascade<'a> {
                     s.font_size = min;
                 }
                 rush_css::set_dark(s.inh().dark);
+                rush_css::set_current(s.color);
                 c.font_size = s.font_size;
                 c.font = Some(s.font());
                 c.lh = s.line_height_px();
@@ -2468,7 +2565,7 @@ impl<'a> Cascade<'a> {
         el: &ElementData,
         id: NodeId,
         host: &ComputedStyle,
-        (mut decls, starting): (Vec<(PseudoElement, Decl)>, &[(Option<PseudoElement>, Decl)]),
+        (mut decls, starting): (Vec<(PseudoElement, Decl)>, &[Starting]),
         vars: &Vars,
         root_font: f32,
     ) -> Option<Arc<Pseudos>> {
@@ -2529,6 +2626,19 @@ impl<'a> Cascade<'a> {
             } else {
                 VarScope::child(vars, &own)
             };
+            // Os valores animados por cima, como no elemento.
+            let declared = scope.clone();
+            let which = match pe {
+                PseudoElement::Before => Some(part::BEFORE),
+                PseudoElement::After => Some(part::AFTER),
+                PseudoElement::Backdrop => Some(part::BACKDROP),
+                _ => None,
+            };
+            let shown = which.and_then(|w| registered::overlay(part::of(id, w), &scope));
+            let scope = shown.map_or(scope, |mut shown| {
+                self.registry.settle(&mut shown);
+                shown
+            });
             let mut ps = ComputedStyle::inherit_from(host);
             let units = self.cascade_decls(&mut ps, id, &list, &scope, root_font, Some(host));
             if ps.transition.is_some() && starting.iter().any(|(p, _)| *p == Some(pe)) {
@@ -2552,7 +2662,7 @@ impl<'a> Cascade<'a> {
                 ps.ext_mut().top = host.ext().top.map(|t| t - 1);
             }
             ps.finalize();
-            self.bind_keyframes(&mut ps, &scope, &units, Some(host));
+            self.bind_motion(&mut ps, &declared, &units, Some(host));
             let keep = match pe {
                 PseudoElement::Before | PseudoElement::After => {
                     ps.display != Display::None && ps.ext().content.is_some()
@@ -2639,6 +2749,23 @@ fn svg_attributes(el: &ElementData) -> Vec<Declaration> {
 /// Uma declaração casada: (origem, camada, especificidade, ordem, declaração).
 type Decl<'a> = (u8, u32, u32, u32, &'a Declaration);
 
+/// O `zoom` declarado para o próprio elemento, se muda alguma coisa.
+fn own_zoom(matched: &[Decl], vars: &Vars) -> Option<f32> {
+    let d = matched.iter().rfind(|m| &*m.4.name == "zoom")?.4;
+    let mut v = substitute(&d.value, vars, 0)?;
+    rush_css::math::fold(&mut v);
+    let z = match v[..] {
+        [Value::Number(n)] => n,
+        [Value::Percent(p)] => p / 100.0,
+        _ => return None,
+    };
+    // Zero vale 1 (CSS Viewport § zoom).
+    (z > 0.0 && z != 1.0).then_some(z)
+}
+
+/// Uma de `@starting-style`: do elemento ou de um pseudo-elemento dele.
+type Starting<'a> = (Option<PseudoElement>, Decl<'a>);
+
 /// Cascata: !important inverte a precedência de origem e de camada.
 fn sort_cascade(matched: &mut [Decl]) {
     matched.sort_by_key(|&(o, layer, s, ord, d)| {
@@ -2696,6 +2823,7 @@ pub fn compute_styles_memo(
     };
     let mut memo = StyleMemo {
         index: Some(cascade.index.owned.clone()),
+        parts: ShadowSheets::parts(doc, author, &cascade.index.owned, &media_env(ctx)),
         ..StyleMemo::default()
     };
     let plan = par::Plan::new(doc);
@@ -2751,11 +2879,7 @@ fn shadow_sheets(
     let out = match memo.shadows.get(&texts) {
         Some(s) => s.clone(),
         None => {
-            let env = MediaEnv {
-                width: ctx.viewport_w,
-                height: ctx.viewport_h,
-                dark: ctx.dark,
-            };
+            let env = media_env(ctx);
             let key = (
                 texts,
                 (
@@ -2774,14 +2898,7 @@ fn shadow_sheets(
                     .iter()
                     .map(|t| rush_css::parse_stylesheet(t.css()))
                     .collect();
-                let owned = Arc::new(OwnedIndex::build(doc, &sheets, &env));
-                let (hover, slotted_hover) = anim::shadow_hover_compounds(&sheets);
-                let s = Arc::new(ShadowSheets {
-                    sheets,
-                    owned,
-                    hover,
-                    slotted_hover,
-                });
+                let s = ShadowSheets::new(doc, sheets, &env);
                 SHADOW_PARSED.with(|p| {
                     let mut p = p.borrow_mut();
                     if p.len() >= 256 {
@@ -2808,12 +2925,16 @@ fn outside_of(
     memo: &mut StyleMemo,
     id: NodeId,
 ) -> Vec<Outside> {
-    outside_with(doc, id, |host| shadow_sheets(doc, ctx, memo, host))
+    let parts = memo.parts.clone();
+    outside_with(doc, id, parts.as_ref(), |host| {
+        shadow_sheets(doc, ctx, memo, host)
+    })
 }
 
 fn outside_with(
     doc: &Document,
     id: NodeId,
+    parts: Option<&Arc<ShadowSheets>>,
     mut sheets_of: impl FnMut(NodeId) -> Option<Arc<ShadowSheets>>,
 ) -> Vec<Outside> {
     let mut out = Vec::new();
@@ -2823,8 +2944,8 @@ fn outside_with(
     if let Some(sheets) = sheets_of(id) {
         out.push(Outside {
             sheets,
-            host: id,
-            slot: None,
+            host: Some(id),
+            reach: Reach::Host,
             depth: 1,
         });
     }
@@ -2837,12 +2958,39 @@ fn outside_with(
         if let Some(sheets) = sheets_of(host) {
             out.push(Outside {
                 sheets,
-                host,
-                slot: Some(slot),
+                host: Some(host),
+                reach: Reach::Slot(slot),
                 depth,
             });
         }
         cur = slot;
+    }
+    // As partes: de cada árvore em volta, com os nomes que o host repassa.
+    let el = doc.element(id);
+    let part = el.and_then(|e| e.attr("part")).unwrap_or("");
+    let mut names: Vec<Box<str>> = part.split_ascii_whitespace().map(Into::into).collect();
+    let mut tree = doc.root_of(id);
+    for depth in 1..=16 {
+        let Some(host) = doc.shadow_host(tree).filter(|_| !names.is_empty()) else {
+            break;
+        };
+        tree = doc.root_of(host);
+        let around = doc.shadow_host(tree);
+        let sheets = match around {
+            Some(h) => sheets_of(h),
+            None => parts.cloned(),
+        };
+        if let Some(sheets) = sheets.filter(|s| !s.owned.parts.is_empty()) {
+            out.push(Outside {
+                sheets,
+                host: around,
+                reach: Reach::Part(host, names.clone()),
+                depth: -depth,
+            });
+        }
+        names = doc
+            .element(host)
+            .map_or_else(Vec::new, |e| exported(e, &names));
     }
     out
 }
@@ -2855,8 +3003,9 @@ pub struct ShadowRule<'a> {
     pub layer: u32,
     pub order: u32,
     /// 0: a folha é da árvore do elemento; `n`: de um shadow root `n` níveis
-    /// para dentro (`:host`, `::slotted()`), que perde para a de fora.
-    pub depth: u8,
+    /// para dentro (`:host`, `::slotted()`), que perde para a de fora; `-n`:
+    /// de uma árvore `n` níveis para fora (`::part()`).
+    pub depth: i8,
 }
 
 /// Passa a `f` as regras das folhas de shadow roots que valem para `id` (ou
@@ -2880,7 +3029,7 @@ pub fn shadow_rules(
         if let Some(sh) = sheets_of(host) {
             let cascade = Cascade::with_index(doc, &sh.sheets, ctx, sh.owned.clone());
             let mut cands = Vec::new();
-            with_host(host, || {
+            with_host(Some(host), || {
                 let any = Bloom([u64::MAX; 8]);
                 cascade.index.candidates(el, false, &any, &mut cands);
                 for r in &cands {
@@ -2900,30 +3049,14 @@ pub fn shadow_rules(
             });
         }
     }
-    for o in outside_with(doc, id, sheets_of) {
-        let owned = &o.sheets.owned;
+    for o in outside_with(doc, id, memo.parts.as_ref(), sheets_of) {
         let ix = RuleIndex {
-            owned: owned.clone(),
+            owned: o.sheets.owned.clone(),
             author: &o.sheets.sheets,
         };
-        let list = if o.slot.is_some() {
-            &owned.slotted
-        } else {
-            &owned.host
-        };
-        let subject = o.slot.unwrap_or(id);
         with_host(o.host, || {
-            for r in list.iter().filter_map(|r| ix.resolve(r)) {
-                let pe = r.sel.pseudo_element();
-                let hit = pe.filter(|p| *p != PseudoElement::Slotted) == pseudo
-                    && in_scope(doc, r.rule, subject, || matches_host(doc, r.sel, subject))
-                    && (o.slot.is_none()
-                        || r.sel
-                            .subject()
-                            .slotted
-                            .iter()
-                            .any(|c| match_compound(doc, c, id)));
-                if hit {
+            for r in o.list().iter().filter_map(|r| ix.resolve(r)) {
+                if o.hit(doc, &r, id) == Some(pseudo) {
                     f(ShadowRule {
                         rule: r.rule,
                         specificity: r.sel.specificity,
@@ -3000,8 +3133,9 @@ impl Tree<'_> {
             };
             let one = cascade.one(id, el, from, anc_bloom, &mut cands, &outside);
             if from_id.is_none() {
-                self.root_font = one.style.font_size;
-                self.root_lh = one.style.line_height_px();
+                let zoom = one.style.zoom();
+                self.root_font = one.style.font_size / zoom;
+                self.root_lh = one.style.line_height_px() / zoom;
             }
             if one.vars.is_empty() {
                 self.memo.vars.remove(&id);
@@ -3093,11 +3227,7 @@ pub fn restyle(
     // Mudou estilo, variáveis ou declarações de variáveis: os filhos são
     // recalculados.
     let mut dirty = vec![false; n];
-    let env = MediaEnv {
-        width: ctx.viewport_w,
-        height: ctx.viewport_h,
-        dark: ctx.dark,
-    };
+    let env = media_env(ctx);
     let key = IndexKey::of(doc, author, &env);
     let owned = match memo.index.as_ref().filter(|ix| ix.key == key) {
         Some(ix) => ix.clone(),
@@ -3110,18 +3240,23 @@ pub fn restyle(
                 );
             }
             memo.index = Some(ix.clone());
+            memo.parts = None;
             ix
         }
     };
+    if memo.parts.is_none() {
+        // O primeiro shadow root pode ter chegado agora.
+        memo.parts = ShadowSheets::parts(doc, author, &owned, &env);
+    }
     let cascade = Cascade::with_index(doc, author, ctx, owned);
     let root = doc
         .children(NodeId::ROOT)
         .find(|&c| doc.element(c).is_some());
     let root_font = root
         .and_then(|r| styles.get(r))
-        .map_or(16.0, |s| s.font_size);
+        .map_or(16.0, |s| s.font_size / s.zoom());
     if let Some(rs) = root.and_then(|r| styles.get(r)) {
-        cascade.set_root_lh(rs.line_height_px());
+        cascade.set_root_lh(rs.line_height_px() / rs.zoom());
     }
     let root_lh = cascade.root_lh();
     // Hosts com alguma mudança dentro do shadow root (em qualquer nível).
@@ -3913,6 +4048,36 @@ mod tests {
     }
 
     #[test]
+    fn math_everywhere() {
+        let (doc, st) = styles_for(
+            "<div id=a></div><div id=b></div>",
+            "div { --n: 3; --l: 4 }
+             #a { z-index: calc(10 * -1); order: calc(2 + 1); opacity: calc(1 / 2); flex-grow: calc(-1);
+                  font-weight: calc(500 + 9000); line-height: calc(1.5 * 1); scale: calc(1 + .5);
+                  width: round(up, 101px, 25px); height: calc(10px * pow(2, 3)); margin: hypot(3px, 4px);
+                  padding: calc(sin(30deg) * 10px); aspect-ratio: calc(16 / 9); top: mod(18px, 5px);
+                  left: abs(-2em); right: calc(sign(-3px) * 7px); min-width: 50svw; max-height: 50dvh }
+             #b { z-index: calc(var(--n) * -1); width: max(100% - 10px, round(33.4%, 5px));
+                  transform: rotate(calc(var(--l) * 45deg)); order: max(1, var(--n));
+                  grid-row: calc(1 + 1) / span calc(1 + 2); font-size: calc(1em + 4px) }",
+        );
+        let a = st.get(by_id(&doc, "a")).unwrap();
+        assert_eq!((a.z_index, a.order, a.opacity), (Some(-10), 3, 0.5));
+        assert_eq!((a.flex_grow, a.font_weight), (0.0, 1000));
+        assert_eq!(a.line_height, LineHeight::Factor(1.5));
+        assert_eq!((a.width, a.height), (Len::Px(125.0), Len::Px(80.0)));
+        assert_eq!(a.margin[TOP], Len::Px(5.0));
+        assert!((a.padding[TOP].resolve(0.0).unwrap() - 5.0).abs() < 1e-3);
+        assert_eq!(a.min_width, Len::Px(CTX.viewport_w / 2.0));
+        assert_eq!(a.max_height, Len::Px(CTX.viewport_h / 2.0));
+        let b = st.get(by_id(&doc, "b")).unwrap();
+        assert_eq!((b.z_index, b.order), (Some(-3), 3));
+        assert_eq!(b.width.resolve(200.0), Some(190.0));
+        assert_eq!(b.width.resolve(10.0), Some(5.0), "33,4% de 10px, de 5 em 5");
+        assert_eq!(b.font_size, 20.0);
+    }
+
+    #[test]
     fn env_safe_area_is_zero() {
         let (doc, st) = styles_for(
             r#"<p id=a>t</p><p id=b>u</p>"#,
@@ -4494,35 +4659,17 @@ mod tests {
     }
 
     #[test]
-    fn supports_and_container_queries() {
+    fn supports_rules() {
         let css = "@supports (color: color-mix(in lab, red, red)) { #a { color: red } }
              @supports ((-webkit-hyphens: none)) or (-moz-orient: inline) { #a { width: 1px } }
              @supports not (margin-trim: inline) { #a { height: 2px } }
-             @supports selector(:has(a)) { #a { font-size: 30px } }
-             .box { container-type: inline-size; container-name: card }
-             @container card (min-width: 400px) { #b { color: blue } }
-             @container (width < 400px) { #b { font-size: 10px } }";
-        let (doc, st) = styles_for(r#"<p id=a>x</p><div class=box><p id=b>y</p></div>"#, css);
+             @supports selector(:has(a)) { #a { font-size: 30px } }";
+        let (doc, st) = styles_for(r#"<p id=a>x</p>"#, css);
         let a = st.get(by_id(&doc, "a")).unwrap();
         assert_eq!(a.color, Color::rgb(255, 0, 0));
         assert_eq!(a.width, Len::Auto, "propriedades de outros motores: falso");
         assert_eq!(a.height, Len::Px(2.0));
         assert_eq!(a.font_size, 30.0);
-        // Sem medida: a janela (1000px) é o contêiner.
-        let b = by_id(&doc, "b");
-        assert_eq!(st.get(b).unwrap().color, Color::rgb(0, 0, 255));
-        let boxes = container_elements(&doc, &st);
-        assert_eq!(boxes.len(), 1);
-        set_containers(vec![ContainerBox {
-            node: boxes[0].0,
-            width: 300.0,
-            height: 50.0,
-            names: boxes[0].1.clone(),
-        }]);
-        let st = compute_styles(&doc, &[parse_stylesheet(css)], &CTX);
-        set_containers(Vec::new());
-        assert_ne!(st.get(b).unwrap().color, Color::rgb(0, 0, 255));
-        assert_eq!(st.get(b).unwrap().font_size, 10.0);
     }
 
     #[test]
@@ -4588,17 +4735,6 @@ mod tests {
         // `cq*` sem contêiner medido: a janela.
         let b = by_id(&doc, "b");
         assert_eq!(st.get(b).unwrap().width, Len::Px(500.0));
-        let boxes = container_elements(&doc, &st);
-        set_containers(vec![ContainerBox {
-            node: boxes[0].0,
-            width: 300.0,
-            height: 50.0,
-            names: Vec::new(),
-        }]);
-        let st = compute_styles(&doc, &[parse_stylesheet(css)], &CTX);
-        set_containers(Vec::new());
-        assert_eq!(st.get(b).unwrap().width, Len::Px(150.0));
-        assert_eq!(st.get(b).unwrap().height, Len::Px(5.0));
     }
 
     #[test]
@@ -4679,6 +4815,44 @@ mod tests {
         let css = "p{--ok:#0f0;--md:var(--nada);--lg:var(--nada);\
                    color:var(--lg,var(--md,var(--ok)))}";
         assert_eq!(color_of("<p id=a>x</p>", css, "a"), Color::rgb(0, 255, 0));
+    }
+
+    #[test]
+    fn the_browser_sheet_passes_its_own_table() {
+        let css = include_str!("ua.css");
+        let mut bare = String::new();
+        for (i, part) in css.split("/*").enumerate() {
+            bare.push_str(match i {
+                0 => part,
+                _ => part.split_once("*/").map_or("", |p| p.1),
+            });
+        }
+        let mut seen = 0;
+        for block in bare.split('{').skip(1) {
+            let body = block.split('}').next().unwrap_or("");
+            for (name, value) in body.split(';').filter_map(|d| d.split_once(':')) {
+                let value = value.replace("!important", "");
+                assert!(
+                    rush_css::accepts(name.trim(), &value, false),
+                    "{name}: {value}"
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 200, "{seen}");
+    }
+
+    #[test]
+    fn invalid_after_var_means_unset() {
+        let (doc, st) = styles_for(
+            "<!DOCTYPE html><div id=p><p id=a>x</p></div>",
+            "#p { color: lime } p { color: red; width: 5px }
+             #a { --n: 10; color: var(--n); width: var(--n); height: calc(var(--n) * 1px) }",
+        );
+        let a = st.get(by_id(&doc, "a")).unwrap();
+        assert_eq!(a.color, Color::rgb(0, 255, 0), "herdada: a do pai");
+        assert_eq!(a.width, Len::Auto);
+        assert_eq!(a.height, Len::Px(10.0));
     }
 
     #[test]

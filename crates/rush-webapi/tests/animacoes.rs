@@ -484,3 +484,36 @@ fn a_forma_do_svg_parte_do_atributo() {
     a.volta(120.0);
     assert_eq!(a.anotado(), "stroke-dashoffset");
 }
+
+#[test]
+fn propriedade_registrada_anima_em_quem_a_usa() {
+    let mut a = Aba::new(
+        "<style>@property --n{syntax:'<number>';inherits:true;initial-value:0}
+         @keyframes k{to{--n:1}}
+         #a{animation:k .1s linear}#a i,#b::before{opacity:var(--n)}
+         #b::before{content:'x';animation:k .1s linear}
+         #t{--n:0;opacity:var(--n);transition:--n .1s linear}#t.on{--n:1}</style>
+         <div id=a><i id=i>x</i></div><div id=b></div><div id=t></div>",
+    );
+    a.js("$('t').addEventListener('transitionend', e => ordem.push(e.propertyName))");
+    let vis = "[cs($('i')).opacity, cs($('b'), '::before').opacity]";
+    a.volta(50.0);
+    assert_eq!(a.js(vis), "0.5,0.5");
+    let shown = |a: &Aba, id: &str| {
+        let el = a.page.doc.descendants(rush_dom::NodeId::ROOT);
+        let el = el.into_iter().find(|n| {
+            let e = a.page.doc.element(*n);
+            e.and_then(|e| e.attr("id")) == Some(id)
+        });
+        a.live.styles().get(el.unwrap()).unwrap().opacity
+    };
+    assert_eq!(shown(&a, "i"), 0.5, "a tela vê o mesmo valor");
+    // A transição começa na leitura, do valor de antes.
+    assert_eq!(a.js("($('t').className = 'on', cs($('t')).opacity)"), "0");
+    a.volta(60.0);
+    a.volta(110.0);
+    assert_eq!(a.js("cs($('t')).opacity"), "0.5");
+    a.ate(200.0);
+    assert_eq!(a.js("cs($('t')).opacity"), "1");
+    assert_eq!(a.anotado(), "--n");
+}

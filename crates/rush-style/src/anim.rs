@@ -20,6 +20,7 @@ use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, Filter, Mat4, Shadow};
 
 use crate::animatable::{self, Other, Rare};
+use crate::registered::{self, VarId};
 use crate::tracks::{Clock, Composite};
 use crate::{BgPos, ComputedStyle, Len, LenCtx, StyleContext, Styles, TransformFn};
 
@@ -107,11 +108,9 @@ fn hover_compound<'a>(c: &'a rush_css::Compound, out: &mut Vec<&'a rush_css::Com
 }
 
 /// Os compostos com `:hover` das folhas de um shadow root e, à parte, os dos
-/// argumentos de `::slotted()`.
-pub(crate) fn shadow_hover_compounds(
-    sheets: &[Stylesheet],
-) -> (Vec<rush_css::Compound>, Vec<rush_css::Compound>) {
-    let (mut own, mut slotted) = (Vec::new(), Vec::new());
+/// argumentos de `::slotted()` e o que vem depois de `::part()`.
+pub(crate) fn shadow_hover_compounds(sheets: &[Stylesheet]) -> [Vec<rush_css::Compound>; 3] {
+    let (mut own, mut slotted, mut part) = (Vec::new(), Vec::new(), Vec::new());
     for sel in sheets
         .iter()
         .flat_map(|s| s.rules.iter())
@@ -120,6 +119,9 @@ pub(crate) fn shadow_hover_compounds(
         hover_walk(sel, &mut own);
         for c in &sel.subject().slotted {
             hover_compound(c, &mut slotted);
+        }
+        if let Some(p) = &sel.subject().part {
+            hover_compound(&p.state, &mut part);
         }
     }
     let uniq = |list: Vec<&rush_css::Compound>| {
@@ -131,7 +133,7 @@ pub(crate) fn shadow_hover_compounds(
         }
         out
     };
-    (uniq(own), uniq(slotted))
+    [own, slotted, part].map(uniq)
 }
 
 /// Elementos cujo `:hover` muda algo pelas folhas dos shadow roots: os de
@@ -147,7 +149,7 @@ pub fn shadow_hover_sensitive(doc: &Document, memo: &crate::StyleMemo) -> Vec<No
             doc.element(n).is_some() && list.iter().any(|c| crate::match_compound(doc, c, n))
         };
         if !sh.hover.is_empty() {
-            crate::with_host(host, || {
+            crate::with_host(Some(host), || {
                 out.extend(doc.descendants(*root).filter(|&n| hit(&sh.hover, n)));
                 let host_rule =
                     |c: &rush_css::Compound| c.wants_host() && crate::match_compound(doc, c, host);
@@ -158,6 +160,20 @@ pub fn shadow_hover_sensitive(doc: &Document, memo: &crate::StyleMemo) -> Vec<No
         }
         if !sh.slotted_hover.is_empty() {
             out.extend(doc.children(host).filter(|&n| hit(&sh.slotted_hover, n)));
+        }
+    }
+    let parts: Vec<&rush_css::Compound> = memo
+        .roots
+        .values()
+        .chain(&memo.parts)
+        .flat_map(|s| &s.part_hover)
+        .collect();
+    if !parts.is_empty() {
+        for root in doc.shadows().values() {
+            out.extend(doc.descendants(*root).filter(|&n| {
+                doc.element(n).is_some_and(|e| e.attr("part").is_some())
+                    && parts.iter().any(|c| crate::match_compound(doc, c, n))
+            }));
         }
     }
     HOVER_ALL.with(|a| a.set(false));
@@ -1077,6 +1093,8 @@ pub struct TransitionLists {
     pub delays: Vec<f32>,
     /// `transition-behavior: allow-discrete`.
     pub discrete: Vec<bool>,
+    /// As propriedades registradas da lista, com o valor no elemento.
+    pub vars: Vec<(VarId, Arc<[Value]>)>,
 }
 
 /// Parâmetros de transição de uma propriedade.
@@ -1090,6 +1108,23 @@ pub struct TransitionSpec {
 }
 
 impl TransitionLists {
+    /// A lista com os valores das propriedades registradas que ela cita.
+    pub(crate) fn bind(
+        self: &Arc<Self>,
+        value: &dyn Fn(&str) -> Option<Vec<Value>>,
+    ) -> Arc<TransitionLists> {
+        let names = self.props.iter().filter(|n| n.starts_with("--"));
+        let vars: Vec<_> = names
+            .filter_map(|n| Some((VarId::of(n)?, value(n)?.into())))
+            .collect();
+        if vars == self.vars {
+            return self.clone();
+        }
+        let mut l = (**self).clone();
+        l.vars = vars;
+        Arc::new(l)
+    }
+
     /// Parâmetros para `p` (a última entrada que cobre a propriedade vale).
     pub fn spec_for(&self, p: Prop) -> Option<TransitionSpec> {
         let i = self.props.iter().rposition(|n| covers(n, p))?;
@@ -1428,6 +1463,9 @@ pub enum Prop {
     BackgroundPosition,
     /// As que só o layout aplica (ver [`Other`]).
     Other(Other),
+    /// Uma propriedade personalizada. O valor não vai para o estilo: entra
+    /// na cascata (`registered::with_animated`).
+    Var(VarId),
 }
 
 impl Prop {
@@ -1487,6 +1525,7 @@ impl Prop {
             || self.is_color()
             || self == Prop::BackgroundPosition
             || self == Prop::BoxShadow
+            || matches!(self, Prop::Var(_))
     }
 
     /// Só cor de itens já existentes (fundo, texto, borda).
@@ -1541,7 +1580,10 @@ fn core_props(name: &str) -> &'static [Prop] {
 
 /// `transition-property: n` cobre `p`?
 fn covers(n: &str, p: Prop) -> bool {
-    n == "all" || props_of(n).contains(&p)
+    match p {
+        Prop::Var(v) => n.starts_with("--") && *v.name() == *n,
+        _ => n == "all" || props_of(n).contains(&p),
+    }
 }
 
 /// Valor de uma propriedade animável.
@@ -1558,6 +1600,8 @@ pub enum AnimValue {
     Len(Len),
     BgPos([BgPos; 2]),
     Rare(Rare),
+    /// De uma propriedade personalizada; `None` se ninguém a declarou.
+    Tokens(Option<Arc<[Value]>>),
 }
 
 /// Lê o valor computado de `p`.
@@ -1580,6 +1624,11 @@ pub fn read(p: Prop, s: &ComputedStyle) -> AnimValue {
         Prop::Bottom => AnimValue::Len(s.inset[crate::BOTTOM]),
         Prop::Left => AnimValue::Len(s.inset[crate::LEFT]),
         Prop::BackgroundPosition => AnimValue::BgPos(s.bg_position),
+        Prop::Var(v) => {
+            let list = s.transition.as_deref().map_or(&[][..], |t| &t.vars);
+            let hit = list.iter().find(|x| x.0 == v);
+            AnimValue::Tokens(hit.map(|x| x.1.clone()))
+        }
         Prop::Other(o) => o.read(s),
     }
 }
@@ -1999,6 +2048,9 @@ fn try_interpolate(a: &AnimValue, b: &AnimValue, t: f32, bx: (f32, f32)) -> Opti
             px: lerp(x[i].px, y[i].px, t),
         })),
         (AnimValue::Rare(x), AnimValue::Rare(y)) => AnimValue::Rare(x.mix(y, t)?),
+        (AnimValue::Tokens(Some(x)), AnimValue::Tokens(Some(y))) => {
+            AnimValue::Tokens(Some(registered::lerp(x, y, t)?.into()))
+        }
         _ => return None,
     })
 }
@@ -2090,10 +2142,13 @@ impl<'a> KeyframeIndex<'a> {
 
     /// Resolve os `@keyframes` das animações de `s` (gancho da cascata).
     /// `resolve` substitui `var()` no escopo do elemento.
+    /// `custom` dá o valor computado de uma declaração `--x` e, sem ela, o
+    /// que a propriedade vale no elemento.
     pub(crate) fn bind(
         &self,
         s: &mut ComputedStyle,
         resolve: &dyn Fn(&[Value]) -> Option<Vec<Value>>,
+        custom: Custom,
         c: &LenCtx,
         parent: Option<&ComputedStyle>,
     ) {
@@ -2107,7 +2162,7 @@ impl<'a> KeyframeIndex<'a> {
             .iter()
             .map(|n| {
                 let k = self.map.get(&**n)?;
-                Some(Arc::new(resolve_set(k, &base, resolve, c, parent)))
+                Some(Arc::new(resolve_set(k, &base, resolve, custom, c, parent)))
             })
             .collect();
         s.animation = Some(Arc::new(Animations {
@@ -2117,10 +2172,14 @@ impl<'a> KeyframeIndex<'a> {
     }
 }
 
+/// Ver [`KeyframeIndex::bind`].
+type Custom<'a> = &'a dyn Fn(&str, Option<&[Value]>) -> Option<Vec<Value>>;
+
 fn resolve_set(
     k: &Keyframes,
     base: &ComputedStyle,
     resolve: &dyn Fn(&[Value]) -> Option<Vec<Value>>,
+    custom: Custom,
     c: &LenCtx,
     parent: Option<&ComputedStyle>,
 ) -> KeyframeSet {
@@ -2133,7 +2192,30 @@ fn resolve_set(
             .find(|d| &*d.name == "animation-timing-function")
             .and_then(|d| resolve(&d.value))
             .and_then(|v| v.first().and_then(Timing::parse));
+        let mut add = |p: Prop, v: AnimValue| {
+            let pf = match by_prop.iter_mut().find(|f| f.prop == p) {
+                Some(f) => f,
+                None => {
+                    by_prop.push(PropFrames {
+                        prop: p,
+                        frames: Vec::new(),
+                    });
+                    by_prop.last_mut().expect("acabou de entrar")
+                }
+            };
+            for &off in &frame.offsets {
+                // Mesma posição repetida: a última declaração vence.
+                pf.frames.retain(|f| f.0 != off);
+                pf.frames.push((off, v.clone(), timing.clone()));
+            }
+        };
         for d in &frame.declarations {
+            if d.name.starts_with("--") {
+                if let Some((id, v)) = VarId::of(&d.name).zip(custom(&d.name, Some(&d.value))) {
+                    add(Prop::Var(id), AnimValue::Tokens(Some(v.into())));
+                }
+                continue;
+            }
             let props = props_of(&d.name);
             if props.is_empty() {
                 continue;
@@ -2144,34 +2226,23 @@ fn resolve_set(
             let mut st = base.clone();
             crate::apply_keyword_or_value(&mut st, &d.name, &vals, c, parent);
             for &p in props {
-                let v = read(p, &st);
-                let pf = match by_prop.iter_mut().find(|f| f.prop == p) {
-                    Some(f) => f,
-                    None => {
-                        by_prop.push(PropFrames {
-                            prop: p,
-                            frames: Vec::new(),
-                        });
-                        by_prop.last_mut().expect("acabou de entrar")
-                    }
-                };
-                for &off in &frame.offsets {
-                    // Mesma posição repetida: a última declaração vence.
-                    pf.frames.retain(|f| f.0 != off);
-                    pf.frames.push((off, v.clone(), timing.clone()));
-                }
+                add(p, read(p, &st));
             }
         }
     }
+    let own = |p: Prop| match p {
+        Prop::Var(v) => AnimValue::Tokens(custom(&v.name(), None).map(Into::into)),
+        _ => read(p, base),
+    };
     for pf in &mut by_prop {
         pf.frames
             .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         // Sem 0% ou 100%: vale o valor do próprio elemento.
         if pf.frames.first().map_or(true, |f| f.0 > 0.0) {
-            pf.frames.insert(0, (0.0, read(pf.prop, base), None));
+            pf.frames.insert(0, (0.0, own(pf.prop), None));
         }
         if pf.frames.last().map_or(true, |f| f.0 < 1.0) {
-            pf.frames.push((1.0, read(pf.prop, base), None));
+            pf.frames.push((1.0, own(pf.prop), None));
         }
     }
     KeyframeSet {
@@ -2191,14 +2262,15 @@ pub fn frame_values(
     ctx: &StyleContext,
     (name, vals): (&str, &[Value]),
 ) -> Vec<(Prop, AnimValue)> {
-    let mut c = LenCtx::new(base.font_size, root_font, ctx.viewport_w, ctx.viewport_h);
+    let zoom = base.zoom();
+    let (vw, vh) = (ctx.viewport_w, ctx.viewport_h);
+    let mut c = LenCtx::new(base.font_size, root_font * zoom, vw, vh);
+    c.zoom = zoom;
     c.quirks = doc.quirks;
     c.dark = ctx.dark;
     c.lh = base.line_height_px();
     c.font = Some(base.font());
-    if let Some(cq) = crate::container_size(doc, node) {
-        c.cq = cq;
-    }
+    c.cq = crate::container_size(doc, node, c.cq);
     let on = |mut s: ComputedStyle| {
         crate::apply_keyword_or_value(&mut s, name, vals, &c, parent);
         s
@@ -2294,6 +2366,8 @@ impl Prop {
             Prop::Bottom => &["bottom"],
             Prop::Left => &["left"],
             Prop::Other(o) => o.css(),
+            // O nome dela não é fixo: ver [`Transition::css_names`].
+            Prop::Var(_) => &[],
             Prop::BorderColor => &[
                 "border-bottom-color",
                 "border-left-color",
@@ -2308,7 +2382,7 @@ impl Prop {
 impl Transition {
     /// As propriedades do CSS que mudam: uma faixa pode levar várias (as
     /// quatro bordas), e cada uma tem os seus eventos.
-    pub fn css_names(&self) -> Vec<&'static str> {
+    pub fn css_names(&self) -> Vec<Arc<str>> {
         let moved: Vec<bool> = match (&self.from, &self.to) {
             (AnimValue::Colors(a), AnimValue::Colors(b)) => {
                 let sides = [crate::BOTTOM, crate::LEFT, crate::RIGHT, crate::TOP];
@@ -2317,10 +2391,16 @@ impl Transition {
             (AnimValue::BgPos(a), AnimValue::BgPos(b)) if self.prop == Prop::BackgroundPosition => {
                 a.iter().zip(b).map(|(x, y)| x != y).collect()
             }
-            _ => return self.prop.css_names().to_vec(),
+            _ => match self.prop {
+                Prop::Var(v) => return vec![v.name()],
+                p => vec![true; p.css_names().len()],
+            },
         };
         let names = self.prop.css_names().iter().zip(moved);
-        names.filter(|(_, m)| *m).map(|(n, _)| *n).collect()
+        names
+            .filter(|(_, m)| *m)
+            .map(|(n, _)| Arc::from(*n))
+            .collect()
     }
 }
 
@@ -2345,7 +2425,9 @@ pub fn update_transitions(
 ) {
     let lists = new.transition.as_deref();
     let others = Other::ALL.iter().map(|o| Prop::Other(*o));
-    for p in Prop::ALL.into_iter().chain(others) {
+    let vars = lists.map_or(&[][..], |l| &l.vars).iter();
+    let vars = vars.map(|v| Prop::Var(v.0));
+    for p in Prop::ALL.into_iter().chain(others).chain(vars) {
         let (a, b) = (read(p, old), read(p, new));
         let idx = running.iter().position(|t| t.prop == p);
         if idx.is_none() && a == b {
@@ -2639,6 +2721,7 @@ mod tests {
             timings: vec![Timing::Linear],
             delays: vec![0.0],
             discrete: Vec::new(),
+            vars: Vec::new(),
         }));
         let mut new = old.clone();
         new.opacity = 0.0;
