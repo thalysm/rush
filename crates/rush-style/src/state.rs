@@ -118,6 +118,25 @@ pub fn set_pressed(doc: &Document, author: &[Stylesheet], node: Option<NodeId>) 
     changed
 }
 
+/// `sel` tem um `:active` dentro de `:has()`?
+pub(crate) fn active_in_has(sel: &Selector) -> bool {
+    fn inside(c: &Compound) -> bool {
+        c.pseudos.iter().any(|p| match p {
+            Pseudo::Has(l) => {
+                let mut found = Vec::new();
+                l.iter().for_each(|(_, s)| walk(s, &mut found));
+                !found.is_empty()
+            }
+            Pseudo::Is(l) | Pseudo::Not(l) => l.iter().any(inside),
+            Pseudo::Matches(l) | Pseudo::Where(l) | Pseudo::NotMatches(l) => {
+                l.iter().any(active_in_has)
+            }
+            _ => false,
+        })
+    }
+    sel.compounds.iter().any(inside)
+}
+
 fn walk<'a>(s: &'a Selector, out: &mut Vec<&'a Compound>) {
     s.compounds.iter().for_each(|c| walk_compound(c, out));
 }

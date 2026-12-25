@@ -706,6 +706,8 @@ pub(crate) fn update_ready(s: &mut State, id: NodeId) {
     let old = st.ready_state;
     let seeking = st.seeking;
     let paused = st.paused;
+    let runs = !paused && !st.ended && new >= 3;
+    let starts = runs && !st.running;
     let mut events: Vec<&'static str> = Vec::new();
     if seeking && new >= 3 {
         events.push("seeked");
@@ -716,9 +718,9 @@ pub(crate) fn update_ready(s: &mut State, id: NodeId) {
     }
     if old < 3 && new >= 3 {
         events.push("canplay");
-        if !paused {
-            events.push("playing");
-        }
+    }
+    if starts {
+        events.push("playing");
     }
     if old < 4 && new >= 4 {
         events.push("canplaythrough");
@@ -728,6 +730,7 @@ pub(crate) fn update_ready(s: &mut State, id: NodeId) {
     }
     if let Some(st) = s.media.get_mut(&id) {
         st.ready_state = new;
+        st.running = runs;
         if seeking && new >= 3 {
             st.seeking = false;
         }

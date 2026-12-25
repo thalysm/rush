@@ -108,7 +108,7 @@ impl Aba {
         self.live.apply_changes(&self.page, &ch);
         self.visto = self.page.doc.journal_pos();
         if self.live.frame(&self.page, agora, JANELA, &Dez).full
-            || !self.web.boxes_unchanged(&self.page)
+            || !self.web.boxes_unchanged(&self.page, std::iter::empty())
         {
             self.caixas();
         }

@@ -687,7 +687,7 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
     }
     if needs_box(name) && t.pseudo.is_none() && !hidden {
         s.geometry_used = true;
-        crate::geom::rect_in_sync(s, t.id);
+        crate::geom::box_in_sync(s, t.id);
     }
     let mut st = style_of(s, t).cloned();
     let shown = match &mut st {

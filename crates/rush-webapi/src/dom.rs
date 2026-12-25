@@ -4677,7 +4677,7 @@ pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
             media_load(s, id);
         }
     }
-    let was_paused = {
+    let (was_paused, goes_on) = {
         let st = s.media.entry(id).or_default();
         if st.ended {
             st.current_time = 0.0;
@@ -4686,11 +4686,19 @@ pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
         let wp = st.paused;
         st.paused = false;
         st.engine_plays &= !wp;
-        wp
+        // Com os dados já na página (MSE), volta a tocar daqui. O player do
+        // YouTube só sai do modo pausado com o `playing`: sem ele, os cliques
+        // seguintes não pausavam mais.
+        let on = st.mse.is_some() && st.ready_state >= 3 && !st.seeking && !st.running;
+        st.running |= on;
+        (wp, on)
     };
     s.media_cmds.push((id.0, crate::state::MediaCmd::Play));
     if was_paused {
         queue_media_event(s, id, "play");
+    }
+    if goes_on {
+        queue_media_event(s, id, "playing");
     }
     crate::media_ui::stir(s, id);
 }
@@ -4740,6 +4748,7 @@ pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
             if st.ready_state > 1 {
                 st.ready_state = 1;
             }
+            st.running = false;
         }
         s.tasks.push_back(Task::MediaCheck(id));
     } else if let Some(st) = s

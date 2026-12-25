@@ -117,7 +117,7 @@ impl PageRaster {
 
     /// Deixa o buffer (`w`×`h` px físicos) mostrando `tree` rolado em
     /// `scroll` px físicos, com `damage` (px CSS do documento) repintado.
-    /// Devolve o trabalho feito e a região mudada (px físicos do buffer).
+    /// Devolve o trabalho feito e as áreas mudadas (px físicos do buffer).
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -128,11 +128,11 @@ impl PageRaster {
         scroll: (i32, i32),
         damage: &[Rect],
         glyphs: &dyn GlyphSource,
-    ) -> (Work, Option<Rect>) {
+    ) -> (Work, Vec<Rect>) {
         let mut work = Work::default();
         if w == 0 || h == 0 {
             self.release();
-            return (work, None);
+            return (work, Vec::new());
         }
         if (w, h) != (self.w, self.h) {
             self.px = vec![0; (w * h) as usize];
@@ -161,9 +161,9 @@ impl PageRaster {
             work.full = true;
             work.painted += self.paint(tree, scale, scroll, whole, glyphs);
             self.scroll = Some(scroll);
-            return (work, Some(whole));
+            return (work, vec![whole]);
         };
-        let mut changed: Option<Rect> = None;
+        let mut changed: Vec<Rect> = Vec::new();
         // Rola junto com a página, menos o que está preso na janela.
         let (dx, dy) = ((old.0 - scroll.0) as f32, (old.1 - scroll.1) as f32);
         for i in 0..self.covered.len() {
@@ -201,7 +201,7 @@ impl PageRaster {
                 }
             }
             self.scroll = Some(scroll);
-            changed = Some(whole);
+            changed.push(whole);
         }
         // Com folga para o antisserrilhado das bordas; áreas vizinhas viram
         // uma só (cada pintura percorre a lista inteira).
@@ -228,7 +228,7 @@ impl PageRaster {
         }
         for m in rects {
             work.painted += self.paint(tree, scale, scroll, m, glyphs);
-            changed = Some(changed.map_or(m, |c| c.union(&m)));
+            changed.push(m);
         }
         if check_repaint() {
             self.check(tree, scale, scroll, glyphs);
@@ -654,7 +654,7 @@ mod tests {
             &NoGlyphs,
         );
         assert!(!w.full && w.painted < 40 * 60);
-        assert!(ch.is_some());
+        assert!(!ch.is_empty());
         // Conteúdo novo: pinta tudo.
         let (w, _) = r.update(&tree, 2, (40, 60), 1.5, (0, 470), &[], &NoGlyphs);
         assert!(w.full);

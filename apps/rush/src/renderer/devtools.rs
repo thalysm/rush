@@ -341,7 +341,7 @@ impl Renderer {
                 if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
                     js.web().devtools_sheets_edited();
                 }
-                self.states_changed(&[n]);
+                self.states_changed(&[n], false);
                 self.full = true;
                 Ok(flags.to_string())
             }

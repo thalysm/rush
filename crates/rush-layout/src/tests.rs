@@ -3128,3 +3128,32 @@ fn select_arrow_stays_by_the_border() {
     // Da direita para a esquerda, ela fica do outro lado.
     assert_eq!(ends("direction:rtl"), (17.0, 5.0, 13.0));
 }
+
+/// A ordem de pintura é a de `sort_by_key`: estável entre os do mesmo lugar.
+#[test]
+fn ranked_items_sort_like_a_stable_sort() {
+    let mut seed = 7u32;
+    let mut next = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) % n
+    };
+    for len in [0, 1, 2, 5, 40, 200] {
+        let rank: Vec<u32> = (0..9).map(|_| next(6)).collect();
+        let mut items: Vec<It> = (0..len)
+            .map(|i| It {
+                key: next(9),
+                clip: None,
+                fixed: false,
+                layer: i,
+                d: DisplayItem::PopLayer,
+                tag: None,
+                src: None,
+            })
+            .collect();
+        let mut slow: Vec<(Key, u32)> = items.iter().map(|it| (it.key, it.layer)).collect();
+        slow.sort_by_key(|it| rank[it.0 as usize]);
+        sort_ranked(&mut items, &rank);
+        let got: Vec<(Key, u32)> = items.iter().map(|it| (it.key, it.layer)).collect();
+        assert_eq!(got, slow, "{len}");
+    }
+}

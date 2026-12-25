@@ -113,7 +113,7 @@ fn diff(old: &[DisplayItem], new: &[DisplayItem], out: &mut Vec<Rect>) {
     let (mut wait, mut skip) = (0, 1);
     while i < a.len() && j < b.len() {
         let same = a[i].same(&b[j]);
-        if same || inside(&a[i], &b[j], out) {
+        if same || inside(&a[i], &b[j], out) || resized(&a[i], &b[j], out) {
             i += 1;
             j += 1;
             if same {
@@ -153,6 +153,56 @@ fn diff(old: &[DisplayItem], new: &[DisplayItem], out: &mut Vec<Rect>) {
     out.extend(a[i..].iter().map(Entry::area));
     out.extend(b[j..].iter().map(Entry::area));
     out.retain(|r| r.w > 0.0 && r.h > 0.0);
+}
+
+/// O mesmo item com outro tamanho ou outro recorte: só a parte que apareceu
+/// ou sumiu. O fundo da página cresce a cada comentário que chega lá embaixo,
+/// e o que já está na tela não muda.
+fn resized(a: &Entry, b: &Entry, out: &mut Vec<Rect>) -> bool {
+    use DisplayItem::{PushLayer, Rect as Flat, RoundRect};
+    // A linha de pixels da beirada é misturada com o que está atrás.
+    let edge = match (&a.items[0], &b.items[0]) {
+        (PushLayer(_), _) => return false,
+        (x, y) if x == y => 1.0,
+        (Flat { color: x, .. }, Flat { color: y, .. }) if x == y => {
+            if x.is_transparent() {
+                return true;
+            }
+            1.0
+        }
+        (
+            RoundRect {
+                radii: r, color: x, ..
+            },
+            RoundRect {
+                radii: s, color: y, ..
+            },
+        ) if x == y && r == s => {
+            let all = r.x.iter().chain(&r.y);
+            all.fold(0.0f32, |m, v| m.max(*v)) + 1.0
+        }
+        _ => return false,
+    };
+    let (ra, rb) = (a.area(), b.area());
+    let both = ra.intersect(&rb);
+    if both.w <= 0.0 || both.h <= 0.0 {
+        return false;
+    }
+    for r in [ra, rb] {
+        let bands = [
+            (r.x, r.y, r.w, both.y - r.y),
+            (r.x, both.bottom(), r.w, r.bottom() - both.bottom()),
+            (r.x, both.y, both.x - r.x, both.h),
+            (both.right(), both.y, r.right() - both.right(), both.h),
+        ];
+        out.extend(
+            bands
+                .iter()
+                .filter(|b| b.2 > 0.0 && b.3 > 0.0)
+                .map(|&(x, y, w, h)| Rect::new(x, y, w, h).outset(edge)),
+        );
+    }
+    true
 }
 
 /// A mesma camada com outro conteúdo: só o que mudou dentro dela.
@@ -322,8 +372,12 @@ mod tests {
         let got = page(list(0.0), list(7.0));
         let n = COMPARED.with(|c| c.get());
         assert!(n < N * 30, "{n} comparações");
-        for r in list(0.0)[1..].iter().chain(&list(7.0)[1..]) {
-            assert!(got.contains(&r.bounds()));
+        // De onde cada um saiu e aonde chegou: o meio é da mesma cor.
+        for (r, from) in [(list(0.0), 0.0), (list(7.0), 3.0)] {
+            for r in r[1..].iter().map(|r| r.bounds()) {
+                let (top, end) = (r.y + from, r.y + from + 7.0);
+                assert!(got.iter().any(|g| g.y <= top && g.bottom() >= end));
+            }
         }
         // Depois de muitos mudados, um item a mais volta a ser achado.
         let old: Vec<_> = (0..400).map(|i| rect(0.0, i as f32 * 20.0)).collect();
@@ -342,7 +396,7 @@ mod tests {
         let old = vec![clip(5.0), rect(0.0, 0.0), DisplayItem::Clip(None)];
         let new = vec![clip(8.0), rect(0.0, 0.0), DisplayItem::Clip(None)];
         let got = page(old, new);
-        assert_eq!(got.iter().map(|r| r.h).fold(0.0, f32::max), 8.0);
+        assert!(got.iter().any(|r| r.y <= 5.0 && r.bottom() >= 8.0));
         // Menos o de uma camada, que não segue o recorte corrente.
         let bar = |x| {
             let mut v = vec![clip(5.0)];
@@ -353,6 +407,31 @@ mod tests {
             v
         };
         assert_eq!(page(bar(0.0), bar(30.0)).len(), 2);
+    }
+
+    #[test]
+    fn a_background_that_grows_repaints_the_new_part() {
+        let flat = |h, a| DisplayItem::Rect {
+            rect: Rect::new(0.0, 56.0, 1280.0, h),
+            color: Color::rgba(9, 9, 9, a),
+        };
+        let line = rect(0.0, 100.0);
+        let with = |f: DisplayItem| vec![f, line.clone()];
+        let got = page(with(flat(800.0, 255)), with(flat(932.0, 255)));
+        assert_eq!(got, [Rect::new(-1.0, 855.0, 1282.0, 134.0)]);
+        // Invisível antes e depois.
+        assert!(page(with(flat(800.0, 0)), with(flat(932.0, 0))).is_empty());
+        // Outra cor: tudo.
+        let got = page(with(flat(800.0, 255)), with(flat(932.0, 128)));
+        assert!(got.contains(&flat(800.0, 255).bounds()));
+        // Os cantos redondos de baixo saem de onde estavam.
+        let round = |h| DisplayItem::RoundRect {
+            rect: Rect::new(0.0, 0.0, 100.0, h),
+            radii: rush_gfx::Radii::uniform(12.0),
+            color: Color::BLACK,
+        };
+        let got = page(vec![round(100.0)], vec![round(120.0)]);
+        assert_eq!(got, [Rect::new(-13.0, 87.0, 126.0, 46.0)]);
     }
 
     #[test]

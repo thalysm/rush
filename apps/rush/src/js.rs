@@ -452,6 +452,17 @@ impl WarmJs {
     }
 }
 
+/// A caixa que o motor mediu, como o runtime JS a guarda.
+fn box_of(a: &rush_engine::live::Anchor) -> BoxRect {
+    BoxRect {
+        x: a.rect.x,
+        y: a.rect.y,
+        w: a.rect.w,
+        h: a.rect.h,
+        fixed: a.fixed,
+    }
+}
+
 impl PageJs {
     /// Começa a rodar os scripts da página no ambiente `warm`.
     pub fn attach(warm: WarmJs, page: &mut Page) -> PageJs {
@@ -927,7 +938,8 @@ impl PageJs {
     /// `Live` aplicou as mudanças do DOM só remendando (sem layout): as
     /// caixas dadas por [`PageJs::sync_boxes`] continuam valendo.
     pub fn boxes_unchanged(&mut self, page: &Page, live: &Live) {
-        if !self.web.boxes_unchanged(page) {
+        let slid = live.slid().map(|(n, a, out)| (n, box_of(&a), out));
+        if !self.web.boxes_unchanged(page, slid) {
             self.sync_boxes(page, live);
         }
     }
@@ -949,18 +961,7 @@ impl PageJs {
         let boxes = live
             .anchors()
             .iter()
-            .map(|(&id, a)| {
-                (
-                    id,
-                    BoxRect {
-                        x: a.rect.x,
-                        y: a.rect.y,
-                        w: a.rect.w,
-                        h: a.rect.h,
-                        fixed: a.fixed,
-                    },
-                )
-            })
+            .map(|(&id, a)| (id, box_of(a)))
             .collect();
         let size = (live.tree.scroll_width, live.tree.height);
         self.web.set_boxes(page, size, boxes, &live.tree.scrolls);

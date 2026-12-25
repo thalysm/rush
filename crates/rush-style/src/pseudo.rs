@@ -354,11 +354,14 @@ impl Gen<'_> {
 
     fn walk(&mut self, n: NodeId) {
         let st = self.st;
-        let children: Vec<NodeId> = self.out.children(n).collect();
+        let first = self.out.first_child(n);
         let style = self.out.element(n).and_then(|_| st.get(n));
+        if first.is_none() && style.is_none() {
+            return;
+        }
         let shown = style.is_some_and(|s| s.display != Display::None);
         let parent = self.out.parent(n);
-        let before_pos = children.first().copied();
+        let before_pos = first;
         // Contadores e `::before` valem antes do conteúdo (`h2::before` usa o
         // que a seção em volta incrementou).
         if let Some(s) = style.filter(|_| shown) {
@@ -375,8 +378,11 @@ impl Gen<'_> {
             }
         }
         if shown || style.is_none() {
-            for c in &children {
-                self.walk(*c);
+            // O que é gerado entra antes do primeiro ou depois do último.
+            let mut next = first;
+            while let Some(c) = next {
+                next = self.out.next_sibling(c);
+                self.walk(c);
             }
         }
         if let Some(s) = style.filter(|_| shown) {

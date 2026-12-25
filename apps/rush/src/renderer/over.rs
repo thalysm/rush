@@ -36,6 +36,11 @@ impl Renderer {
     /// O ponteiro está em `at` (`None`: saiu da página).
     pub(super) fn over(&mut self, at: Option<(f32, f32)>) {
         let target = at.and_then(|(x, y)| self.node_at(x, y));
+        self.over_node(at, target);
+    }
+
+    /// [`Renderer::over`], já sabendo que o elemento em `at` é `target`.
+    pub(super) fn over_node(&mut self, at: Option<(f32, f32)>, target: Option<NodeId>) {
         let link = target.and_then(|n| {
             let href = self.href_of(self.link_above(n)?)?;
             self.page.as_ref()?.page.resolve(href, &*self.loader)

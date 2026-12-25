@@ -413,6 +413,55 @@ pub enum Change {
     Full,
 }
 
+/// O primeiro de um conjunto que se acha subindo de cada nó pela árvore como
+/// a tela a vê ([`Document::flat_parent`]). Guarda o que já subiu: perguntar
+/// pela página inteira custa uma passada, e não uma subida por nó.
+#[derive(Default)]
+pub struct Near {
+    /// Por nó: 0 não se sabe, 1 ninguém, `n + 2` o nó `n`.
+    memo: std::cell::RefCell<Vec<u32>>,
+}
+
+impl Near {
+    /// `n` ou o ancestral mais próximo dele que está no conjunto, que é
+    /// sempre o mesmo entre as chamadas.
+    pub fn find(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        inside: impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        if n.index() >= doc.len() {
+            return None;
+        }
+        let memo = &mut *self.memo.borrow_mut();
+        if memo.is_empty() {
+            memo.resize(doc.len(), 0);
+        }
+        let mut cur = Some(n);
+        let found = loop {
+            let Some(c) = cur else { break 1 };
+            if memo[c.index()] != 0 {
+                break memo[c.index()];
+            }
+            if inside(c) {
+                break c.0 + 2;
+            }
+            cur = doc.flat_parent(c);
+        };
+        let end = cur;
+        let mut cur = Some(n);
+        while let Some(c) = cur.filter(|_| cur != end) {
+            memo[c.index()] = found;
+            cur = doc.flat_parent(c);
+        }
+        if let Some(c) = end {
+            memo[c.index()] = found;
+        }
+        (found > 1).then(|| NodeId(found - 2))
+    }
+}
+
 /// Qual atributo mudou (para invalidar só quem depende dele).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttrChange {
@@ -1571,6 +1620,42 @@ impl Document {
         }
     }
 
+    /// Qual de `a` e `b`, os dois no documento, vem antes em
+    /// [`Document::deep_nodes`].
+    pub fn deep_order(&self, a: NodeId, b: NodeId) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let path = |n: NodeId| {
+            let up = |&n: &NodeId| self.parent(n).or_else(|| self.shadow_host(n));
+            let mut p: Vec<NodeId> = std::iter::successors(Some(n), up).collect();
+            p.reverse();
+            p
+        };
+        let (pa, pb) = (path(a), path(b));
+        let same = pa.iter().zip(&pb).take_while(|(x, y)| x == y).count();
+        let (Some(&x), Some(&y)) = (pa.get(same), pb.get(same)) else {
+            // Um contém o outro.
+            return pa.len().cmp(&pb.len());
+        };
+        // O shadow root vem antes dos filhos do host.
+        if self.parent(x).is_none() || self.parent(y).is_none() {
+            return self.parent(x).is_some().cmp(&self.parent(y).is_some());
+        }
+        // Irmãos: anda a partir dos dois, até um chegar ao outro ou ao fim.
+        let (mut after_x, mut after_y) = (x, y);
+        loop {
+            match self.next_sibling(after_x) {
+                Some(n) if n == y => return Ordering::Less,
+                Some(n) => after_x = n,
+                None => return Ordering::Greater,
+            }
+            match self.next_sibling(after_y) {
+                Some(n) if n == x => return Ordering::Greater,
+                Some(n) => after_y = n,
+                None => return Ordering::Less,
+            }
+        }
+    }
+
     /// O documento inteiro com os shadow roots, em ordem: o host, o que está
     /// no shadow root dele e então os filhos.
     pub fn deep_nodes(&self) -> Vec<NodeId> {
@@ -1925,6 +2010,41 @@ mod tests {
         assert_eq!(d.len(), len, "sem crescer a arena");
         assert_eq!(d.tag(x), Some("x"));
         assert_eq!(d.parent(x), None);
+    }
+
+    /// `deep_order` diz o mesmo que a posição em `deep_nodes`, com um shadow
+    /// root no meio; `Near` acha o mesmo que subir a árvore.
+    #[test]
+    fn order_and_near_agree_with_the_walk() {
+        let mut d = Document::new();
+        let kids = |d: &mut Document, p: NodeId, n: usize| -> Vec<NodeId> {
+            let made = (0..n).map(|_| d.create_element("div")).collect::<Vec<_>>();
+            made.iter().for_each(|&c| d.append(p, c));
+            made
+        };
+        let top = kids(&mut d, NodeId::ROOT, 1)[0];
+        let a = kids(&mut d, top, 4);
+        let b = kids(&mut d, a[1], 3);
+        let root = d.create(NodeData::Document);
+        d.set_shadow_root(a[1], root);
+        let c = kids(&mut d, root, 2);
+        kids(&mut d, c[0], 2);
+        kids(&mut d, a[3], 2);
+        let all = d.deep_nodes();
+        for (i, &x) in all.iter().enumerate() {
+            for (j, &y) in all.iter().enumerate() {
+                assert_eq!(d.deep_order(x, y), i.cmp(&j), "{x:?} {y:?}");
+            }
+        }
+        let inside = |n: NodeId| n == a[1] || n == c[0] || n == b[2];
+        let near = Near::default();
+        for _ in 0..2 {
+            for &n in all.iter().rev() {
+                let up = |&n: &NodeId| d.flat_parent(n);
+                let slow = std::iter::successors(Some(n), up).find(|&n| inside(n));
+                assert_eq!(near.find(&d, n, inside), slow, "{n:?}");
+            }
+        }
     }
 
     #[test]

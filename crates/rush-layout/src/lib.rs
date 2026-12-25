@@ -326,6 +326,9 @@ pub struct LayoutCache {
     blocks: rush_dom::NodeMap<CachedBlock>,
     /// Quem sai de `blocks` mantém as trilhas do layout em que entrou.
     grids: Grids,
+    /// Quantos itens e caixas o último layout fez: o próximo reserva o lugar
+    /// de uma vez, em vez de copiar a lista a cada vez que ela cresce.
+    sizes: [usize; 2],
 }
 
 impl LayoutCache {
@@ -592,13 +595,14 @@ pub fn layout_with_cache(
         .map(|c| std::mem::take(&mut c.grids))
         .unwrap_or_default();
     let (order, in_order) = tree_order(doc);
+    let [n_items, n_links] = cache.as_deref().map_or([0; 2], |c| c.sizes);
     let mut l = Lay {
         doc,
         st: styles,
         m,
         images,
-        items: Vec::new(),
-        links: Vec::new(),
+        items: Vec::with_capacity(n_items + n_items / 8),
+        links: Vec::with_capacity(n_links + n_links / 8),
         pend: Vec::new(),
         layers: Vec::new(),
         layer: 0,
@@ -741,6 +745,7 @@ pub fn layout_with_cache(
         c.widths = widths;
         c.blocks = blocks_c;
         c.grids = l.grids.clone();
+        c.sizes = [l.items.len(), l.links.len()];
     }
     let mut links = std::mem::take(&mut l.links);
     let mut spills = Vec::new();
@@ -860,6 +865,31 @@ fn paint_ranks(stack: &[SNode]) -> Vec<u32> {
         todo.extend(part.iter().rev().map(|&k| (k, false)));
     }
     rank
+}
+
+/// Põe os itens na ordem de pintura, mantendo a de chegada entre os do mesmo
+/// lugar. Um item é grande: a ordenação mexe só nos números, e cada item anda
+/// uma vez.
+fn sort_ranked(items: &mut [It], rank: &[u32]) {
+    let of = |it: &It| rank[it.key as usize];
+    if items.windows(2).all(|w| of(&w[0]) <= of(&w[1])) {
+        return;
+    }
+    let mut from: Vec<(u32, u32)> = items.iter().map(of).zip(0..).collect();
+    from.sort_unstable();
+    for i in 0..from.len() {
+        // Segue o ciclo: quem vai para `at` está em `from[at]`.
+        let mut at = i;
+        loop {
+            let src = from[at].1 as usize;
+            from[at].1 = at as u32;
+            if src == i || src == at {
+                break;
+            }
+            items.swap(at, src);
+            at = src;
+        }
+    }
 }
 
 /// Posição na lista em construção (itens, links, absolutos pendentes, camadas).
@@ -2387,7 +2417,7 @@ impl<'a> Lay<'a> {
             resolve_space(&mut nodes, &mut stack);
         }
         let rank = paint_ranks(&stack);
-        items.sort_by_key(|it| rank[it.key as usize]);
+        sort_ranked(&mut items, &rank);
         let n = nodes.len();
         let parent = |nodes: &[LNode], id: u32| nodes[id as usize - 1].parent;
 
@@ -2477,6 +2507,8 @@ impl<'a> Lay<'a> {
 
         let mut page = Emitter::new();
         let mut fixed = Emitter::new();
+        // Camadas e recortes entram entre os itens.
+        page.out.reserve(items.len() * 3 / 2);
         let mut chain = Vec::new();
         let mut tags = Vec::new();
         let mut texts = Vec::new();

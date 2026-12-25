@@ -842,6 +842,9 @@ pub(crate) struct State {
     /// Caixas novas vindas do embutidor (`set_boxes`): os observadores de
     /// geometria rodam na próxima vez que o runtime entrar.
     pub(crate) after_layout_pending: bool,
+    /// Uma caixa andou sem layout e pode ter mudado até onde o contêiner dela
+    /// rola: `scrollWidth` e `scrollHeight` pedem um layout.
+    pub(crate) extents_old: bool,
     pub doc_height: f32,
     /// Até onde a página rola para a direita.
     pub doc_width: f32,
@@ -1120,6 +1123,7 @@ impl State {
             sync_styles: None,
             decl_index: None,
             after_layout_pending: false,
+            extents_old: false,
             doc_height: 0.0,
             doc_width: 0.0,
             wheel: Default::default(),

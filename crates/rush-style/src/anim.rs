@@ -549,8 +549,54 @@ impl HoverIndex {
     }
 }
 
+/// Elementos a recalcular quando o `:active` dos de `changed` muda (ver
+/// [`crate::state::set_pressed`]): os que alguma regra com `:active` alcança,
+/// e não a vizinhança inteira. No YouTube apertar no vídeo recalculava o
+/// player todo, e o `pause` esperava por isso.
+pub fn pressed_affected(doc: &Document, author: &[Stylesheet], changed: &[NodeId]) -> Vec<NodeId> {
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let mut index = HoverIndex::default();
+    let mut sites = Vec::new();
+    for sel in author
+        .iter()
+        .flat_map(|s| s.rules.iter())
+        .flat_map(|r| &r.selectors)
+    {
+        // `:has(:active)` muda quem está em volta: aí vale a vizinhança.
+        if crate::state::active_in_has(sel) {
+            return crate::states_affected(doc, changed);
+        }
+        sites.clear();
+        state_sites(sel, &Pseudo::Active, &mut sites);
+        for &(c, reach) in &sites {
+            index.by_hovered.add(c, index.rules.len() as u32);
+            index.rules.push(HoverRule {
+                hovered: c.clone(),
+                subject: sel.subject().clone(),
+                reach,
+            });
+        }
+    }
+    let mut out = index.affected(doc, changed);
+    out.extend(shadow_hover_affected(doc, changed));
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Onde há `:hover` em `sel`: o composto que o leva e o alcance.
 fn hover_sites<'a>(sel: &'a Selector, out: &mut Vec<(&'a rush_css::Compound, Reach)>) {
+    state_sites(sel, &Pseudo::Hover, out)
+}
+
+/// Como [`hover_sites`], com a pseudo-classe de estado `want`.
+fn state_sites<'a>(
+    sel: &'a Selector,
+    want: &Pseudo,
+    out: &mut Vec<(&'a rush_css::Compound, Reach)>,
+) {
     let n = sel.compounds.len();
     for (k, c) in sel.compounds.iter().enumerate() {
         let after = &sel.combinators[k.min(sel.combinators.len())..];
@@ -566,25 +612,28 @@ fn hover_sites<'a>(sel: &'a Selector, out: &mut Vec<(&'a rush_css::Compound, Rea
         } else {
             Reach::Subtree
         };
-        compound_sites(c, pos, out);
+        compound_sites(c, pos, want, out);
     }
 }
 
 fn compound_sites<'a>(
     c: &'a rush_css::Compound,
     pos: Reach,
+    want: &Pseudo,
     out: &mut Vec<(&'a rush_css::Compound, Reach)>,
 ) {
     for p in &c.pseudos {
         match p {
-            Pseudo::Hover => out.push((c, pos)),
-            Pseudo::Is(l) | Pseudo::Not(l) => l.iter().for_each(|c| compound_sites(c, pos, out)),
+            p if p == want => out.push((c, pos)),
+            Pseudo::Is(l) | Pseudo::Not(l) => {
+                l.iter().for_each(|c| compound_sites(c, pos, want, out))
+            }
             Pseudo::Matches(l) | Pseudo::Where(l) | Pseudo::NotMatches(l) => {
                 // Seletor aninhado: o sujeito dele é o elemento na posição
                 // de `c`; o alcance soma os dois.
                 for s in l {
                     let mut inner = Vec::new();
-                    hover_sites(s, &mut inner);
+                    state_sites(s, want, &mut inner);
                     out.extend(inner.into_iter().map(|(h, r)| (h, r.max(pos))));
                 }
             }

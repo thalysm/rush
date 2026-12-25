@@ -907,9 +907,11 @@ impl WebRuntime {
         let s = self.st_mut();
         s.boxes = Some((epoch, boxes));
         s.boxes_own = false;
+        geom::boxes_arrived(s, &page.doc);
         s.anim_boxes = false;
         geom::set_box_scrolls(s, scrolls);
         s.sync_layout_sheets_gen = s.sheets_gen;
+        s.extents_old = false;
         s.after_layout_pending = true;
         (s.doc_width, s.doc_height) = doc_size;
         s.canvas_dirty = false;
@@ -1049,15 +1051,30 @@ impl WebRuntime {
     /// (só opacidade, transformação, cores): as caixas que ele deu por
     /// [`WebRuntime::set_boxes`] seguem valendo para o documento atual.
     /// `false`: a página trocou essas caixas pelas de um layout dela, e
-    /// precisa das do motor de novo.
-    pub fn boxes_unchanged(&mut self, page: &Page) -> bool {
+    /// precisa das do motor de novo. `slid`: as que só mudaram de lugar, e
+    /// se até onde o contêiner rola pode ter mudado com elas.
+    pub fn boxes_unchanged(
+        &mut self,
+        page: &Page,
+        slid: impl Iterator<Item = (NodeId, BoxRect, bool)>,
+    ) -> bool {
         let epoch = page.doc.epoch();
         let s = self.st_mut();
         if s.boxes_own {
             return false;
         }
-        if let Some((e, _)) = s.boxes.as_mut() {
+        let mut moved = false;
+        if let Some((e, boxes)) = s.boxes.as_mut() {
             *e = epoch;
+            for (n, b, out) in slid {
+                let new = boxes.insert(n, b) != Some(b);
+                moved |= new;
+                s.extents_old |= new && out;
+            }
+        }
+        if moved {
+            geom::boxes_arrived(s, &page.doc);
+            s.after_layout_pending = true;
         }
         edit::map_unchanged(s, epoch);
         true
@@ -2214,7 +2231,10 @@ impl WebRuntime {
             if running && !st.running {
                 events.push("playing");
             }
-            st.running = running;
+            // Com MSE, quem diz é `mse::update_ready`.
+            if !mse {
+                st.running = running;
+            }
             if (current_time - prev_time).abs() > 0.01 {
                 events.push("timeupdate");
             }
@@ -2781,6 +2801,7 @@ pub(crate) fn hit_tests_in(
     };
     let stuck = geom::stuck_now(s);
     let rolled = geom::rolled_unlaid(s);
+    let near = rush_dom::Near::default();
     let to_hit = |n: NodeId, b: &BoxRect| {
         let [mut dx, mut dy] = stuck.shift(n, b.fixed);
         if rolled {
@@ -2797,8 +2818,8 @@ pub(crate) fn hit_tests_in(
         styles,
         &mut boxes
             .iter()
-            .map(|(&n, b)| (n, to_hit(n, &geom::placed(s, n, *b)))),
-        &|n| Some(to_hit(n, &geom::placed(s, n, *boxes.get(&n)?))),
+            .map(|(&n, b)| (n, to_hit(n, &geom::placed_by(s, &near, n, *b)))),
+        &|n| Some(to_hit(n, &geom::placed_by(s, &near, n, *boxes.get(&n)?))),
         (x, y),
         s.scroll,
     )

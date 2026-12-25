@@ -1583,6 +1583,105 @@ fn sync_layout_restyles_only_what_changed() {
     assert_eq!(r, "70", "estilo inline");
 }
 
+/// Uma caixa que o motor levou sem layout: o lugar vale na hora, e até onde
+/// o contêiner dela rola é medido de novo.
+#[test]
+fn a_box_that_slid_is_seen_where_it_is() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0} #p{position:relative;width:300px;height:100px;overflow:hidden}\
+         #t{position:absolute;left:5px;width:40px;height:10px}</style>\
+         <body><div id=p><div id=t></div></div>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let ids = "var [p, t] = ['p', 't'].map(i => document.getElementById(i));";
+    let r = eval(
+        &mut page,
+        &mut web,
+        &format!("{ids} p.scrollWidth + ':' + t.offsetLeft"),
+    );
+    assert_eq!(r, "300:5");
+    let at = |id: &str| {
+        let mut all = page.doc.descendants(rush_dom::NodeId::ROOT);
+        all.find(|&n| page.doc.element(n).and_then(|e| e.id()) == Some(id))
+            .unwrap()
+    };
+    let (p, t) = (at("p"), at("t"));
+    let rect = |x: f32, w: f32, h: f32| rush_webapi::BoxRect {
+        x,
+        y: 0.0,
+        w,
+        h,
+        fixed: false,
+    };
+    let boxes = [(p, rect(0.0, 300.0, 100.0)), (t, rect(5.0, 40.0, 10.0))];
+    web.set_boxes(&page, (800.0, 600.0), boxes.into_iter().collect(), &[]);
+    eval(&mut page, &mut web, "t.style.left = '400px'");
+    let before = web.stats().sync_layouts;
+    assert!(web.boxes_unchanged(&page, [(t, rect(400.0, 40.0, 10.0), true)].into_iter()));
+    let r = eval(&mut page, &mut web, "t.offsetLeft + ':' + p.clientWidth");
+    assert_eq!(r, "400:300");
+    assert_eq!(web.stats().sync_layouts, before, "as caixas valem");
+    assert_eq!(eval(&mut page, &mut web, "p.scrollWidth"), "440");
+}
+
+/// Medir quem está fora de uma dica `position: absolute` que andou não
+/// diagrama nada; quem está dentro dela, ou depois de algo que mudou no
+/// fluxo, é medido de novo.
+#[test]
+fn loose_changes_do_not_remeasure_the_rest() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0} #p{position:relative;width:300px;height:100px}\
+         #t{position:absolute;left:5px;width:40px;height:10px} #q{height:20px}</style>\
+         <body><div id=q></div><div id=p><div id=t><b id=b>x</b></div></div>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    eval(
+        &mut page,
+        &mut web,
+        "var [q, p, t, b] = ['q', 'p', 't', 'b'].map(i => document.getElementById(i));
+         q.style.width = '200px'; p.clientWidth",
+    );
+    let before = web.stats().sync_layouts;
+    let r = eval(
+        &mut page,
+        &mut web,
+        "t.style.left = '50px'; b.textContent = 'mais'; p.clientWidth + ':' + p.offsetTop",
+    );
+    assert_eq!(r, "300:20");
+    assert_eq!(web.stats().sync_layouts, before, "nada fora da dica mudou");
+    let r = eval(
+        &mut page,
+        &mut web,
+        "var r = [t.offsetLeft];
+         t.style.left = '60px'; r.push(p.clientWidth, b.getBoundingClientRect().left);
+         t.style.position = 'static'; t.style.height = '30px'; p.style.height = 'auto';
+         r.push(p.clientHeight);
+         q.style.height = '70px'; t.style.width = '41px'; r.push(p.offsetTop);
+         t.style.position = 'absolute'; r.push(p.clientHeight);
+         t.style.left = '900px'; r.push(p.clientWidth, p.scrollWidth); r.join()",
+    );
+    assert_eq!(r, "50,300,60,30,70,0,300,941");
+}
+
+/// Medir um escondido não faz passar por nova a caixa dos outros.
+#[test]
+fn hidden_read_keeps_the_others_stale() {
+    let (mut page, mut web) = page_with(
+        "<body><i id=h style='display:none'></i><div id=a style='width:100px'></div>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let r = eval(
+        &mut page,
+        &mut web,
+        "var a = document.getElementById('a'), h = document.getElementById('h');
+         a.style.width = '70px'; h.offsetWidth + ':' + a.offsetWidth",
+    );
+    assert_eq!(r, "0:70");
+}
+
 #[test]
 fn hidden_element_geometry_skips_layout() {
     // Medir um elemento sem caixa (`display: none` nele ou num ancestral,

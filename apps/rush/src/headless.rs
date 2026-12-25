@@ -454,7 +454,7 @@ pub fn bench_scroll(
             &up.page,
             fonts,
         );
-        let mut region = changed;
+        let mut region = changed.into_iter().reduce(|a, b| a.union(&b));
         for f in &up.fixed {
             let r = raster::snap(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0));
             region = Some(region.map_or(r, |x| x.union(&r)));
@@ -516,7 +516,7 @@ pub fn bench_scroll(
         }
         let (work, changed) =
             raster.update(&live.tree, generation, (cw, ch), s, (0, 0), &up.page, fonts);
-        let mut region = changed;
+        let mut region = changed.into_iter().reduce(|a, b| a.union(&b));
         for f in &up.fixed {
             let r = raster::snap(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0));
             region = Some(region.map_or(r, |x| x.union(&r)));
@@ -680,7 +680,7 @@ pub fn bench_anim(
             &up.page,
             fonts,
         );
-        let mut region = changed;
+        let mut region = changed.into_iter().reduce(|a, b| a.union(&b));
         for f in &up.fixed {
             let r = raster::snap(f.outset(2.0));
             region = Some(region.map_or(r, |x| x.union(&r)));

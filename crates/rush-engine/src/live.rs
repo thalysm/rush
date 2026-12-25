@@ -171,15 +171,16 @@ pub struct Seen<'a> {
     live: &'a Live,
     doc: &'a Document,
     moves: rush_dom::NodeMap<Affine>,
+    /// Quem de `moves` está mais perto de cada nó.
+    near: rush_dom::Near,
 }
 
 impl Seen<'_> {
     fn put(&self, n: NodeId, mut a: Anchor) -> Anchor {
-        let mut up = (!self.moves.is_empty() && n.index() < self.doc.len()).then_some(n);
-        while let Some(n) = up {
-            if let Some(t) = self.moves.get(&n) {
-                a.rect = t.map_rect(&a.rect);
-            }
+        let mut up = (!self.moves.is_empty()).then_some(n);
+        let moved = |n: NodeId| self.moves.contains_key(&n);
+        while let Some(n) = up.and_then(|n| self.near.find(self.doc, n, moved)) {
+            a.rect = self.moves[&n].map_rect(&a.rect);
             up = self.doc.flat_parent(n);
         }
         a
@@ -281,6 +282,9 @@ pub struct Live {
     /// mudar transformação/opacidade deles não aparece, então não pede
     /// layout. O layout seguinte (quando a imagem chega) prepara de novo.
     blank_layers: rush_dom::NodeSet,
+    /// Quem saiu do lugar sem layout desde o último (ver [`Live::slide_of`]).
+    /// `true`: pode ter mudado até onde o contêiner dele rola.
+    slid: Vec<(NodeId, bool)>,
     color_nodes: rush_dom::fx::FxSet<(NodeId, Prop)>,
     /// Elementos cujo estilo o JS muda só no que dá para remendar
     /// (framer-motion, GSAP, WAAPI por JS reescrevendo o `style` a cada
@@ -658,6 +662,7 @@ impl Live {
             layer_nodes: rush_dom::NodeSet::default(),
             promoted: rush_dom::NodeSet::default(),
             blank_layers: rush_dom::NodeSet::default(),
+            slid: Vec::new(),
             color_nodes: Default::default(),
             hot: rush_dom::NodeMap::default(),
             match_dirty: Vec::new(),
@@ -1203,6 +1208,7 @@ impl Live {
                 moves.retain(|_, t| *t != Affine::IDENTITY);
                 moves
             },
+            near: Default::default(),
         }
     }
 
@@ -1334,6 +1340,19 @@ impl Live {
         (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
     }
 
+    /// O botão do mouse apertou ou soltou: `changed` é o que
+    /// [`rush_style::state::set_pressed`] devolveu.
+    pub fn pressed(
+        &mut self,
+        page: &Page,
+        changed: &[NodeId],
+        m: &dyn TextMeasurer,
+        now: f64,
+    ) -> Option<Update> {
+        let forced = anim::pressed_affected(&page.doc, &page.sheets, changed);
+        (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
+    }
+
     /// Recalcula a cascata (hover, DOM ou janela mudaram), inicia transições
     /// e decide entre remendar a display list e refazer o layout.
     fn restyle(
@@ -1424,6 +1443,15 @@ impl Live {
             }
             let was_hot = self.hot.get(&n).is_some_and(|h| h & HOT_LAYER != 0);
             mark_hot(&mut self.hot, page, n, old, cur);
+            // Um marcador que anda: o layout deste passo dá a camada, e os
+            // passos seguintes só a levam.
+            if !self.layer_nodes.contains(&n)
+                && !self.blank_layers.contains(&n)
+                && self.hot.len() < MAX_HOT
+                && self.slide_room(page, n, old, cur).is_some()
+            {
+                *self.hot.entry(n).or_insert(0) |= HOT_LAYER;
+            }
             // Segunda mudança de opacidade/transformação feita pelo JS num
             // elemento ainda sem camada (o `framer-motion` animando o
             // brilho do atlastreino.com a cada quadro): um layout agora
@@ -1451,8 +1479,9 @@ impl Live {
                 relayout = true;
                 if debug_enabled() {
                     eprintln!(
-                        "[live] layout por <{}> (cor marcada: {}): {}",
+                        "[live] layout por <{} class=\"{}\"> (cor marcada: {}): {}",
                         doc.tag(n).unwrap_or("?"),
+                        doc.element(n).and_then(|e| e.attr("class")).unwrap_or(""),
                         self.color_nodes.contains(&(n, Prop::Color)),
                         style_diff(old, cur)
                     );
@@ -1496,10 +1525,171 @@ impl Live {
             };
         }
         let mut up = Update::default();
+        for (n, old) in &changed {
+            let cur = self.base.shared(*n);
+            if let Some(by) = cur.and_then(|c| self.slide_of(page, *n, old, &c)) {
+                self.slide(*n, by, &mut up);
+            }
+        }
         for n in dirty {
             up.merge(self.patch_node(&page.doc, n, m, now));
         }
         up
+    }
+
+    /// Quanto `n` anda quando só `left`/`top` mudam, se nada mais muda com
+    /// ele: uma caixa vazia fora do fluxo, com camada própria, que não muda
+    /// até onde alguém rola. É o marcador que o script leva atrás do ponteiro
+    /// (a barra de tempo do YouTube): cada passo refazia o layout da página.
+    /// O `bool`: passou da borda de um `overflow: hidden`.
+    fn slide_of(
+        &self,
+        page: &Page,
+        n: NodeId,
+        old: &ComputedStyle,
+        cur: &ComputedStyle,
+    ) -> Option<((f32, f32), bool)> {
+        let by = self.slide_room(page, n, old, cur)?;
+        if self.blank_layers.contains(&n) {
+            return Some(by).filter(|by| !by.1);
+        }
+        let [layers, colors] = self.slots_of.get(&n)?;
+        let own = |i: &usize| {
+            let slot = &self.layers[*i];
+            match list_of(&self.tree, slot.fixed).get(slot.index) {
+                Some(DisplayItem::PushLayer(l)) => {
+                    l.backdrop.is_empty()
+                        && l.round_clip.is_none()
+                        && l.mask.is_none()
+                        && l.clip_path.is_none()
+                        // Só fundo, borda e sombra: um recorte ali é o de
+                        // quem está em volta, que fica.
+                        && list_of(&self.tree, slot.fixed)[slot.index + 1..]
+                            .iter()
+                            .take_while(|i| !matches!(i, DisplayItem::PopLayer))
+                            .all(|i| {
+                                !matches!(i, DisplayItem::Clip(_) | DisplayItem::PushLayer(_))
+                            })
+                }
+                _ => false,
+            }
+        };
+        let tiled = |i: &usize| self.colors[*i].origin.is_some();
+        (!layers.is_empty() && layers.iter().all(own) && !colors.iter().any(tiled)).then_some(by)
+    }
+
+    /// O mesmo, sem olhar se a camada já existe.
+    fn slide_room(
+        &self,
+        page: &Page,
+        n: NodeId,
+        old: &ComputedStyle,
+        cur: &ComputedStyle,
+    ) -> Option<((f32, f32), bool)> {
+        use rush_style::Len;
+        let doc = &page.doc;
+        if old.inset == cur.inset
+            || cur.position != Position::Absolute
+            || old.position != Position::Absolute
+            || cur.pseudo.is_some()
+            || cur.clips()
+            || cur.zoom() != 1.0
+            || !matches!(doc.tag(n), Some("div" | "span" | "i" | "b" | "a"))
+            || doc.children(n).next().is_some()
+            || doc.shadow_root(n).is_some()
+            || self.parts.contains_key(&n)
+        {
+            return None;
+        }
+        // Topo, direita, base, esquerda. Com o lado oposto dado, o tamanho
+        // (ou quem vence) também depende dele.
+        let along = |from: usize, to: usize| match (old.inset[from], cur.inset[from]) {
+            _ if old.inset[to] != cur.inset[to] => None,
+            (a, b) if a == b => Some(0.0),
+            (Len::Px(a), Len::Px(b)) if cur.inset[to] == Len::Auto => Some(b - a),
+            _ => None,
+        };
+        let by = (along(3, 1)?, along(0, 2)?);
+        let a = self.anchors.get(&n)?;
+        let up = |p: &NodeId| doc.flat_parent(*p);
+        let to = a.rect.translate(by.0, by.1);
+        let within =
+            |o: &Anchor| o.fixed == a.fixed && holds(&o.rect, &a.rect) && holds(&o.rect, &to);
+        // Os blocos de contenção, um dentro do outro, até quem recorta.
+        let mut skips = true;
+        let mut first = true;
+        for p in std::iter::successors(up(&n), up) {
+            let Some(s) = self.base.get(p) else { continue };
+            if skips && !(s.is_positioned() || s.contains_fixed()) {
+                continue;
+            }
+            let inside = self.anchors.get(&p).is_some_and(within);
+            if s.clips() {
+                let hides = s.overflow == [true; 2] && s.overflow_scroll == [false; 2];
+                return (inside || hides).then_some((by, !inside));
+            }
+            if std::mem::take(&mut first) && inside {
+                return Some((by, false));
+            }
+            skips = s.is_out_of_flow() && s.is_positioned();
+        }
+        None
+    }
+
+    /// Leva a caixa e a camada de `n` (ver [`Live::slide_of`]).
+    fn slide(&mut self, n: NodeId, ((dx, dy), out): ((f32, f32), bool), up: &mut Update) {
+        if let Some(a) = self.anchors.get_mut(&n) {
+            a.rect = a.rect.translate(dx, dy);
+        }
+        match self.slid.iter_mut().find(|s| s.0 == n) {
+            Some(s) => s.1 |= out,
+            None => self.slid.push((n, out)),
+        }
+        let layers = self.slots_of.get(&n).map(|s| s[0].clone());
+        for si in layers.unwrap_or_default() {
+            let LayerSlot {
+                fixed,
+                index,
+                ref chain,
+                ..
+            } = self.layers[si];
+            let (list, out) = match fixed {
+                true => (&mut self.tree.fixed, &mut up.fixed),
+                false => (&mut self.tree.items, &mut up.page),
+            };
+            let before = outer_in_list(list, index, chain);
+            let mut seen = false;
+            if let Some(DisplayItem::PushLayer(l)) = list.get_mut(index) {
+                seen = l.opacity > 0.0;
+                l.bounds = l.bounds.translate(dx, dy);
+                l.transform = l.transform.map(|t| t.shifted(dx, dy));
+            }
+            let mut open = 1;
+            for it in &mut list[index + 1..] {
+                match it {
+                    DisplayItem::PushLayer(_) => open += 1,
+                    DisplayItem::PopLayer => open -= 1,
+                    _ => {}
+                }
+                if open == 0 {
+                    break;
+                }
+                it.translate(dx, dy);
+            }
+            grow_chain(list, index, chain);
+            let after = outer_in_list(list, index, chain);
+            self.layers[si].last = after;
+            if seen {
+                out.extend([before, after].into_iter().filter(|r| !r.is_empty()));
+            }
+        }
+    }
+
+    /// Quem andou sem layout desde o último, com o lugar de agora, e se até
+    /// onde o contêiner dele rola pode ter mudado.
+    pub fn slid(&self) -> impl Iterator<Item = (NodeId, Anchor, bool)> + '_ {
+        let at = |(n, out): &(NodeId, bool)| self.anchors.get(n).map(|a| (*n, *a, *out));
+        self.slid.iter().filter_map(at)
     }
 
     /// Algum absoluto ou `fixed` dentro de `n` tem o bloco de contenção fora?
@@ -1546,6 +1736,12 @@ impl Live {
     /// A mudança de estilo de `n` cabe num remendo da display list?
     fn can_patch(&self, page: &Page, n: NodeId, old: &ComputedStyle, cur: &ComputedStyle) -> bool {
         let (mut a, mut b) = (old.clone(), cur.clone());
+        if old.inset != cur.inset {
+            if self.slide_of(page, n, old, cur).is_none() {
+                return false;
+            }
+            a.inset = b.inset;
+        }
         for s in [&mut a, &mut b] {
             let color = s.color;
             normalize_patchable(s);
@@ -1592,6 +1788,10 @@ impl Live {
         }
         for p in Prop::ALL {
             if anim::read(p, old) == anim::read(p, cur) {
+                continue;
+            }
+            // Andou sem mudar mais nada (`slide_of`, acima).
+            if matches!(p, Prop::Left | Prop::Top) {
                 continue;
             }
             let ok = if p.is_layer() {
@@ -2474,6 +2674,7 @@ impl Live {
         self.hot.retain(|n, _| self.base.get(*n).is_some());
         self.layer_nodes.clear();
         self.blank_layers.clear();
+        self.slid.clear();
         self.color_nodes.clear();
         self.color_heirs.clear();
 
@@ -3784,6 +3985,11 @@ fn find_layer(list: &[DisplayItem], owner: u32) -> Option<(usize, Vec<usize>)> {
 
 /// Garante que as camadas ancestrais cubram a camada em `index` depois de
 /// ela mudar de transformação (o buffer delas é do tamanho dos limites).
+/// `r` inteiro dentro de `outer`?
+fn holds(outer: &Rect, r: &Rect) -> bool {
+    r.x >= outer.x && r.y >= outer.y && r.right() <= outer.right() && r.bottom() <= outer.bottom()
+}
+
 fn grow_chain(list: &mut [DisplayItem], index: usize, chain: &[usize]) {
     let mut child = match list.get(index) {
         Some(DisplayItem::PushLayer(l)) => l.outer_bounds(),
@@ -4079,6 +4285,81 @@ mod tests {
         seen.extend(up.page);
         let hit = |x: f32| seen.iter().any(|r| r.contains(x, 10.0));
         assert!(hit(10.0) && hit(140.0), "{seen:?}");
+    }
+
+    /// O marcador da barra de tempo do YouTube segue o ponteiro: anda sem
+    /// layout, e fica igual a um layout do zero.
+    #[test]
+    fn an_empty_marker_follows_the_pointer_without_a_layout() {
+        let mut p = page(
+            "<style>body{margin:0} #bar{position:relative;width:300px;height:20px;margin:30px}
+             div>div{position:absolute;top:0;width:10px;height:8px;background:red;
+             border:1px solid blue}
+             #m:hover,#w:hover{opacity:.9}
+             p{position:relative;width:300px;height:20px;margin:0}
+             i{position:absolute;top:0;width:100%;height:8px;background:red}
+             #h{overflow:hidden} #s{overflow:auto}</style>
+             <div id=bar><div id=m style='left:5px;transform:scaleX(.5)'></div>
+             <div id=w style='left:5px'>x</div></div>
+             <p id=h><i id=k style='left:5px'></i></p>
+             <p id=s><i id=o style='left:5px'></i></p>",
+        );
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut l = Live::new_with_boxes(&p, 400.0, 300.0, &Mono, 0.0, true);
+        let (m, w, k) = (el(&p, "m"), el(&p, "w"), el(&p, "k"));
+        let o = el(&p, "o");
+        let mut go = |l: &mut Live, n, style: &str| {
+            p.doc.set_attr(n, "style", style);
+            l.invalidate_attr(&p, n, "style");
+            let up = l.frame(&p, 10.0, view, &Mono);
+            let new = Live::new_with_boxes(&p, 400.0, 300.0, &Mono, 0.0, true);
+            assert_eq!(l.anchors[&n].rect, new.anchors[&n].rect, "{style}");
+            // O do zero ainda não sabe quem o script move.
+            let flat = |l: &Live| -> Vec<DisplayItem> {
+                let layer = |i: &DisplayItem| {
+                    matches!(
+                        i,
+                        DisplayItem::PushLayer(_) | DisplayItem::PopLayer | DisplayItem::Clip(_)
+                    )
+                };
+                l.tree.items.iter().filter(|i| !layer(i)).cloned().collect()
+            };
+            assert_eq!(flat(l), flat(&new), "{style}");
+            let of = |l: &Live| {
+                let layer = find_layer(l, n)?;
+                Some(rush_gfx::Layer {
+                    live: false,
+                    ..layer
+                })
+            };
+            if let (Some(a), Some(b)) = (of(l), of(&new)) {
+                assert_eq!(a, b, "{style}");
+            }
+            up
+        };
+        let up = go(&mut l, m, "left:105px;transform:scaleX(.5)");
+        assert!(!up.full);
+        for x in [30.0 + 5.0 + 6.0, 30.0 + 105.0 + 6.0] {
+            assert!(up.page.iter().any(|r| r.contains(x, 34.0)), "{up:?}");
+        }
+        assert_eq!(l.slid().map(|s| s.0).collect::<Vec<_>>(), [m]);
+        // De novo, com outra transformação e para baixo.
+        assert!(!go(&mut l, m, "left:55px;top:4px;transform:scaleX(.8)").full);
+        // Fora da barra a página pode crescer; com texto dentro, as linhas
+        // mudam; preso dos dois lados, o tamanho.
+        assert!(go(&mut l, m, "left:500px").full);
+        assert!(l.slid().next().is_none());
+        assert!(go(&mut l, w, "left:50px").full);
+        // Sem camada, o primeiro passo a pede.
+        assert!(go(&mut l, k, "left:50px").full);
+        assert!(!go(&mut l, k, "left:60px").full);
+        // Passa da borda de quem recorta; num contêiner que rola, a barra
+        // de rolagem depende disso.
+        assert!(l.slid().any(|s| s.0 == k && s.2));
+        assert!(go(&mut l, o, "left:50px").full);
+        assert!(go(&mut l, o, "left:60px").full);
+        assert!(go(&mut l, m, "left:50px;right:9px").full);
+        assert!(go(&mut l, m, "left:60px;right:9px").full);
     }
 
     /// react.dev: a lupa posicionada antes do campo sumia atrás dele, só
@@ -5007,17 +5288,33 @@ mod tests {
     #[test]
     fn incremental_has_matches_a_full_cascade() {
         for seed in 1..=6 {
-            random_changes(seed, seed % 2 == 0);
+            random_changes(seed, HAS, seed % 2 == 0);
         }
     }
 
-    fn random_changes(seed: u32, nested: bool) {
-        let css = ".a:has(.b) .c{color:rgb(1,0,0)} .a:has(> .b) > .d{width:2px}\
+    /// Apertar e soltar ao acaso, sem `:has(:active)` (que refaz a
+    /// vizinhança toda): só quem as regras com `:active` alcançam muda.
+    #[test]
+    fn a_press_restyles_like_the_full_cascade() {
+        let css = ".a:active{color:rgb(1,0,0)} .b:active .c{width:2px} .c:active > .d{height:3px}\
+            .a:active + .b{margin-left:4px} .d:active ~ .a .c{padding-left:5px}\
+            .b:not(:active) .d{margin-top:6px} :is(.a:active, .c) .b{top:1px}\
+            .c:where(.a:active .c, .d) .a{left:2px} [title]:active{padding-top:7px}\
+            #r:active .d.c{right:3px} .d:active:hover{bottom:1px}\
+            .c:not(.b:active .c){margin-right:2px}";
+        for seed in 11..=18 {
+            random_changes(seed, css, false);
+        }
+    }
+
+    const HAS: &str = ".a:has(.b) .c{color:rgb(1,0,0)} .a:has(> .b) > .d{width:2px}\
             .b:has(+ .c) ~ .a{height:3px} body:has(.d.c) .b{margin-left:4px}\
             .c:has(~ .a .b) .d{padding-left:5px} .d:has(.a .b){margin-top:6px}\
             .a:not(:has(.c)) .b{padding-top:7px} .b:has([title]) + .c .a{margin-right:8px}\
             .d:has(> :first-child.a) .c{top:1px} .b:has(.c:only-child) + .b{left:2px}\
             :has(:active) .d{bottom:3px} .c:has(.a:hover) .b{bottom:4px}";
+
+    fn random_changes(seed: u32, css: &str, nested: bool) {
         let more = if nested {
             ".c:has(.a:has(.b) .d) .b{padding-right:9px}"
         } else {
@@ -5046,7 +5343,7 @@ mod tests {
                     6 => {
                         let on = (at != root).then_some(at);
                         let hit = rush_style::state::set_pressed(&p.doc, &p.sheets, on);
-                        l.states_changed(&p, &hit, &Mono, step as f64);
+                        l.pressed(&p, &hit, &Mono, step as f64);
                     }
                     7 => {
                         let to = (rnd(20) as f32, rnd(60) as f32);

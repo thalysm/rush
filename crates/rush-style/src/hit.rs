@@ -222,8 +222,7 @@ pub fn hits_at(
         found.push((n, steps(doc, styles, n)));
     }
     if found.len() > 1 {
-        let order = preorder(doc);
-        found.sort_by(|a, b| compare(b, a, &order));
+        found.sort_by(|a, b| compare(doc, b, a));
     }
     found.into_iter().map(|(n, _)| n).collect()
 }
@@ -283,12 +282,7 @@ fn steps(doc: &Document, styles: Option<&Styles>, n: NodeId) -> Vec<Step> {
     out
 }
 
-fn compare(
-    a: &(NodeId, Vec<Step>),
-    b: &(NodeId, Vec<Step>),
-    order: &rush_dom::NodeMap<u32>,
-) -> Ordering {
-    let seq = |n: NodeId| order.get(&n).copied().unwrap_or(u32::MAX);
+fn compare(doc: &Document, a: &(NodeId, Vec<Step>), b: &(NodeId, Vec<Step>)) -> Ordering {
     let mut i = 0;
     loop {
         match (a.1.get(i), b.1.get(i)) {
@@ -299,7 +293,7 @@ fn compare(
                 }
                 return (p.z, p.lifted, p.top)
                     .cmp(&(q.z, q.lifted, q.top))
-                    .then_with(|| seq(p.node).cmp(&seq(q.node)));
+                    .then_with(|| doc.deep_order(p.node, q.node));
             }
             // O próprio dono do contexto pinta embaixo de tudo que está
             // dentro, até do `z-index` negativo.
@@ -308,14 +302,6 @@ fn compare(
             (None, None) => return Ordering::Equal,
         }
     }
-}
-
-fn preorder(doc: &Document) -> rush_dom::NodeMap<u32> {
-    doc.deep_nodes()
-        .into_iter()
-        .filter(|&n| doc.element(n).is_some())
-        .zip(0u32..)
-        .collect()
 }
 
 #[cfg(test)]

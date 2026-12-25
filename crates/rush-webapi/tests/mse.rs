@@ -156,6 +156,38 @@ fn media_source_appends_fragmented_mp4() {
         eval(&mut page, &mut web, "log.join(' | ') + ' | ' + v.seeking"),
         "s:true | seeking | seeked | canplay | false"
     );
+
+    // Pausar e voltar com os dados já na página: `playing` a cada volta (o
+    // player do YouTube ficava no modo pausado e não pausava mais).
+    eval(
+        &mut page,
+        &mut web,
+        "log = []; ['play', 'playing', 'pause', 'waiting'].forEach(k => \
+         v.addEventListener(k, () => log.push(k))); v.play()",
+    );
+    let state = |page: &mut Page, web: &mut WebRuntime, at: f64, paused: bool| {
+        let id = page
+            .doc
+            .descendants(rush_dom::NodeId::ROOT)
+            .find(|&n| page.doc.tag(n) == Some("video"))
+            .expect("vídeo")
+            .0;
+        web.apply_media_state(page, id, 4, 2.0, at, paused, false, false);
+        settle(page, web);
+    };
+    state(&mut page, &mut web, 1.0, false);
+    state(&mut page, &mut web, 1.1, false);
+    for _ in 0..2 {
+        eval(&mut page, &mut web, "v.pause()");
+        state(&mut page, &mut web, 1.2, true);
+        eval(&mut page, &mut web, "v.play()");
+        state(&mut page, &mut web, 1.3, false);
+    }
+    settle(&mut page, &mut web);
+    assert_eq!(
+        eval(&mut page, &mut web, "log.join()"),
+        "play,playing,pause,play,playing,pause,play,playing"
+    );
 }
 
 /// A página não disse a duração: vale a do segmento de inicialização.

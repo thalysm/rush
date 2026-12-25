@@ -206,22 +206,31 @@ fn above(
 /// A camada por cima de um vídeo que não cobre a caixa inteira: a página em
 /// volta dele também. Pintada com o vídeo preto e com ele branco, a diferença
 /// é quanto do vídeo aparece em cada pixel. `paint(cor do vídeo, tela)`.
-/// Só o pedaço `part` de `px` muda.
-fn matte(px: &mut [u32], (w, h): (u32, u32), part: &IRect, paint: impl Fn(u32, &mut Canvas)) {
+/// `under` pinta o que fica atrás dele, igual nas duas: uma vez só (o brilho
+/// desfocado em volta do player custava mais que todo o resto).
+/// Só o pedaço `part` de `px` (`w` por linha) muda, e as telas são do tamanho
+/// dele: o canto delas é o de `part`.
+fn matte(
+    px: &mut [u32],
+    w: u32,
+    part: &IRect,
+    under: impl Fn(&mut Canvas),
+    paint: impl Fn(u32, &mut Canvas),
+) {
+    let mut back = vec![0u32; part.w as usize * part.h as usize];
+    under(&mut Canvas::new(&mut back, part.w, part.h));
     let run = |color: u32| {
-        let mut px = vec![0u32; px.len()];
-        let mut c = Canvas::new(&mut px, w, h);
-        c.set_clip(to_rect(part));
-        paint(color, &mut c);
+        let mut px = back.clone();
+        paint(color, &mut Canvas::new(&mut px, part.w, part.h));
         px
     };
     // As camadas mudam nas duas pinturas: guardá-las só tiraria as da página.
     let (black, white) = rush_paint::without_cache(|| (run(0xff00_0000), run(0xffff_ffff)));
     for y in part.y..part.y + part.h {
         let at = (y * w + part.x) as usize;
-        let row = at..at + part.w as usize;
-        let from = black[row.clone()].iter().zip(&white[row.clone()]);
-        for (o, (b, w)) in px[row].iter_mut().zip(from) {
+        let src = ((y - part.y) * part.w) as usize..((y - part.y + 1) * part.w) as usize;
+        let from = black[src.clone()].iter().zip(&white[src]);
+        for (o, (b, w)) in px[at..at + part.w as usize].iter_mut().zip(from) {
             // As pontas são exatas, apesar dos arredondamentos das camadas.
             let a = match (w >> 8 & 0xff).saturating_sub(b >> 8 & 0xff) {
                 0..=2 => 255,
@@ -234,22 +243,43 @@ fn matte(px: &mut [u32], (w, h): (u32, u32), part: &IRect, paint: impl Fn(u32, &
     }
 }
 
+/// Onde começa o item solto ou a camada de fora que contém `list[at]`, e o
+/// `Clip` que vale ali.
+fn split(list: &[DisplayItem], at: usize) -> (usize, Option<Rect>) {
+    let (mut start, mut open, mut clip) = (0, 0usize, None);
+    for (i, it) in list[..=at].iter().enumerate() {
+        if open == 0 {
+            start = i;
+        }
+        match it {
+            DisplayItem::PushLayer(_) => open += 1,
+            DisplayItem::PopLayer => open = open.saturating_sub(1),
+            DisplayItem::Clip(c) if open == 0 => clip = *c,
+            _ => {}
+        }
+    }
+    (start, clip)
+}
+
 pub(super) fn to_rect(r: &IRect) -> Rect {
     Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)
 }
 
 /// O que o dano alcança de `vis`, a partir do canto dele, em pixels inteiros.
-fn damaged(vis: &Rect, damage: &[Rect]) -> Option<IRect> {
+fn damaged(vis: &Rect, damage: &[Rect]) -> Vec<IRect> {
     let hit = |r: &Rect| Some(r.intersect(vis)).filter(|x| x.w > 0.0 && x.h > 0.0);
-    let all = damage.iter().filter_map(hit).reduce(|a, b| a.union(&b))?;
-    let (x, y) = ((all.x - vis.x).floor(), (all.y - vis.y).floor());
-    let (x1, y1) = ((all.right() - vis.x).ceil(), (all.bottom() - vis.y).ceil());
-    Some(IRect {
-        x: x as u32,
-        y: y as u32,
-        w: (x1.min(vis.w) - x) as u32,
-        h: (y1.min(vis.h) - y) as u32,
-    })
+    let parts = raster::coalesce(damage.iter().filter_map(hit).collect());
+    let whole = |r: &Rect| {
+        let (x, y) = ((r.x - vis.x).floor(), (r.y - vis.y).floor());
+        let (x1, y1) = ((r.right() - vis.x).ceil(), (r.bottom() - vis.y).ceil());
+        IRect {
+            x: x as u32,
+            y: y as u32,
+            w: (x1.min(vis.w) - x) as u32,
+            h: (y1.min(vis.h) - y) as u32,
+        }
+    };
+    parts.iter().map(whole).collect()
 }
 
 /// Os vídeos visíveis deste quadro. A camada por cima só vai quando muda
@@ -321,37 +351,44 @@ pub(super) fn layers(
             };
             let d = [dest.x, dest.y, dest.w, dest.h];
             let last = shown.remove(&id).filter(|l| l.clip == clip && l.dest == d);
-            let part = match last {
+            let parts = match last {
                 Some(_) => damaged(&vis, damage),
-                None => Some(IRect { x: 0, y: 0, ..clip }),
+                None => vec![IRect { x: 0, y: 0, ..clip }],
             };
             let mut px = match last {
                 Some(l) => l.overlay,
                 None => vec![0u32; clip.w as usize * clip.h as usize],
             };
-            if let Some(part) = &part {
+            for part in &parts {
                 let size = (clip.w, clip.h);
                 let here = (dx - vis.x, dy - vis.y);
                 if p.partial {
-                    let r = Rect::new(0.0, 0.0, vis.w, vis.h);
-                    matte(&mut px, size, part, |color, c| {
-                        let mut mine = list.clone();
-                        if let DisplayItem::Image { image, .. } = &mut mine[i] {
+                    let r = Rect::new(0.0, 0.0, part.w as f32, part.h as f32);
+                    let (start, cut) = split(list, i);
+                    let (x, y) = (vis.x + part.x as f32, vis.y + part.y as f32);
+                    let (here, at_page) = ((dx - x, dy - y), (page.0 - x, page.1 - y));
+                    let under = |c: &mut Canvas| {
+                        c.fill_rect(r, Color::WHITE);
+                        c.fill_rect(r, tree.background);
+                        if fixed {
+                            c.draw_list(&tree.items, at_page.0, at_page.1, s, fonts);
+                        }
+                        c.draw_list(&list[..start], here.0, here.1, s, fonts);
+                    };
+                    matte(&mut px, clip.w, part, under, |color, c| {
+                        let mut mine = vec![DisplayItem::Clip(cut)];
+                        mine.extend_from_slice(&list[start..]);
+                        if let DisplayItem::Image { image, .. } = &mut mine[i - start + 1] {
                             *image = Arc::new(Image {
                                 width: 1,
                                 height: 1,
                                 px: vec![color],
                             });
                         }
-                        c.fill_rect(r, Color::WHITE);
-                        c.fill_rect(r, tree.background);
-                        let (items, top) = match fixed {
-                            true => (&tree.items, &mine),
-                            false => (&mine, &tree.fixed),
-                        };
-                        let under = (page.0 - vis.x, page.1 - vis.y);
-                        c.draw_list(items, under.0, under.1, s, fonts);
-                        c.draw_list(top, -vis.x, -vis.y, s, fonts);
+                        c.draw_list(&mine, here.0, here.1, s, fonts);
+                        if !fixed {
+                            c.draw_list(&tree.fixed, -x, -y, s, fonts);
+                        }
                     });
                 } else {
                     above(&mut px, size, part, list, i, here, s, fonts);
@@ -362,7 +399,7 @@ pub(super) fn layers(
                     }
                 }
             }
-            let overlay = part.map(|_| px.clone());
+            let overlay = (!parts.is_empty()).then(|| px.clone());
             let kept = Composed {
                 clip,
                 dest: d,
@@ -429,6 +466,28 @@ mod tests {
         assert_eq!(moved.rect, Rect::new(15.0, 17.0, 20.0, 10.0));
     }
 
+    #[test]
+    fn what_is_under_the_video_is_everything_before_its_layer() {
+        let cut = Rect::new(0.0, 0.0, 9.0, 9.0);
+        let open = || DisplayItem::PushLayer(Box::new(Layer::new(cut)));
+        let list = [
+            video(Radii::ZERO),
+            open(),
+            DisplayItem::Clip(None),
+            DisplayItem::PopLayer,
+            DisplayItem::Clip(Some(cut)),
+            open(),
+            open(),
+            DisplayItem::PopLayer,
+            video(Radii::ZERO),
+            DisplayItem::PopLayer,
+            video(Radii::ZERO),
+        ];
+        assert_eq!(split(&list, 0), (0, None));
+        assert_eq!(split(&list, 8), (5, Some(cut)));
+        assert_eq!(split(&list, 10), (10, Some(cut)));
+    }
+
     struct NoText;
     impl GlyphSource for NoText {
         fn for_each_glyph(
@@ -465,17 +524,30 @@ mod tests {
             Rect::new(20.0, 20.0, 15.5, 5.0),
             Rect::new(20.0, 25.0, 15.5, 4.5),
         ];
-        let part = damaged(&vis, &damage).expect("dano à vista");
+        let parts = damaged(&vis, &damage);
+        let [part] = &parts[..] else {
+            panic!("duas áreas vizinhas são uma: {parts:?}")
+        };
         assert_eq!((part.x, part.y, part.w, part.h), (20, 20, 16, 10));
-        assert!(damaged(&vis, &[Rect::new(60.0, 0.0, 9.0, 9.0)]).is_none());
+        assert!(damaged(&vis, &[Rect::new(60.0, 0.0, 9.0, 9.0)]).is_empty());
+        let big = Rect::new(0.0, 0.0, 2000.0, 2000.0);
+        let corners = [(0.0, 0.0), (1900.0, 1900.0)].map(|(x, y)| Rect::new(x, y, 90.0, 90.0));
+        assert_eq!(damaged(&big, &corners).len(), 2);
         let over = |px: &mut [u32], part: &IRect, bar: f32| {
             above(px, (w, h), part, &scene(bar), 0, (0.0, 0.0), 1.0, &NoText)
         };
         let mask = |px: &mut [u32], part: &IRect, bar: f32| {
-            matte(px, (w, h), part, |color, c| {
-                c.fill_rect(vis, Color::rgb(color as u8, 90, 10));
-                c.draw_list(&scene(bar)[1..], 0.0, 0.0, 1.0, &NoText);
-            })
+            let (x, y) = (part.x as f32, part.y as f32);
+            matte(
+                px,
+                w,
+                part,
+                |_| {},
+                |color, c| {
+                    c.fill_rect(vis, Color::rgb(color as u8, 90, 10));
+                    c.draw_list(&scene(bar)[1..], -x, -y, 1.0, &NoText);
+                },
+            )
         };
         type Kind<'a> = &'a dyn Fn(&mut [u32], &IRect, f32);
         let kinds: [Kind; 2] = [&over, &mask];
@@ -484,7 +556,7 @@ mod tests {
             paint(&mut kept, &whole, 15.0);
             paint(&mut new, &whole, 30.5);
             assert!(kept != new);
-            paint(&mut kept, &part, 30.5);
+            paint(&mut kept, part, 30.5);
             assert!(kept == new);
         }
     }
@@ -515,7 +587,7 @@ mod tests {
         };
         let mut over = vec![0; 1200];
         let part = IRect { x: 0, y: 0, w, h };
-        matte(&mut over, (w, h), &part, paint);
+        matte(&mut over, w, &part, |_| {}, paint);
         let mut want = vec![0; 1200];
         paint(0xffc8_6432, &mut Canvas::new(&mut want, w, h));
         for (o, want) in over.iter().zip(&want) {

@@ -31,7 +31,7 @@ pub(crate) fn rect_of(_rt: &Runtime, id: NodeId) -> Option<BoxRect> {
 /// Caixa em coordenadas da janela (`getBoundingClientRect`).
 fn client_rect(s: &mut State, id: NodeId) -> Option<BoxRect> {
     s.geometry_used = true;
-    let b = rect_in_sync(s, id)?;
+    let b = box_in_sync(s, id)?;
     Some(to_window(s, id, b))
 }
 
@@ -161,6 +161,21 @@ pub(crate) fn placed(s: &State, id: NodeId, mut b: BoxRect) -> BoxRect {
             let r = t.map_rect(&rush_gfx::Rect::new(b.x, b.y, b.w, b.h));
             (b.x, b.y, b.w, b.h) = (r.x, r.y, r.w, r.h);
         }
+        up = s.doc.flat_parent(n);
+    }
+    b
+}
+
+/// Como [`placed`], para perguntar por muitos: `near` guarda quem já subiu.
+pub(crate) fn placed_by(s: &State, near: &rush_dom::Near, id: NodeId, mut b: BoxRect) -> BoxRect {
+    if s.boxes_own || s.moves.is_empty() {
+        return b;
+    }
+    let mut up = Some(id);
+    let moved = |n: NodeId| s.moves.contains_key(&n);
+    while let Some(n) = up.and_then(|n| near.find(&s.doc, n, moved)) {
+        let r = s.moves[&n].map_rect(&rush_gfx::Rect::new(b.x, b.y, b.w, b.h));
+        (b.x, b.y, b.w, b.h) = (r.x, r.y, r.w, r.h);
         up = s.doc.flat_parent(n);
     }
     b
@@ -375,7 +390,7 @@ fn spend(s: &mut State, ms: f64) {
 pub(crate) fn forget_layout(s: &mut State) {
     if let Some(c) = s.sync_styles.as_mut() {
         c.layout_cache.clear();
-        c.moved = true;
+        c.moved.all = true;
     }
 }
 
@@ -389,7 +404,62 @@ pub(crate) fn images_arrived(
         let users = rush_engine::image_users(doc, &c.styles, keys);
         c.layout_cache.invalidate_nodes(doc, &users);
         // Estilos atrasados podem não citar uma imagem que já é usada.
-        c.moved = true;
+        c.moved.all = true;
+    }
+}
+
+/// As caixas do motor chegaram, medidas com o documento `doc`.
+pub(crate) fn boxes_arrived(s: &mut State, doc: &rush_dom::Document) {
+    if let Some(c) = s.sync_styles.as_mut() {
+        if c.doc == (doc.serial(), doc.journal_pos()) && c.sheets_gen == s.sheets_gen {
+            c.moved = Moved::default();
+        }
+    }
+}
+
+/// Quem pode ter saído do lugar desde que as caixas foram medidas.
+#[derive(Default)]
+struct Moved {
+    /// Qualquer um.
+    all: bool,
+    /// Só quem está dentro destes, que saíram do fluxo: o que muda neles não
+    /// empurra ninguém de fora.
+    inside: rush_dom::NodeSet,
+}
+
+impl Moved {
+    fn none(&self) -> bool {
+        !self.all && self.inside.is_empty()
+    }
+
+    /// Algo em `n` mudou (`old`: o estilo dele, que era este).
+    fn mark(
+        &mut self,
+        doc: &rush_dom::Document,
+        styles: &rush_style::Styles,
+        n: NodeId,
+        old: Option<&ComputedStyle>,
+    ) {
+        use rush_style::Display;
+        let mut cur = Some(n).filter(|n| n.index() < doc.len());
+        while let Some(c) = cur.filter(|_| !self.all) {
+            let was = old.filter(|_| c == n);
+            if let Some(st) = styles.get(c).filter(|_| doc.element(c).is_some()) {
+                // Quem não aparece não ocupa lugar.
+                if st.display == Display::None && was.map_or(true, |w| w.display == Display::None) {
+                    return;
+                }
+                let loose = |s: &ComputedStyle| {
+                    s.is_out_of_flow() && !matches!(s.display, Display::None | Display::Contents)
+                };
+                if loose(st) && was.map_or(true, loose) {
+                    self.inside.insert(c);
+                    return;
+                }
+            }
+            cur = doc.flat_parent(c);
+        }
+        self.all = true;
     }
 }
 
@@ -416,8 +486,8 @@ pub(crate) struct SyncStyles {
     layout_cache: rush_layout::LayoutCache,
     /// Quem teve valores animados postos no estilo do último layout.
     animated: Vec<NodeId>,
-    /// Alguma mudança desde o último layout síncrono pode ter movido caixas.
-    moved: bool,
+    /// O que mudou desde o último layout síncrono pode ter movido estes.
+    moved: Moved,
     /// Quem está dentro de um `display: none`, à medida que perguntam.
     pub(crate) hidden: rush_style::hidden::Hidden,
     /// Regras que casam cada elemento, à medida que perguntam.
@@ -649,7 +719,6 @@ fn refresh_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             return;
         }
         let log = same.then(|| doc.changes_since(c.doc.1)).flatten();
-        c.moved |= log.is_some_and(|l| l.iter().any(|ch| moves_boxes(doc, ch)));
         let forced = log
             .and_then(|ch| forced_nodes(doc, &c.inv, ch))
             .map(|mut f| {
@@ -691,10 +760,23 @@ fn refresh_styles(s: &mut State, ctx: &rush_style::StyleContext) {
                     Change::Full => c.layout_cache.clear(),
                 }
             }
-            c.moved |= changed.iter().any(|(n, old)| {
+            for ch in log.into_iter().flatten().filter(|c| moves_boxes(doc, c)) {
+                use rush_dom::Change;
+                match ch {
+                    // Um filho a mais ou a menos é com o pai, que vem em
+                    // outra mudança.
+                    Change::Attr { node, .. } | Change::Subtree(node) | Change::Children(node) => {
+                        c.moved.mark(doc, &c.styles, *node, None);
+                    }
+                    Change::Full => c.moved.all = true,
+                }
+            }
+            for (n, old) in &changed {
                 let cur = c.styles.get(*n);
-                cur.map_or(true, |cur| rush_engine::live::moves_boxes(old, cur))
-            });
+                if cur.map_or(true, |cur| rush_engine::live::moves_boxes(old, cur)) {
+                    c.moved.mark(doc, &c.styles, *n, Some(old));
+                }
+            }
             let moved: Vec<NodeId> = changed.iter().map(|(n, _)| *n).collect();
             c.layout_cache.invalidate_nodes(doc, &moved);
             c.doc.1 = doc.journal_pos();
@@ -743,7 +825,10 @@ fn refresh_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         vars: s.animated_vars.clone(),
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
-        moved: true,
+        moved: Moved {
+            all: true,
+            ..Default::default()
+        },
         animated: Vec::new(),
         hidden: Default::default(),
         matched: Default::default(),
@@ -778,7 +863,10 @@ pub(crate) fn seed_styles(s: &mut State, seed: rush_engine::live::StyleSeed) {
         vars: Default::default(),
         inv: seed.invalidation,
         layout_cache: rush_layout::LayoutCache::new(),
-        moved: true,
+        moved: Moved {
+            all: true,
+            ..Default::default()
+        },
         animated: Vec::new(),
         hidden: Default::default(),
         matched: Default::default(),
@@ -902,7 +990,7 @@ fn flush_once(s: &mut State, want: Option<NodeId>) -> bool {
         return false;
     };
     let texts = crate::edit::wants_texts(s);
-    if !std::mem::replace(&mut c.moved, false)
+    if std::mem::take(&mut c.moved).none()
         && !texts
         && !s.anim_boxes
         && s.sync_layout_sheets_gen == s.sheets_gen
@@ -999,6 +1087,7 @@ fn flush_once(s: &mut State, want: Option<NodeId>) -> bool {
         b.size = [sc.rect.w, sc.rect.h];
     }
     s.sync_layout_sheets_gen = s.sheets_gen;
+    s.extents_old = false;
     if texts {
         crate::edit::keep_tree(s, epoch, &tree);
     }
@@ -1037,6 +1126,9 @@ pub(crate) fn hits_now(s: &mut State, x: f32, y: f32) -> Vec<NodeId> {
 
 /// Como `rect_in`, com um layout síncrono antes se o documento mudou desde
 /// que as caixas foram medidas.
+///
+/// As outras medidas da página ficam em dia também (o quanto se rola, as
+/// caixas de dentro); quem só quer a de `id` usa [`box_in_sync`].
 pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
     if Some(id) == s.doc.document_element() {
         return rect_in(s, id);
@@ -1044,11 +1136,6 @@ pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
     if needs_sync_layout(s, id) {
         let t0 = std::time::Instant::now();
         if !flush_sync_layout_for(s, Some(id)) {
-            // Sem caixa: as próximas leituras na mesma época não refazem
-            // nada (`needs_sync_layout` compara a época das caixas).
-            if let Some((epoch, _)) = s.boxes.as_mut() {
-                *epoch = s.doc.epoch();
-            }
             if debug_geometry() {
                 eprintln!(
                     "[geom] <{}> sem caixa (display: none): {:.1} ms",
@@ -1074,6 +1161,42 @@ pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
         }
     }
     rect_in(s, id)
+}
+
+/// A caixa de `id`. Se o que mudou está todo dentro de quem saiu do fluxo (a
+/// dica e a barra de tempo de um vídeo), a de quem está fora ainda vale, e
+/// nada é diagramado.
+pub(crate) fn box_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
+    let root = Some(id) == s.doc.document_element();
+    if !root && needs_sync_layout(s, id) && !still_there(s, id) {
+        return rect_in_sync(s, id);
+    }
+    rect_in(s, id)
+}
+
+/// As caixas são antigas, mas nada do que mudou alcança `id`?
+fn still_there(s: &mut State, id: NodeId) -> bool {
+    if s.anim_boxes || s.boxes.is_none() || crate::edit::wants_texts(s) {
+        return false;
+    }
+    crate::sheets::ensure(s);
+    if s.sync_layout_sheets_gen != s.sheets_gen {
+        return false;
+    }
+    let ctx = rush_style::StyleContext {
+        viewport_w: s.viewport.0,
+        viewport_h: s.viewport.1,
+        dark: s.dark,
+    };
+    sync_styles(s, &ctx);
+    let Some(moved) = s.sync_styles.as_ref().map(|c| &c.moved) else {
+        return false;
+    };
+    let up = |&n: &NodeId| s.doc.flat_parent(n);
+    !moved.none()
+        && !moved.all
+        && !hidden_in_sync_styles(s, id)
+        && !std::iter::successors(Some(id), up).any(|n| moved.inside.contains(&n))
 }
 
 /// `RUSH_DEBUG_GEOMETRY=1`: cada layout síncrono pedido pelo JS no stderr.
@@ -1284,11 +1407,14 @@ pub(crate) fn reachable(s: &State, id: NodeId, to: [f32; 2]) -> [f32; 2] {
 
 macro_rules! dim {
     ($name:ident, |$s:ident, $id:ident, $b:ident| $e:expr) => {
+        dim!($name, box_in_sync, |$s, $id, $b| $e);
+    };
+    ($name:ident, $flush:ident, |$s:ident, $id:ident, $b:ident| $e:expr) => {
         fn $name(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
             let $id = this_node(rt, this)?;
             let v = with(|$s| {
                 $s.geometry_used = true;
-                let $b = rect_in_sync($s, $id).unwrap_or_default();
+                let $b = $flush($s, $id).unwrap_or_default();
                 if $s.styles().is_none() {
                     crate::computed::ensure_styles($s);
                 }
@@ -1380,16 +1506,37 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
     [right - left, bottom - top]
 }
 
-dim!(scroll_width, |s, id, b| if is_root_scroller(s, id) {
-    s.doc_width.max(s.viewport.0)
-} else {
-    content_extent(s, id, b)[0]
-});
-dim!(scroll_height, |s, id, b| if is_root_scroller(s, id) {
-    s.doc_height.max(s.viewport.1)
-} else {
-    content_extent(s, id, b)[1]
-});
+/// Como [`rect_in_sync`], para quem mede até onde o conteúdo vai.
+fn extent_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
+    if std::mem::take(&mut s.extents_old) {
+        if let Some((epoch, _)) = s.boxes.as_mut() {
+            *epoch = u64::MAX;
+        }
+        if let Some(c) = s.sync_styles.as_mut() {
+            c.moved.all = true;
+        }
+    }
+    rect_in_sync(s, id)
+}
+
+dim!(
+    scroll_width,
+    extent_in_sync,
+    |s, id, b| if is_root_scroller(s, id) {
+        s.doc_width.max(s.viewport.0)
+    } else {
+        content_extent(s, id, b)[0]
+    }
+);
+dim!(
+    scroll_height,
+    extent_in_sync,
+    |s, id, b| if is_root_scroller(s, id) {
+        s.doc_height.max(s.viewport.1)
+    } else {
+        content_extent(s, id, b)[1]
+    }
+);
 
 /// `clientWidth`/`clientHeight`: a caixa sem as bordas (zero num elemento
 /// de linha, como manda o CSSOM View).

@@ -3100,7 +3100,7 @@ impl Renderer {
 
     /// Um estado de fora do documento (`:active`, forçado pelas ferramentas)
     /// mudou em `nodes`.
-    fn states_changed(&mut self, nodes: &[rush_dom::NodeId]) {
+    fn states_changed(&mut self, nodes: &[rush_dom::NodeId], press: bool) {
         if nodes.is_empty() {
             return;
         }
@@ -3108,7 +3108,12 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         let Some(live) = p.live.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
-        if let Some(up) = live.states_changed(&p.page, nodes, &*self.fonts, now) {
+        let up = if press {
+            live.pressed(&p.page, nodes, &*self.fonts, now)
+        } else {
+            live.states_changed(&p.page, nodes, &*self.fonts, now)
+        };
+        if let Some(up) = up {
             if up.full {
                 if let Some(js) = p.js.as_mut() {
                     js.sync_boxes(&p.page, live);
@@ -3123,7 +3128,7 @@ impl Renderer {
         let node = point.and_then(|(x, y)| self.node_at(x, y));
         let Some(p) = self.page.as_ref() else { return };
         let changed = rush_style::state::set_pressed(&p.page.doc, &p.page.sheets, node);
-        self.states_changed(&changed);
+        self.states_changed(&changed, true);
     }
 
     /// O `<a>` (ou `<area>`) com `href` em volta do que está sob o ponto. O
@@ -3279,16 +3284,13 @@ impl Renderer {
     }
 
     /// Diz ao JS quem está pintado sob o ponteiro.
-    fn aim(&mut self, x: f32, y: f32) {
-        let now = self.now();
-        let Some(p) = self.page.as_mut().filter(|p| p.js.is_some()) else {
-            return;
-        };
-        let target = devtools::element_at(p, now, x, y);
-        if let Some(js) = p.js.as_mut() {
+    fn aim(&mut self, x: f32, y: f32) -> Option<rush_dom::NodeId> {
+        let target = self.node_at(x, y);
+        if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
             js.aim(target);
+            self.spin_hover(target);
         }
-        self.spin_hover(target);
+        target
     }
 
     /// As setas de um número aparecem com o ponteiro em cima dele.
@@ -3342,9 +3344,9 @@ impl Renderer {
             self.full = true;
         }
         self.hover(Some((x, y)));
-        self.aim(x, y);
+        let target = self.aim(x, y);
         // O cursor não espera os ouvintes da página.
-        self.over(Some((x, y)));
+        self.over_node(Some((x, y)), target);
         self.run_js(|js, page| js.mouse_move(page, x, y));
         self.drag_check(x, y);
         self.over(Some((x, y)));
@@ -4320,11 +4322,18 @@ impl Renderer {
                 );
             }
         }
+        let glass: Vec<Rect> = rush_engine::repaint::frosted(&live.tree.fixed)
+            .iter()
+            .map(|r| raster::snap(Rect::new(r.x * s, r.y * s, r.w * s, r.h * s)))
+            .map(|r| r.intersect(&whole))
+            .collect();
         // O que mudou por cima dos vídeos compostos pela janela.
-        let mut video_damage: Vec<Rect> = changed.into_iter().collect();
+        let mut video_damage = changed.clone();
         for f in &fixed {
             video_damage.push(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s));
         }
+        let mut video_damage = raster::coalesce(video_damage);
+        raster::whole_glass(&mut video_damage, &glass);
         let scroll_delta = (!self.full && !has_overlays && self.shown_gen == p.generation)
             .then_some(self.shown_scroll)
             .flatten()
@@ -4387,34 +4396,27 @@ impl Renderer {
             }
             coalesced
         } else {
-            let mut region = changed;
-            let mut add = |r: Rect| region = Some(region.map_or(r, |x| x.union(&r)));
+            // Cada área por si: a união de um relógio num canto com um menu
+            // no outro é a janela toda.
+            let mut areas = changed;
             for f in fixed {
-                add(raster::snap(
-                    Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0),
-                ));
+                areas.push(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0));
             }
             if self.full || self.shown_scroll != Some(scroll) || self.shown_gen != p.generation {
-                add(whole);
+                areas = vec![whole];
             }
             self.full = false;
             self.shown_scroll = Some(scroll);
             self.shown_gen = p.generation;
-            let Some(r) = region
-                .map(|r| raster::snap(r).intersect(&whole))
-                .filter(|r| r.w > 0.0 && r.h > 0.0)
-            else {
+            let areas = areas.iter().map(|r| raster::snap(*r).intersect(&whole));
+            let areas = raster::coalesce(areas.filter(|r| r.w > 0.0 && r.h > 0.0).collect());
+            if areas.is_empty() {
                 return;
-            };
-            vec![r]
+            }
+            areas
         };
         let (left, top) = (scroll.0 as f32, scroll.1 as f32);
         find::whole_boxes(p, &mut rects_to_paint, whole, s, (left, top));
-        let glass: Vec<Rect> = rush_engine::repaint::frosted(&live.tree.fixed)
-            .iter()
-            .map(|r| raster::snap(Rect::new(r.x * s, r.y * s, r.w * s, r.h * s)))
-            .map(|r| r.intersect(&whole))
-            .collect();
         raster::whole_glass(&mut rects_to_paint, &glass);
         // Compõe na superfície: desloca em-lugar na rolagem e repinta só as faixas/fixed/danos.
         let px = surface.pixels();
