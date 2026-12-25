@@ -530,7 +530,7 @@
     var MEDIA_ACTIONS = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'skipad', 'stop', 'seekto',
       'togglemicrophone', 'togglecamera', 'hangup', 'previousslide', 'nextslide', 'enterpictureinpicture', 'voiceactivity'];
     var MediaSession = iface('MediaSession');
-    var session = { metadata: null, state: 'none', handlers: Object.create(null), position: null, queued: false, mediaPlaying: false };
+    var session = { metadata: null, state: 'none', handlers: Object.create(null), position: null, queued: false, mediaPlaying: false, last: null, told: 0 };
     function bestArtwork(list) {
       var best = null, bestSize = -1;
       (list || []).forEach(function (a) {
@@ -540,17 +540,25 @@
       });
       return best ? best.src : '';
     }
+    // Sem `setPositionState`, vale o tempo do elemento.
+    function mediaPosition() {
+      var el = session.last;
+      if (!el || !(el.duration > 0) || el.duration === Infinity) return null;
+      return { duration: el.duration, position: Math.min(el.currentTime, el.duration), playbackRate: el.playbackRate };
+    }
     function sessionChanged() {
       if (session.queued) return;
       session.queued = true;
       Promise.resolve().then(function () {
         session.queued = false;
         var md = session.metadata;
-        var state = session.state !== 'none' ? session.state : (session.mediaPlaying ? 'playing' : (md ? 'paused' : 'none'));
+        // Pausada, a mídia continua lá: a tecla de tocar a retoma.
+        var state = session.state !== 'none' ? session.state : (session.mediaPlaying ? 'playing' : (md || session.last ? 'paused' : 'none'));
         var actions = Object.keys(session.handlers);
-        var pos = session.position;
+        var pos = session.position || mediaPosition();
+        session.told = N.now();
         pcall('media.session', [
-          md ? md.title : (session.mediaPlaying ? D.title : ''), md ? md.artist : '', md ? md.album : '',
+          md ? md.title : (session.mediaPlaying || session.last ? D.title : ''), md ? md.artist : '', md ? md.album : '',
           md ? bestArtwork(md.artwork) : '', state, actions,
           pos ? pos.duration : -1, pos ? pos.position : -1, pos ? pos.playbackRate : 1
         ]);
@@ -594,10 +602,21 @@
       if (!el || (el.localName !== 'video' && el.localName !== 'audio')) return;
       var i = playingMedia.indexOf(el);
       if (e.type === 'playing' || e.type === 'play') { if (i < 0) playingMedia.push(el); } else if (i >= 0) playingMedia.splice(i, 1);
+      var was = session.last;
+      if (playingMedia.length) session.last = playingMedia[playingMedia.length - 1];
+      else if (e.type !== 'pause' && el === session.last) session.last = null;
       var now = playingMedia.length > 0;
-      if (now !== session.mediaPlaying || e.type === 'pause') { session.mediaPlaying = now; sessionChanged(); }
+      if (now !== session.mediaPlaying || e.type === 'pause' || was !== session.last) { session.mediaPlaying = now; sessionChanged(); }
     }
     ['play', 'playing', 'pause', 'ended', 'emptied'].forEach(function (t) { D.addEventListener(t, mediaEvent, true); });
+    // O sistema não conta o tempo sozinho: de tantos em tantos segundos, e
+    // quando ele pula.
+    ['timeupdate', 'seeked', 'ratechange', 'durationchange'].forEach(function (t) {
+      D.addEventListener(t, function (e) {
+        if (e.target !== session.last || session.position) return;
+        if (t !== 'timeupdate' || N.now() - session.told > 5000) sessionChanged();
+      }, true);
+    });
     onPlatform('media.action', function (d) {
       var action = String(d[0]);
       var h = session.handlers[action];
@@ -609,9 +628,9 @@
         return;
       }
       // Comportamento padrão: o último elemento de mídia que tocou.
-      var el = playingMedia[playingMedia.length - 1] || D.querySelector('video, audio');
+      var el = playingMedia[playingMedia.length - 1] || session.last || D.querySelector('video, audio');
       if (!el) return;
-      if (action === 'play') el.play();
+      if (action === 'play') el.play().catch(function () {});
       else if (action === 'pause') el.pause();
       else if (action === 'stop') { el.pause(); el.currentTime = 0; }
       else if (action === 'seekforward') el.currentTime = el.currentTime + 10;
@@ -709,6 +728,7 @@
     });
   }
 
+  // @plataforma:pip@
   // @plataforma:idb@
   // @plataforma:caches@
   // @plataforma:sw@

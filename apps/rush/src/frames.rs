@@ -320,6 +320,14 @@ fn feature_of(kind: PermissionKind) -> Option<&'static str> {
     })
 }
 
+/// O atributo `allow` fala de `feature`?
+fn mentions(allow: &str, feature: &str) -> bool {
+    allow.split(';').any(|d| {
+        let name = d.split_ascii_whitespace().next();
+        name.is_some_and(|n| n.eq_ignore_ascii_case(feature))
+    })
+}
+
 /// O atributo `allow` (Permissions Policy § 9.1) concede `feature` a
 /// `origin`? `parent`: origem da página de fora (`'self'`); `src`: origem
 /// da URL pedida pelo elemento (o valor padrão).
@@ -1931,7 +1939,9 @@ impl Frames {
                     "wakelock.set" => Some(PermissionKind::ScreenWakeLock),
                     _ => None,
                 };
-                let ok = kind.is_some_and(|k| self.may_ask(id, k));
+                // Picture-in-picture vale por padrão: só o `allow` o tira.
+                let ok = kind.is_some_and(|k| self.may_ask(id, k))
+                    || method.starts_with("pip.") && self.may_pip(id);
                 if let Some(h) = self.nodes.get(&id).and_then(|n| n.host.as_ref()) {
                     if ok {
                         out.push(Effect::Ask(h.id, m));
@@ -2001,6 +2011,29 @@ impl Frames {
             cur = n.parent;
         }
         true
+    }
+
+    /// O `allow` dos elementos até a aba deixa o quadro usar
+    /// `picture-in-picture`? Sem ele, sim: a política nasce aberta.
+    fn may_pip(&self, id: u32) -> bool {
+        const FEATURE: &str = "picture-in-picture";
+        let mut cur = id;
+        while let Some(n) = self.nodes.get(&cur) {
+            let parent = self.doc(n.parent).and_then(|d| d.origin.as_deref());
+            let mine = n.doc.origin.as_deref();
+            if mentions(&n.allow, FEATURE) && !delegates(&n.allow, FEATURE, mine, parent, mine) {
+                return false;
+            }
+            cur = n.parent;
+        }
+        true
+    }
+
+    /// O último quadro do vídeo `media` do processo `host`.
+    pub fn video_frame(&self, host: u64, media: u32) -> Option<Arc<Image>> {
+        let of = |n: &&Node| n.host.as_ref().is_some_and(|h| h.id == host);
+        let n = self.nodes.values().find(of)?;
+        n.videos.iter().find(|v| v.id == media)?.frame.clone()
     }
 
     // --------------------------------------------------------- geometria

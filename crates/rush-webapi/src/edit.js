@@ -909,12 +909,13 @@
   // Html de fora (colado ou solto) sem o que roda, carrega ou mexe na página.
   // Os nós vêm de um documento à parte e entram como estão: nada é lido de
   // novo como texto.
+  // Tab e quebra de linha somem do endereço (URL § 4.4): `java<tab>script:` roda.
   function cleanFrag(html) {
     var box = new DOMParser().parseFromString(html, 'text/html'), frag = D.createDocumentFragment();
     box.querySelectorAll('script,style,link,meta,base,title,object,embed,iframe,frame,frameset,noscript,template,svg,math').forEach(function (n) { n.remove(); });
     box.querySelectorAll('*').forEach(function (el) {
       Array.from(el.attributes).forEach(function (a) {
-        if (/^on/i.test(a.name) || /^(href|src|action|formaction|xlink:href|background|poster|data)$/i.test(a.name) && /^[\0-\x20]*(javascript|vbscript|data:(?!image\/))/i.test(a.value) || /^(srcdoc|ping|nonce)$/i.test(a.name)) el.removeAttribute(a.name);
+        if (/^on/i.test(a.name) || /^(href|src|action|formaction|xlink:href|background|poster|data)$/i.test(a.name) && /^[\0-\x20]*(javascript|vbscript|data:(?!image\/))/i.test(a.value.replace(/[\t\n\r]/g, '')) || /^(srcdoc|ping|nonce)$/i.test(a.name)) el.removeAttribute(a.name);
       });
     });
     Array.from(box.body.childNodes).forEach(function (n) { if (n.nodeType !== 8) frag.appendChild(D.importNode(n, true)); });

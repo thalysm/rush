@@ -49,13 +49,16 @@ mod imgs;
 mod importmap;
 mod intersect;
 mod keyfmt;
+mod media_ui;
 mod mo;
 mod modules;
 mod motion;
 mod mse;
 mod net;
 mod nodes;
+mod pip;
 mod platform;
+mod play;
 mod pointer;
 mod ranges;
 mod rendered;
@@ -68,10 +71,12 @@ mod spell;
 mod state;
 mod style_decl;
 pub mod subtle;
+mod tracks;
 mod typed;
 pub mod url;
 mod wasm;
 mod webgl;
+mod webvtt;
 mod wheel;
 mod window;
 mod worker;
@@ -361,16 +366,17 @@ impl WarmRuntime {
             let nodes = s.doc.deep_nodes();
             imgs::discover(s, &nodes);
             anims::discover(s, &nodes);
+            for &n in &nodes {
+                if s.doc.is_tag(n, "track") {
+                    tracks::track_changed(s, n);
+                }
+            }
             let media: Vec<_> = nodes
                 .into_iter()
-                .filter(|&n| {
-                    s.doc.element(n).is_some_and(|e| {
-                        matches!(&*e.tag, "audio" | "video") && e.attr("src").is_some()
-                    })
-                })
+                .filter(|&n| tracks::is_media(s, n) && !dom::resolve_media_src(s, n).is_empty())
                 .collect();
             for n in media {
-                dom::media_load(s, n);
+                dom::media_source_changed(s, n);
             }
             frames::discover(s);
             autofocus::discover(s);
@@ -615,17 +621,16 @@ impl WebRuntime {
     /// Roda os timers vencidos (cada um como tarefa). Devolve quantos. Com
     /// tarefas na fila, só os que venceram antes de elas chegarem.
     pub fn run_timers(&mut self, page: &mut Page) -> usize {
-        let has_playing_media = self
-            .st()
-            .media
-            .values()
-            .any(|m| !m.paused && !m.has_external_engine);
-        if self.st().timers.heap.is_empty() && !has_playing_media {
+        let now = self.st().now();
+        let fades = self.st().media_ui.wake(now).is_some_and(|t| t <= now);
+        let cues = tracks::wake(self.st(), now).is_some_and(|t| t <= now);
+        if self.st().timers.heap.is_empty() && !fades && !cues {
             return 0;
         }
         self.poll_network();
         self.inside(page, |rt| {
-            with(dom::media_tick);
+            with(media_ui::tick);
+            with(tracks::tick);
             let now_us = with(|s| {
                 let until = match s.tasks.is_empty() {
                     true => s.now(),
@@ -780,11 +785,11 @@ impl WebRuntime {
         if let Some(m) = s.motion.wake(frame) {
             t = Some(t.map_or(m, |x| x.min(m)));
         }
-        for m in s.media.values() {
-            if !m.paused && !m.has_external_engine {
-                let tick = dom::media_wake(m, now);
-                t = Some(t.map_or(tick, |x| x.min(tick)));
-            }
+        if let Some(m) = s.media_ui.wake(frame) {
+            t = Some(t.map_or(m, |x| x.min(m)));
+        }
+        if let Some(m) = tracks::wake(s, frame) {
+            t = Some(t.map_or(m, |x| x.min(m)));
         }
         t
     }
@@ -1280,15 +1285,16 @@ impl WebRuntime {
                 scripts::pump(rt);
             });
         }
-        if let Some(media_id) = self.st().active_media_scrub {
+        let media = self.st().media_ui.dragging();
+        if media.is_some() {
             self.inside(page, |rt| {
-                scrub_media_from_x(media_id, x);
+                with(|s| media_ui::drag(s, x));
                 checkpoint(rt);
                 scripts::pump(rt);
             });
         }
         // Um controle arrastado segura o ponteiro.
-        let own = self.st().active_range.or(self.st().active_media_scrub);
+        let own = self.st().active_range.or(media);
         let Some(hit) = own.or_else(|| self.hit_test(page, x, y)) else {
             return;
         };
@@ -1341,9 +1347,15 @@ impl WebRuntime {
                     ev(rt, "MouseEvent", target, "mousemove", true);
                 }
             }
+            with(|s| media_ui::hover(s, Some(target), x, y));
             checkpoint(rt);
             scripts::pump(rt);
         });
+    }
+
+    /// O ponteiro saiu da página: os controles da mídia deixam de segurá-lo.
+    pub fn mouse_leave(&mut self, page: &mut Page) {
+        self.inside(page, |_| with(|s| media_ui::hover(s, None, 0.0, 0.0)));
     }
 
     /// Pressionar botão do ponteiro (`pointerdown`, `mousedown`, foco).
@@ -1408,9 +1420,12 @@ impl WebRuntime {
                     if is_range {
                         with(|s| s.active_range = Some(ft));
                         update_range_from_x(rt, ft, x, false);
-                    } else if is_media_track_hit(target, x, y) {
-                        with(|s| s.active_media_scrub = Some(target));
-                        scrub_media_from_x(target, x);
+                    } else if with(|s| {
+                        media_ui::press(s, target, x, y);
+                        s.media_ui.dragging().is_some()
+                    }) {
+                        // A barra ficou presa ao ponteiro.
+                        with(|s| s.drag.disarm());
                     } else if let Some(sel) = with(|s| select::enabled_at(s, target)) {
                         select::press(sel, target, mods);
                     } else if held {
@@ -1464,10 +1479,10 @@ impl WebRuntime {
                 scripts::pump(rt);
             });
         }
-        let was_media_scrub = self.st_mut().active_media_scrub.take();
-        if let Some(media_id) = was_media_scrub {
+        let was_media_drag = self.st().media_ui.dragging().is_some();
+        if was_media_drag {
             self.inside(page, |rt| {
-                scrub_media_from_x(media_id, x);
+                with(|s| media_ui::release(s, x));
                 checkpoint(rt);
                 scripts::pump(rt);
             });
@@ -1520,8 +1535,8 @@ impl WebRuntime {
                 && ok
                 && clicked.is_some()
                 && was_range.is_none()
-                && was_media_scrub.is_none()
-                && !handle_media_control_click(target, x, y)
+                && !was_media_drag
+                && !media_ui::click(rt, target, x, y)
             {
                 fields::clicked(target, (x, y));
             }
@@ -1907,6 +1922,10 @@ impl WebRuntime {
         let ids: Vec<u32> = s.media.keys().map(|n| n.0).collect();
         for id in ids {
             s.media_cmds.push((id, MediaCmd::Dispose));
+            rush_layout::media_ui::show(NodeId(id), None);
+        }
+        for id in s.tracks.info.keys() {
+            rush_layout::cues::show(*id, Vec::new());
         }
         // Os `MediaKeys` da página morrem com ela (o CDM do navegador solta
         // as chaves e as sessões).
@@ -1950,7 +1969,7 @@ impl WebRuntime {
 
     /// Dimensão dos quadros de um `<video>` vinda do motor (`videoWidth`/
     /// `videoHeight`); a do MSE vem do segmento de inicialização e manda.
-    pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
+    pub fn set_video_size(&mut self, page: &mut Page, id: u32, w: u32, h: u32) {
         let s = self.st_mut();
         let node = NodeId(id);
         let Some(st) = s.media.get_mut(&node) else {
@@ -1965,6 +1984,8 @@ impl WebRuntime {
             kind: "resize",
             bubbles: false,
         });
+        // O botão de picture-in-picture só aparece com imagem.
+        self.inside(page, |_| with(|s| media_ui::refresh(s, node)));
     }
 
     /// Atualiza o estado de um `<audio>`/`<video>` a partir do motor de mídia externo.
@@ -1989,7 +2010,6 @@ impl WebRuntime {
         let mse = s.media.get(&node).is_some_and(|st| st.mse.is_some());
         {
             let st = s.media.entry(node).or_default();
-            st.has_external_engine = true;
             let was_ready = st.ready_state;
             let was_paused = st.paused;
             let was_ended = st.ended;
@@ -2007,10 +2027,13 @@ impl WebRuntime {
                     st.paused = true;
                 }
             } else {
-                st.ready_state = ready_state;
+                // Sem a duração não há metadados: `loadedmetadata` espera.
+                st.ready_state = if duration.is_nan() { 0 } else { ready_state };
                 st.duration = duration;
                 st.current_time = current_time;
-                st.paused = paused;
+                // Um `play()` recente pode ainda não ter chegado lá.
+                st.engine_plays |= !paused;
+                st.paused = paused && (st.engine_plays || st.paused || ended || error);
                 st.ended = ended;
             }
             st.reported_at = Some(now);
@@ -2035,11 +2058,19 @@ impl WebRuntime {
                 st.ended = false;
             }
             if was_ready == 0 && ready_state >= 1 {
-                events.push("loadedmetadata");
+                events.extend(["durationchange", "loadedmetadata"]);
+            }
+            if was_ready < 2 && ready_state >= 2 {
+                events.push("loadeddata");
             }
             if was_ready < 4 && ready_state >= 4 {
-                events.push("canplay");
+                events.extend(["canplay", "canplaythrough"]);
             }
+            let running = !mse && !paused && !ended && ready_state >= 3;
+            if running && !st.running {
+                events.push("playing");
+            }
+            st.running = running;
             if (current_time - prev_time).abs() > 0.01 {
                 events.push("timeupdate");
             }
@@ -2049,15 +2080,6 @@ impl WebRuntime {
             if !was_ended && ended {
                 events.push("ended");
             }
-            rush_layout::set_media_ui_state(
-                node,
-                Some(rush_layout::MediaUiState {
-                    current_time: st.current_time,
-                    duration: st.duration,
-                    paused: st.paused,
-                    muted: st.muted,
-                }),
-            );
         }
         for kind in events {
             s.tasks.push_back(Task::Event {
@@ -2072,7 +2094,14 @@ impl WebRuntime {
         if mse {
             mse::update_ready(s, node);
         }
-        page.doc.touch();
+        play::settle(s, node);
+        tracks::moved(self.st_mut(), node);
+        self.inside(page, |_| with(|s| media_ui::refresh(s, node)));
+    }
+
+    /// `play()` recusado pelo navegador (reprodução automática bloqueada).
+    pub fn refuse_play(&mut self, id: u32) {
+        play::refuse(self.st_mut(), NodeId(id));
     }
 
     /// Aplica os arquivos selecionados no seletor nativo para o `<input type="file">` correspondente.
@@ -2422,6 +2451,9 @@ fn run_task(rt: &mut Runtime, task: Task) {
         Task::Anim(e) => anims::fire(rt, &e),
         Task::AnimDone(id, finished) => anims::done(rt, id, finished),
         Task::Frame(n) => with(|s| frames::open_now(s, n)),
+        Task::Cues(n) => tracks::run(rt, n),
+        Task::Pip => pip::run(rt),
+        Task::Played(n, how) => play::run(rt, n, how),
         Task::Net(cb, result) => {
             let f = rt.rooted(cb);
             rt.unroot(cb);
@@ -2893,99 +2925,6 @@ fn find_focus_target(mut cur: NodeId) -> Option<NodeId> {
     })
 }
 
-fn media_controls_for_node(
-    s: &State,
-    id: NodeId,
-    x: f32,
-    y: f32,
-) -> Option<(bool, rush_layout::MediaControlsLayout, f32, f32)> {
-    let e = s.doc.element(id)?;
-    let is_video = match &*e.tag {
-        "video" => true,
-        "audio" => false,
-        _ => return None,
-    };
-    e.attr("controls")?;
-    let b = geom::rect_in(s, id)?;
-    let px = if b.fixed { x } else { x + s.scroll.0 };
-    let py = if b.fixed { y } else { y + s.scroll.1 };
-    let rect = rush_gfx::Rect::new(b.x, b.y, b.w, b.h);
-    Some((
-        is_video,
-        rush_layout::media_controls_layout(rect, is_video),
-        px,
-        py,
-    ))
-}
-
-fn point_in_rect(r: rush_gfx::Rect, x: f32, y: f32, pad_y: f32) -> bool {
-    x >= r.x && x <= r.right() && y >= r.y - pad_y && y <= r.bottom() + pad_y
-}
-
-fn is_media_track_hit(id: NodeId, x: f32, y: f32) -> bool {
-    with(|s| {
-        let Some((_, lay, px, py)) = media_controls_for_node(s, id, x, y) else {
-            return false;
-        };
-        lay.track.w >= 8.0 && point_in_rect(lay.track, px, py, 6.0)
-    })
-}
-
-fn scrub_media_from_x(id: NodeId, x: f32) {
-    with(|s| {
-        let Some((_, lay, px, _)) = media_controls_for_node(s, id, x, 0.0) else {
-            return;
-        };
-        if lay.track.w < 1.0 {
-            return;
-        }
-        let frac = ((px - lay.track.x) / lay.track.w).clamp(0.0, 1.0) as f64;
-        let dur = s.media.get(&id).map_or(f64::NAN, |m| m.duration);
-        if dur.is_finite() && dur > 0.0 {
-            dom::media_seek_node(s, id, frac * dur);
-        }
-    });
-}
-
-fn handle_media_control_click(id: NodeId, x: f32, y: f32) -> bool {
-    with(|s| {
-        let Some((is_video, lay, px, py)) = media_controls_for_node(s, id, x, y) else {
-            return false;
-        };
-        if point_in_rect(lay.play_btn, px, py, 4.0) {
-            let paused = s.media.get(&id).map_or(true, |m| m.paused);
-            if paused {
-                dom::media_play_node(s, id);
-            } else {
-                dom::media_pause_node(s, id);
-            }
-            return true;
-        }
-        if point_in_rect(lay.mute_btn, px, py, 4.0) {
-            dom::media_toggle_mute_node(s, id);
-            return true;
-        }
-        if lay.track.w >= 8.0 && point_in_rect(lay.track, px, py, 6.0) {
-            let frac = ((px - lay.track.x) / lay.track.w).clamp(0.0, 1.0) as f64;
-            let dur = s.media.get(&id).map_or(f64::NAN, |m| m.duration);
-            if dur.is_finite() && dur > 0.0 {
-                dom::media_seek_node(s, id, frac * dur);
-            }
-            return true;
-        }
-        if is_video {
-            let paused = s.media.get(&id).map_or(true, |m| m.paused);
-            if paused {
-                dom::media_play_node(s, id);
-            } else {
-                dom::media_pause_node(s, id);
-            }
-            return true;
-        }
-        false
-    })
-}
-
 fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) {
     let changed = with(|s| {
         let b = geom::rect_in(s, id)?;
@@ -3172,6 +3111,9 @@ fn handle_default_key(
     }
     if key == "Enter" && matches!(tag.as_str(), "a" | "area") {
         key_click(rt, target);
+        return true;
+    }
+    if !ctrl && !mods.alt && media_ui::key(rt, target, key) {
         return true;
     }
 

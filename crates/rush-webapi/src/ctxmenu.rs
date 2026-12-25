@@ -174,6 +174,8 @@ impl WebRuntime {
                     muted: m.map_or(e.attr("muted").is_some(), |m| m.muted),
                     looped: e.attr("loop").is_some(),
                     controls: e.attr("controls").is_some(),
+                    pip: s.pip.is_some_and(|p| p.0 == id),
+                    can_pip: crate::pip::offered(s, id),
                 })
             })
         })
@@ -203,6 +205,7 @@ impl WebRuntime {
                 MediaOp::Mute => with(|s| dom::media_toggle_mute_node(s, id)),
                 MediaOp::Loop => toggle(rt, "loop"),
                 MediaOp::Controls => toggle(rt, "controls"),
+                MediaOp::Pip => crate::pip::toggle(rt, id),
             }
             checkpoint(rt);
             scripts::pump(rt);

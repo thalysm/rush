@@ -1870,6 +1870,12 @@ impl Renderer {
                     }
                 }
             }
+            ToRenderer::MediaRefused(id) => {
+                if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
+                    js.refuse_play(id);
+                    let _ = self.tx.send(Event::Js);
+                }
+            }
             ToRenderer::Cdm(reply) => {
                 if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
                     js.apply_cdm_reply(reply);
@@ -1911,7 +1917,7 @@ impl Renderer {
                 let old = p.page.images.get(&key).map(|pic| pic.image.clone());
                 if old.is_none() {
                     if let Some(js) = p.js.as_mut() {
-                        js.set_video_size(id, w, h);
+                        js.set_video_size(&mut p.page, id, w, h);
                     }
                 }
                 p.page.images.insert(
@@ -2970,6 +2976,7 @@ impl Renderer {
             InputEvent::MouseLeave => {
                 self.mouse = None;
                 self.hover(None);
+                self.run_js(|js, page| js.mouse_leave(page));
                 self.spin_hover(None);
                 self.over(None);
             }

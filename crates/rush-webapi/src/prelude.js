@@ -2693,10 +2693,25 @@
   });
   methods(G.HTMLMediaElement.prototype, {
     play: function () {
+      // Um fluxo ao vivo (câmera, WebRTC) ainda não tem quem o toque.
+      if (this.__srcObj && !(this.__srcObj instanceof MediaSource)) {
+        return rejected(new DOMException('The element has no supported sources.', 'NotSupportedError'));
+      }
+      if (!this.__plays) def(this, '__plays', []);
+      var waits = this.__plays;
+      var p = new Promise(function (ok, no) { waits.push([ok, no]); });
       N.mediaPlay(this);
-      return resolved(undefined);
+      return p;
     }
   });
+  function mediaPlayed(el, how) {
+    (el.__plays || []).splice(0).forEach(function (w) {
+      if (how === 0) w[0]();
+      else if (how === 1) w[1](new DOMException('The play() request was interrupted by a call to pause() or by a new load request.', 'AbortError'));
+      else if (how === 3) w[1](new DOMException("play() failed because the user didn't interact with the document first.", 'NotAllowedError'));
+      else w[1](new DOMException('Failed to load because no supported source was found.', 'NotSupportedError'));
+    });
+  }
   // ------------------------------------------- Media Source Extensions
   // As classes ficam aqui (eventos, `updating`, validações); o demuxer, as
   // faixas armazenadas e o envio das amostras ao motor de mídia ficam no
@@ -2967,7 +2982,6 @@
   });
   getter(MP, 'played', function () { return new TimeRanges(this.currentTime > 0 ? [0, this.currentTime] : []); });
   getter(MP, 'networkState', function () { return this.currentSrc ? (this.readyState >= 4 ? 1 : 2) : 0; });
-  getter(MP, 'currentSrc', function () { var s = this.getAttribute('src'); return s ? this.src : ''; });
   getter(MP, 'error', function () { return this.__err || null; });
   getter(MP, 'playbackRate', function () { return this.__rate === undefined ? 1 : this.__rate; }, function (v) {
     v = Number(v);
@@ -2995,60 +3009,22 @@
       prompt: function () { return rejected(new DOMException('Not supported', 'NotSupportedError')); }
     }));
   });
-  function trackList() {
-    var l = Object.create(ETP);
-    def(l, '_a', []);
-    getter(l, 'length', function () { return l._a.length; });
-    l.getTrackById = function (id) { for (var i = 0; i < l._a.length; i++) if (l._a[i].id === id) return l._a[i]; return null; };
-    l.onaddtrack = null; l.onremovetrack = null; l.onchange = null;
-    l[Symbol.iterator] = function () { return l._a.slice()[Symbol.iterator](); };
-    return l;
-  }
-  function VTTCue(startTime, endTime, text) {
-    this.id = '';
-    this.startTime = Number(startTime) || 0;
-    this.endTime = Number(endTime) || 0;
-    this.text = String(text === undefined ? '' : text);
-    this.pauseOnExit = false;
-    this.vertical = '';
-    this.snapToLines = true;
-    this.line = 'auto';
-    this.lineAlign = 'start';
-    this.position = 'auto';
-    this.positionAlign = 'auto';
-    this.size = 100;
-    this.align = 'center';
-  }
-  VTTCue.prototype.getCueAsHTML = function () {
-    var f = D.createDocumentFragment();
-    f.appendChild(D.createTextNode(this.text));
-    return f;
+  // As faixas de texto ficam em tracks.js.
+  G.VTTCue = function VTTCue(startTime, endTime, text) {
+    if (!new.target) throw new TypeError("Failed to construct 'VTTCue': Please use the 'new' operator.");
+    if (arguments.length < 3) throw new TypeError("Failed to construct 'VTTCue': 3 arguments required, but only " + arguments.length + ' present.');
+    def(this, '_c', { id: '', startTime: 0, endTime: 0, text: '', vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', pauseOnExit: false });
+    this.startTime = startTime;
+    this.endTime = endTime;
+    this.text = text;
   };
-  G.VTTCue = VTTCue;
-  getter(MP, 'textTracks', function () { return this.__tt || (this.__tt = trackList()); });
   methods(MP, {
-    addTextTrack: function (kind, label, language) {
-      var mediaEl = this;
-      var t = Object.create(ETP);
-      t.kind = String(kind || 'subtitles'); t.label = String(label || ''); t.language = String(language || '');
-      t.id = ''; t.mode = 'hidden'; t.inBandMetadataTrackDispatchType = '';
-      t.cues = []; t.oncuechange = null;
-      getter(t, 'activeCues', function () {
-        if (t.mode === 'disabled') return [];
-        var now = Number(mediaEl.currentTime) || 0;
-        return t.cues.filter(function (c) { return c && c.startTime <= now && now <= c.endTime; });
-      });
-      t.addCue = function (c) { t.cues.push(c); };
-      t.removeCue = function (c) { var i = t.cues.indexOf(c); if (i >= 0) t.cues.splice(i, 1); };
-      var l = this.textTracks;
-      l._a.push(t); l[l._a.length - 1] = t;
-      return t;
-    },
     setSinkId: function () { return resolved(undefined); },
     fastSeek: function (t) { this.currentTime = t; },
     captureStream: function () { return null; }
   });
   // @midia:eme@
+  // @midia:controles@
   var VP = G.HTMLVideoElement.prototype;
   methods(VP, {
     getVideoPlaybackQuality: function () {
@@ -3061,12 +3037,10 @@
         cb(now, { presentationTime: now, expectedDisplayTime: now, width: v.videoWidth, height: v.videoHeight, mediaTime: v.currentTime, presentedFrames: Math.floor(v.currentTime * 30), processingDuration: 0 });
       });
     },
-    cancelVideoFrameCallback: function (id) { cancelAnimationFrame(id); },
-    requestPictureInPicture: function () { return rejected(new DOMException('Not supported', 'NotSupportedError')); }
+    cancelVideoFrameCallback: function (id) { cancelAnimationFrame(id); }
   });
   getter(VP, 'webkitDecodedFrameCount', function () { return Math.floor((this.currentTime || 0) * 30); });
   getter(VP, 'webkitDroppedFrameCount', function () { return 0; });
-  getter(VP, 'disablePictureInPicture', function () { return !!this.__dpip; }, function (v) { this.__dpip = !!v; });
 
   getter(G.HTMLIFrameElement.prototype, 'srcdoc', function () { return this.getAttribute('srcdoc') || ''; }, function (v) {
     var html = String(v);
@@ -3343,6 +3317,13 @@
     implicitSubmit: implicitSubmit,
     stepField: stepField,
     escape: escapeCloses,
+    mediaRate: mediaRate,
+    mediaFullscreen: mediaFullscreen,
+    mediaPip: mediaPip,
+    mediaPlayed: mediaPlayed,
+    pipClose: pipClose,
+    mediaTracks: function (el, jumped) { mediaTracks(el, jumped); },
+    mediaCaption: function (el, i) { mediaCaption(el, i); },
     detailsToggle: function (el, open) {
       if (open && el.name) {
         el.getRootNode().querySelectorAll('details[open]').forEach(function (o) { if (o !== el && o.name === el.name) o.open = false; });

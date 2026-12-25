@@ -437,7 +437,18 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
         while let Some(top) = stack.pop() {
             for id in std::iter::once(top).chain(s.doc.descendants(top)) {
                 let Some(e) = s.doc.element(id) else { continue };
-                if matches!(&*e.tag, "script" | "link" | "style" | "img" | "iframe") {
+                if matches!(
+                    &*e.tag,
+                    "script"
+                        | "link"
+                        | "style"
+                        | "img"
+                        | "iframe"
+                        | "track"
+                        | "source"
+                        | "video"
+                        | "audio"
+                ) {
                     v.push((id, e.tag.to_string()));
                 }
                 if e.attr("autofocus").is_some() {
@@ -463,6 +474,14 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
             "img" => with(|s| crate::imgs::connected(s, id)),
             "iframe" => with(|s| crate::frames::update(s, id, true)),
             "autofocus" => with(|s| crate::autofocus::connected(s, id)),
+            "track" => with(|s| crate::tracks::track_changed(s, id)),
+            "audio" | "video" => with(|s| media_connected(s, id)),
+            "source" => with(|s| {
+                let media = s.doc.parent(id).filter(|&p| crate::tracks::is_media(s, p));
+                if let Some(m) = media {
+                    media_connected(s, m);
+                }
+            }),
             _ => {}
         }
     }
@@ -475,6 +494,8 @@ fn on_disconnected(s: &mut State, node: NodeId) {
         }
     }
     crate::frames::left(s);
+    crate::tracks::tree_left(s, node);
+    crate::pip::recheck(s);
     leave_sheets(s, node);
 }
 
@@ -623,6 +644,10 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
                 }
             });
         }
+        // E a mídia também (`new Audio(url)`).
+        if matches!(tag, "audio" | "video") && name == "src" {
+            with(|s| media_source_changed(s, id));
+        }
         return;
     }
     match (tag, name) {
@@ -641,7 +666,10 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
         }),
         ("img", "src" | "srcset") => with(|s| crate::imgs::changed(s, id)),
         ("img", "loading") => with(|s| crate::imgs::loading_changed(s, id)),
-        ("audio" | "video", "src") => with(|s| media_load(s, id)),
+        ("audio" | "video", "src") => with(|s| media_source_changed(s, id)),
+        ("track", "src" | "kind" | "label" | "srclang" | "default") => {
+            with(|s| crate::tracks::track_changed(s, id))
+        }
         ("script", "src") => crate::scripts::on_connected(rt, id),
         ("iframe", _) => with(|s| crate::frames::attr(s, id, name)),
         ("details", "open") => {
@@ -4387,6 +4415,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         Some(media_set_volume_prop),
     );
     acc(rt, media, "readyState", media_get_ready_state, None);
+    acc(rt, media, "currentSrc", media_get_current_src, None);
     acc(
         rt,
         media,
@@ -4472,21 +4501,7 @@ pub(crate) fn node_constants() -> &'static [(&'static str, u32)] {
     NODE_CONSTANTS
 }
 
-fn sync_media_ui(s: &State, id: NodeId) {
-    if let Some(st) = s.media.get(&id) {
-        rush_layout::set_media_ui_state(
-            id,
-            Some(rush_layout::MediaUiState {
-                current_time: st.current_time,
-                duration: st.duration,
-                paused: st.paused,
-                muted: st.muted,
-            }),
-        );
-    }
-}
-
-fn queue_media_event(s: &mut State, id: NodeId, kind: &'static str) {
+pub(crate) fn queue_media_event(s: &mut State, id: NodeId, kind: &'static str) {
     s.tasks.push_back(Task::Event {
         target: Target::Node(id),
         kind,
@@ -4494,38 +4509,77 @@ fn queue_media_event(s: &mut State, id: NodeId, kind: &'static str) {
     });
 }
 
+/// O endereço da mídia: o `src` ou o primeiro `<source>` de um tipo que
+/// dá para tocar.
 pub(crate) fn resolve_media_src(s: &State, id: NodeId) -> String {
-    let raw = s
-        .doc
-        .element(id)
-        .and_then(|e| {
-            e.attr("src")
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
+    let src = |n: NodeId| {
+        let v = s.doc.element(n)?.attr("src")?.trim();
+        (!v.is_empty()).then(|| v.to_string())
+    };
+    let plays = |n: NodeId| {
+        let kind = s.doc.element(n).and_then(|e| e.attr("type"));
+        kind.map_or(true, |t| {
+            t.trim().is_empty() || !rush_media::codecs::can_play_type(t).is_empty()
         })
-        .or_else(|| {
-            s.doc.children(id).find_map(|c| {
-                if s.doc.is_tag(c, "source") {
-                    s.doc
-                        .element(c)?
-                        .attr("src")
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_string)
-                } else {
-                    None
-                }
-            })
-        });
+    };
+    let raw = src(id).or_else(|| {
+        s.doc
+            .children(id)
+            .filter(|&c| s.doc.is_tag(c, "source") && plays(c))
+            .find_map(src)
+    });
     match raw {
         Some(r) => s.loader.resolve(&s.url.href(), &r).unwrap_or(r),
         None => String::new(),
     }
 }
 
+/// O elemento ganhou uma fonte: carrega, a menos que `preload=none` mande
+/// esperar o `play()`. Uma fonte de `MediaSource` liga sempre.
+pub(crate) fn media_source_changed(s: &mut State, id: NodeId) {
+    let wait = s.doc.element(id).is_some_and(|e| {
+        e.attr("autoplay").is_none()
+            && e.attr("preload")
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("none"))
+    });
+    if wait {
+        let src = resolve_media_src(s, id);
+        if !s.mse_urls.contains_key(&src) {
+            let known = s.media.get(&id).is_some_and(|m| !m.src.is_empty());
+            if !known {
+                return;
+            }
+        }
+    }
+    media_load(s, id);
+}
+
+/// Uma mídia (ou um `<source>` dela) entrou na página: carrega se ainda
+/// não tinha o quê.
+fn media_connected(s: &mut State, id: NodeId) {
+    let empty = s.media.get(&id).map_or(true, |m| m.src.is_empty());
+    if empty && !resolve_media_src(s, id).is_empty() {
+        media_source_changed(s, id);
+    }
+}
+
+/// Fonte nova: o motor nasce com som e no volume cheio, e `<video muted>`
+/// não passa por nenhum comando que diga o contrário.
+fn tell_volume(s: &mut State, id: NodeId) {
+    let now = s
+        .media
+        .get(&id)
+        .map_or((1.0, false), |m| (m.volume, m.muted));
+    if now != (1.0, false) {
+        let v = crate::state::MediaCmd::SetVolume(now.0, now.1);
+        s.media_cmds.push((id.0, v));
+    }
+}
+
 pub(crate) fn media_load(s: &mut State, id: NodeId) {
+    crate::play::finish(s, id, crate::play::Outcome::Aborted);
     crate::mse::detach(s, id);
+    crate::tracks::jumped(s, id);
     let src = resolve_media_src(s, id);
     let by = rush_csp::Asker::default();
     if !src.is_empty() && !s.policy.fetch(rush_csp::Kind::Media, &src, false, &by) {
@@ -4537,46 +4591,39 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
         return;
     }
     let default_muted = s.doc.element(id).is_some_and(|e| e.attr("muted").is_some());
-    let has_external = {
+    let had = {
         let st = s.media.entry(id).or_default();
         if st.src.is_empty() && default_muted {
             st.muted = true;
         }
+        let had = !st.src.is_empty();
         st.src = src.clone();
         st.current_time = 0.0;
         st.ended = false;
         st.paused = true;
         st.ready_state = 0;
         st.duration = f64::NAN;
-        st.last_tick_ms = None;
+        st.running = false;
+        st.engine_plays = false;
         st.error = false;
         st.autoplay_started = false;
         st.seeking = false;
         st.reported_at = None;
-        st.has_external_engine
+        had
     };
-    if crate::mse::attach_if_mse(s, id, &src) {
+    let mse = crate::mse::attach_if_mse(s, id, &src);
+    if mse || had {
         queue_media_event(s, id, "emptied");
+    }
+    if mse {
         queue_media_event(s, id, "loadstart");
-        sync_media_ui(s, id);
-        s.doc.touch();
-        return;
-    }
-    if !src.is_empty() {
+        tell_volume(s, id);
+    } else if !src.is_empty() {
         s.media_cmds.push((id.0, crate::state::MediaCmd::Load(src)));
-        if !has_external {
-            if let Some(st) = s.media.get_mut(&id) {
-                st.ready_state = 4;
-                if !st.duration.is_finite() {
-                    st.duration = 10.0;
-                }
-            }
-            queue_media_event(s, id, "loadedmetadata");
-            queue_media_event(s, id, "canplay");
-        }
+        queue_media_event(s, id, "loadstart");
+        tell_volume(s, id);
     }
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::media_ui::refresh(s, id);
 }
 
 pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
@@ -4587,7 +4634,6 @@ pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
             media_load(s, id);
         }
     }
-    let now = s.now();
     let was_paused = {
         let st = s.media.entry(id).or_default();
         if st.ended {
@@ -4596,15 +4642,14 @@ pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
         }
         let wp = st.paused;
         st.paused = false;
-        st.last_tick_ms = Some(now);
+        st.engine_plays &= !wp;
         wp
     };
     s.media_cmds.push((id.0, crate::state::MediaCmd::Play));
     if was_paused {
         queue_media_event(s, id, "play");
     }
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::media_ui::stir(s, id);
 }
 
 pub(crate) fn media_pause_node(s: &mut State, id: NodeId) {
@@ -4612,15 +4657,15 @@ pub(crate) fn media_pause_node(s: &mut State, id: NodeId) {
         let st = s.media.entry(id).or_default();
         let wp = st.paused;
         st.paused = true;
-        st.last_tick_ms = None;
+        st.running = false;
         wp
     };
     s.media_cmds.push((id.0, crate::state::MediaCmd::Pause));
     if !was_paused {
         queue_media_event(s, id, "pause");
     }
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::play::settle(s, id);
+    crate::media_ui::refresh(s, id);
 }
 
 pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
@@ -4643,6 +4688,7 @@ pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
     s.media_cmds
         .push((id.0, crate::state::MediaCmd::Seek(clamped)));
     queue_media_event(s, id, "seeking");
+    crate::tracks::jumped(s, id);
     let mse = s.media.get(&id).is_some_and(|st| st.mse.is_some());
     if mse {
         // `seeked` quando houver dados no novo ponto (`update_ready`).
@@ -4659,8 +4705,7 @@ pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
         queue_media_event(s, id, "seeked");
         queue_media_event(s, id, "timeupdate");
     }
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::media_ui::refresh(s, id);
 }
 
 pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
@@ -4672,85 +4717,16 @@ pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
     s.media_cmds
         .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
     queue_media_event(s, id, "volumechange");
-    sync_media_ui(s, id);
-    s.doc.touch();
-}
-
-/// Intervalo entre os `timeupdate` de uma mídia tocando (o HTML pede entre
-/// 15 e 250 ms; o Chrome usa 250).
-const TIMEUPDATE_MS: f64 = 250.0;
-
-/// Quando o relógio da mídia sem motor externo precisa andar de novo: no
-/// próximo `timeupdate` ou no fim da reprodução.
-pub(crate) fn media_wake(st: &crate::state::MediaElementState, now: f64) -> f64 {
-    let Some(last) = st.last_tick_ms else {
-        return now;
-    };
-    let end = last + (st.duration - st.current_time) * 1000.0;
-    let next = st.last_timeupdate_ms + TIMEUPDATE_MS;
-    if end.is_finite() {
-        next.min(end).max(now)
-    } else {
-        next.max(now)
-    }
-}
-
-pub(crate) fn media_tick(s: &mut State) {
-    let now = s.now();
-    let playing_ids: Vec<NodeId> = s
-        .media
-        .iter()
-        .filter(|(_, st)| !st.paused && !st.has_external_engine)
-        .map(|(&id, _)| id)
-        .collect();
-    for id in playing_ids {
-        let is_loop = s.doc.element(id).is_some_and(|e| e.attr("loop").is_some());
-        let mut events: Vec<&'static str> = Vec::new();
-        if let Some(st) = s.media.get_mut(&id) {
-            let prev = match st.last_tick_ms {
-                Some(t) => t,
-                None => {
-                    st.last_timeupdate_ms = now;
-                    now
-                }
-            };
-            let dt = ((now - prev) / 1000.0).max(0.0);
-            st.last_tick_ms = Some(now);
-            if dt > 0.0 {
-                st.current_time += dt;
-                if st.duration.is_finite() && st.current_time >= st.duration {
-                    if is_loop {
-                        st.current_time = 0.0;
-                        events.push("timeupdate");
-                    } else {
-                        st.current_time = st.duration;
-                        st.paused = true;
-                        st.ended = true;
-                        st.last_tick_ms = None;
-                        events.push("timeupdate");
-                        events.push("pause");
-                        events.push("ended");
-                    }
-                } else if now - st.last_timeupdate_ms >= TIMEUPDATE_MS {
-                    events.push("timeupdate");
-                }
-            }
-            if events.is_empty() {
-                continue;
-            }
-            st.last_timeupdate_ms = now;
-        }
-        for kind in events {
-            queue_media_event(s, id, kind);
-        }
-        sync_media_ui(s, id);
-        s.doc.touch();
-    }
+    crate::media_ui::refresh(s, id);
 }
 
 pub(crate) fn media_play_js(rt: &mut Runtime, _this: Value, args: &[Value]) -> R {
     let id = this_node(rt, arg(args, 0))?;
-    with(|s| media_play_node(s, id));
+    with(|s| {
+        media_play_node(s, id);
+        s.media.entry(id).or_default().play_waits = true;
+        crate::play::settle(s, id);
+    });
     Ok(Value::Undefined)
 }
 
@@ -4763,6 +4739,7 @@ pub(crate) fn media_set_rate_js(rt: &mut Runtime, _this: Value, args: &[Value]) 
         1.0
     };
     with(|s| {
+        s.media.entry(id).or_default().rate = rate;
         s.media_cmds
             .push((id.0, crate::MediaCmd::SetPlaybackRate(rate)));
     });
@@ -4795,27 +4772,26 @@ fn media_ended(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     })))
 }
 
+/// `currentTime`. O motor avisa algumas vezes por segundo; entre um aviso e
+/// outro o tempo anda com o relógio (as páginas leem a cada quadro).
+pub(crate) fn media_time(s: &State, id: NodeId) -> f64 {
+    let now = s.now();
+    s.media.get(&id).map_or(0.0, |st| match st.reported_at {
+        Some(at) if !st.paused && !st.seeking && st.ready_state >= 3 => {
+            let t = st.current_time + ((now - at) / 1000.0).clamp(0.0, 0.5) * st.rate;
+            if st.duration.is_finite() {
+                t.min(st.duration)
+            } else {
+                t
+            }
+        }
+        _ => st.current_time,
+    })
+}
+
 fn media_get_current_time(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Number(with(|s| {
-        let now = s.now();
-        s.media.get(&id).map_or(0.0, |st| {
-            // O motor avisa algumas vezes por segundo; entre um aviso e
-            // outro o tempo anda com o relógio (as páginas leem
-            // `currentTime` a cada quadro).
-            match st.reported_at {
-                Some(at) if !st.paused && !st.seeking && st.ready_state >= 3 => {
-                    let t = st.current_time + ((now - at) / 1000.0).clamp(0.0, 0.5);
-                    if st.duration.is_finite() {
-                        t.min(st.duration)
-                    } else {
-                        t
-                    }
-                }
-                _ => st.current_time,
-            }
-        })
-    })))
+    Ok(Value::Number(with(|s| media_time(s, id))))
 }
 
 fn media_set_current_time(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
@@ -4840,6 +4816,12 @@ fn media_get_ready_state(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     Ok(Value::Number(with(|s| {
         s.media.get(&id).map_or(0.0, |st| st.ready_state as f64)
     })))
+}
+
+fn media_get_current_src(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let src = with(|s| s.media.get(&id).map(|m| m.src.clone()));
+    Ok(rt.new_string(&src.unwrap_or_default()))
 }
 
 fn media_get_volume(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -4871,6 +4853,7 @@ fn media_set_volume_prop(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
             s.media_cmds
                 .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
             queue_media_event(s, id, "volumechange");
+            crate::media_ui::refresh(s, id);
         }
     });
     Ok(Value::Undefined)
@@ -4906,8 +4889,7 @@ fn media_set_muted_prop(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
             s.media_cmds
                 .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
             queue_media_event(s, id, "volumechange");
-            sync_media_ui(s, id);
-            s.doc.touch();
+            crate::media_ui::refresh(s, id);
         }
     });
     Ok(Value::Undefined)

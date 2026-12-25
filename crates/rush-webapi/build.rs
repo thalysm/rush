@@ -5,7 +5,7 @@ use std::path::Path;
 
 /// Partes em arquivos próprios, coladas nas marcas do `prelude.js` e do
 /// `platform.js`.
-const PARTS: [(&str, &[&str]); 22] = [
+const PARTS: [(&str, &[&str]); 25] = [
     ("@dom:nos@", &["dom.js", "edit.js"]),
     ("@dom:fontes@", &["fonts.js"]),
     ("@dom:svg@", &["svg.js"]),
@@ -24,7 +24,10 @@ const PARTS: [(&str, &[&str]); 22] = [
     ("@rede:fluxos@", &["streams.js"]),
     ("@rede:soquetes@", &["sockets.js"]),
     ("@midia:eme@", &["eme.js"]),
+    ("@midia:controles@", &["media_ui.js"]),
+    ("@midia:faixas@", &["tracks.js"]),
     ("@plataforma@", &["platform.js"]),
+    ("@plataforma:pip@", &["pip.js"]),
     ("@plataforma:idb@", &["idb.js"]),
     ("@plataforma:caches@", &["caches.js"]),
     ("@plataforma:sw@", &["sw.js"]),

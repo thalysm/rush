@@ -110,6 +110,7 @@ impl CtxAction {
             }
             CtxAction::Media(_, MediaOp::Mute) => Icon::Speaker,
             CtxAction::Media(_, MediaOp::Loop) => Icon::Reload,
+            CtxAction::Media(_, MediaOp::Pip) => Icon::NewWindow,
             _ => return None,
         })
     }
@@ -294,6 +295,14 @@ fn page_items(a: &MenuAsk, around: &Around) -> Vec<MenuItem> {
             "Mostrar os controles",
             MediaOp::Controls,
         );
+        if m.pip || m.can_pip {
+            op(
+                m.pip,
+                "Sair do picture-in-picture",
+                "Abrir em picture-in-picture",
+                MediaOp::Pip,
+            );
+        }
         g.next();
         if is_web(&m.url) {
             let [open, save, copy] = if m.video {
@@ -920,6 +929,8 @@ mod tests {
                 muted: true,
                 looped: false,
                 controls: true,
+                pip: false,
+                can_pip: true,
             }),
             ..MenuAsk::default()
         };
@@ -929,6 +940,7 @@ mod tests {
             "Ativar o som",
             "Repetir",
             "Esconder os controles",
+            "Abrir em picture-in-picture",
             "-",
             "Inspecionar",
         ];

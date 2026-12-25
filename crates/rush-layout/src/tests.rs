@@ -1080,16 +1080,28 @@ fn audio_and_video_controls_layout_and_paint() {
         },
     );
     let tree = crate::layout(&doc, &styles, 800.0, 400.0, &Fixed);
-    // <audio> without controls is display:none; <audio controls> is 300x40; <video controls> is 300x150.
-    let bar_bg = fills(&tree, Color::rgba(24, 26, 32, 245));
-    assert_eq!(bar_bg.len(), 1, "expected 1 audio controls bar");
-    assert_eq!(bar_bg[0].w, 300.0);
-    assert_eq!(bar_bg[0].h, 40.0);
-
-    let video_bar = fills(&tree, Color::rgba(24, 26, 32, 215));
-    assert_eq!(video_bar.len(), 1, "expected 1 video overlay controls bar");
-    assert_eq!(video_bar[0].w, 300.0);
-    assert_eq!(video_bar[0].h, 40.0);
+    // <audio> sem controles é display:none; com eles, 300x40. O vídeo tem
+    // o degradê dos controles no pé.
+    let bars: Vec<Rect> = tree
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::RoundRect { rect, .. } if rect.h == 40.0 => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bars.len(), 1, "um fundo de controles de áudio");
+    assert_eq!(bars[0].w, 300.0);
+    let shades: Vec<Rect> = tree
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::Gradient { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shades.len(), 1, "um fundo de controles de vídeo");
+    assert_eq!(shades[0].w, 300.0);
 
     let time_texts: Vec<_> = tree
         .items
@@ -1099,12 +1111,8 @@ fn audio_and_video_controls_layout_and_paint() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        time_texts.len(),
-        2,
-        "expected mm:ss / mm:ss on both audio and video"
-    );
-    assert_eq!(time_texts[0], "00:00 / --:--");
+    assert_eq!(time_texts.len(), 2, "o tempo no áudio e no vídeo");
+    assert_eq!(time_texts[0], "0:00 / 0:00");
 }
 
 #[test]

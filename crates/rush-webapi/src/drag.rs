@@ -82,6 +82,12 @@ pub struct DragContent {
 }
 
 impl Drag {
+    /// O botão desceu num controle que segue o ponteiro (a linha do tempo de
+    /// um vídeo): mexer nele não arrasta o cartão em volta.
+    pub fn disarm(&mut self) {
+        self.armed = None;
+    }
+
     pub fn forget(&mut self, id: NodeId) {
         let has = |a: &Armed| a.target == id || a.what == What::Node(id);
         self.armed.take_if(|a| has(a));
@@ -182,7 +188,6 @@ fn hand_over(rt: &mut Runtime, (x, y): (f32, f32), mods: Modifiers) {
         s.drag_field = None;
         edit::release(s);
         s.active_range = None;
-        s.active_media_scrub = None;
         let to = pointer::held(s).or(s.hover);
         s.pointer.abandon();
         to.filter(|n| s.doc.is_connected(*n))

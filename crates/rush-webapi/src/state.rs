@@ -192,11 +192,15 @@ pub struct MediaElementState {
     pub ended: bool,
     pub volume: f32,
     pub muted: bool,
+    /// `playbackRate`.
+    pub rate: f64,
     pub src: String,
-    pub has_external_engine: bool,
-    pub last_tick_ms: Option<f64>,
-    /// Relógio da página (ms) do último `timeupdate`.
-    pub last_timeupdate_ms: f64,
+    /// O motor está tocando (`playing` já disparou).
+    pub running: bool,
+    /// O motor já disse que toca: só então um "pausado" dele vale.
+    pub engine_plays: bool,
+    /// Há promessas de `play()` à espera (`play.rs`).
+    pub play_waits: bool,
     /// O motor externo já avisou que não consegue decodificar esta fonte.
     pub error: bool,
     /// `autoplay` só dispara uma vez por fonte carregada.
@@ -240,10 +244,11 @@ impl Default for MediaElementState {
             ended: false,
             volume: 1.0,
             muted: false,
+            rate: 1.0,
             src: String::new(),
-            has_external_engine: false,
-            last_tick_ms: None,
-            last_timeupdate_ms: 0.0,
+            running: false,
+            engine_plays: false,
+            play_waits: false,
             error: false,
             autoplay_started: false,
             mse: None,
@@ -345,6 +350,12 @@ pub(crate) enum Task {
     AnimDone(u64, bool),
     /// Um `<iframe loading=lazy>` chegou perto da janela.
     Frame(NodeId),
+    /// As legendas de uma mídia precisam ser conferidas (`tracks.rs`).
+    Cues(NodeId),
+    /// O vídeo da janela flutuante ainda pode ficar nela? (`pip.rs`)
+    Pip,
+    /// As promessas de `play()` de uma mídia têm resposta (`play.rs`).
+    Played(NodeId, crate::play::Outcome),
 }
 
 /// Marca na fila de tarefas: um timer só passa na frente do que chegou
@@ -728,6 +739,11 @@ pub(crate) struct State {
     pub spills: Spills,
     pub grids: rush_layout::Grids,
     pub motion: crate::motion::Motion,
+    /// Controles do navegador nas mídias.
+    pub media_ui: crate::media_ui::Ctl,
+    pub tracks: crate::tracks::Tracks,
+    /// Quem está na janela flutuante, e se estava no documento ao entrar.
+    pub pip: Option<(NodeId, bool)>,
     /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
     pub box_scroll_requests: rush_dom::NodeMap<[f32; 2]>,
     /// Caixas que rolaram e ainda não receberam o evento `scroll`.
@@ -856,8 +872,6 @@ pub(crate) struct State {
     /// Os eventos de mouse em curso são os que seguem um toque: os de
     /// ponteiro já saíram.
     pub tapping: bool,
-    /// Controle `<audio>`/`<video>` sendo arrastado na barra de progresso.
-    pub active_media_scrub: Option<NodeId>,
     /// Estado de cada `<audio>`/`<video>` por `NodeId`.
     pub media: rush_dom::NodeMap<MediaElementState>,
     /// Comandos pendentes para o motor de mídia externo (`NodeId.0, MediaCmd`).
@@ -1032,6 +1046,9 @@ impl State {
             spills: Default::default(),
             grids: Default::default(),
             motion: Default::default(),
+            media_ui: Default::default(),
+            tracks: Default::default(),
+            pip: None,
             box_scroll_requests: rush_dom::NodeMap::default(),
             box_scrolled: Vec::new(),
             dark: false,
@@ -1100,7 +1117,6 @@ impl State {
             inline_scripts: 0,
             touch_target: None,
             tapping: false,
-            active_media_scrub: None,
             media: rush_dom::NodeMap::default(),
             media_cmds: Vec::new(),
             fullscreen_req: None,

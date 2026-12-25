@@ -126,6 +126,13 @@ Situação em 22 de dezembro de 2026.
   endereço que pediu. `Digest` e NTLM ainda não.
 - Componentes web: shadow DOM com slots, `:host`, `::slotted()` e folhas
   adotadas.
+- Controles próprios em `<video controls>` e `<audio controls>`: linha do tempo
+  com o trecho já carregado, volume, velocidade, tela cheia e teclado (espaço,
+  setas, `M`, `F`, `C`). Num vídeo estreito, some primeiro o menos importante.
+- Legendas de `<track>` (WebVTT) e as que a página cria (`addTextTrack`), com
+  menu para escolher. O arquivo de outra origem segue o CORS.
+- Picture-in-picture: o vídeo numa janela pequena, sempre por cima, que segue
+  ao trocar de aba e ao minimizar. Vídeo protegido não abre nela.
 - Vídeo protegido: Clear Key e o PlayReady do Windows (veja a Netflix em
   [Limitações](#limitações-conhecidas)).
 

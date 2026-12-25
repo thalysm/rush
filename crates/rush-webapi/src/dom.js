@@ -357,7 +357,6 @@
   getter(SRP, 'activeElement', function () { return N.focusedIn(this); });
   getter(SRP, 'fullscreenElement', function () { var f = D.fullscreenElement; return f && f.getRootNode() === this ? f : null; });
   getter(SRP, 'pointerLockElement', function () { return null; });
-  getter(SRP, 'pictureInPictureElement', function () { return null; });
   function hitIn(root, x, y) {
     x = Number(x); y = Number(y);
     if (!isFinite(x) || !isFinite(y) || x < 0 || y < 0 || x >= G.innerWidth || y >= G.innerHeight) return null;
@@ -1119,7 +1118,7 @@
 
   // Propriedades do documento: `[da página, dos outros]`.
   var docProps = {
-    defaultView: [G, null], designMode: ['off', 'off'], pictureInPictureElement: [null, null],
+    defaultView: [G, null], designMode: ['off', 'off'],
     pointerLockElement: [null, null], wasDiscarded: [false, false], prerendering: [false, false], xmlStandalone: [false, false]
   };
   Object.keys(docProps).forEach(function (k) { var v = docProps[k]; getter(DP, k, function () { return subDoc(this) ? v[1] : v[0]; }); });

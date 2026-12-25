@@ -22,12 +22,14 @@
 
 mod canvas;
 mod control;
+pub mod cues;
 mod decoration;
 pub mod find;
 mod flex;
 mod grid;
 mod inline;
 mod intrinsic;
+pub mod media_ui;
 mod multicol;
 pub mod pins;
 pub mod selection;
@@ -4604,13 +4606,19 @@ impl<'a> Lay<'a> {
                 if let Some(pic) = frame {
                     self.paint_fit_image(pic, s, content, radii);
                 }
+                if media_ui::is_away(node) {
+                    self.paint_away(content, radii);
+                } else {
+                    self.paint_cues(node, content, media_ui::covered(node, content));
+                }
                 if controls {
-                    self.paint_media_controls(node, content, true);
+                    self.paint_media_controls(node, content, radii, true, true);
                 }
             }
             "audio" => {
                 if e.attr("controls").is_some() {
-                    self.paint_media_controls(node, content, false);
+                    let dark = s.inh().dark;
+                    self.paint_media_controls(node, content, radii, false, dark);
                 }
             }
             "iframe" => {
@@ -4949,246 +4957,6 @@ pub fn transform_text<'t>(text: &'t str, t: TextTransform) -> std::borrow::Cow<'
                 }
             }
             out.into()
-        }
-    }
-}
-
-/// Estado visual de um elemento `<audio>`/`<video>` sincronizado pelo `rush-webapi`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MediaUiState {
-    pub current_time: f64,
-    pub duration: f64,
-    pub paused: bool,
-    pub muted: bool,
-}
-
-impl Default for MediaUiState {
-    fn default() -> Self {
-        Self {
-            current_time: 0.0,
-            duration: f64::NAN,
-            paused: true,
-            muted: false,
-        }
-    }
-}
-
-thread_local! {
-    static MEDIA_UI_STATE: RefCell<rush_dom::NodeMap<MediaUiState>> =
-        RefCell::new(Default::default());
-}
-
-/// Atualiza (ou remove, se `None`) o estado visual de um elemento de mídia.
-pub fn set_media_ui_state(node: NodeId, state: Option<MediaUiState>) {
-    MEDIA_UI_STATE.with(|m| {
-        let mut map = m.borrow_mut();
-        match state {
-            Some(st) => {
-                map.insert(node, st);
-            }
-            None => {
-                map.remove(&node);
-            }
-        }
-    });
-}
-
-fn media_ui_state(node: NodeId) -> MediaUiState {
-    MEDIA_UI_STATE.with(|m| m.borrow().get(&node).copied().unwrap_or_default())
-}
-
-/// Geometria da barra de controles nativa de `<audio controls>` e `<video controls>`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MediaControlsLayout {
-    pub bar: Rect,
-    pub play_btn: Rect,
-    pub track: Rect,
-    pub mute_btn: Rect,
-    pub time_x: f32,
-    pub time_y: f32,
-    pub show_time: bool,
-}
-
-/// Calcula os retângulos dos botões e da barra de progresso para hit-testing e pintura.
-pub fn media_controls_layout(content: Rect, is_video: bool) -> MediaControlsLayout {
-    let bar_h = if is_video {
-        content.h.min(40.0)
-    } else {
-        content.h
-    };
-    let bar = if is_video {
-        Rect::new(content.x, content.bottom() - bar_h, content.w, bar_h)
-    } else {
-        content
-    };
-    let btn_h = 28.0f32.min(bar.h);
-    let btn_y = bar.y + (bar.h - btn_h) * 0.5;
-    let play_btn = Rect::new(bar.x + 4.0, btn_y, 28.0f32.min(bar.w), btn_h);
-    let mute_w = 28.0f32.min(bar.w);
-    let mute_x = (bar.right() - mute_w - 4.0).max(play_btn.right() + 2.0);
-    let mute_btn = Rect::new(mute_x, btn_y, mute_w, btn_h);
-    let show_time = bar.w >= 180.0;
-    let time_w = if show_time { 76.0 } else { 0.0 };
-    let time_x = play_btn.right() + 6.0;
-    let time_y = bar.y + (bar.h - 12.0) * 0.5;
-    let track_x0 = if show_time {
-        time_x + time_w + 6.0
-    } else {
-        play_btn.right() + 6.0
-    };
-    let track_x1 = (mute_btn.x - 8.0).max(track_x0);
-    let track = Rect::new(
-        track_x0,
-        bar.y + (bar.h - 6.0) * 0.5,
-        (track_x1 - track_x0).max(0.0),
-        6.0,
-    );
-    MediaControlsLayout {
-        bar,
-        play_btn,
-        track,
-        mute_btn,
-        time_x,
-        time_y,
-        show_time,
-    }
-}
-
-fn format_mm_ss(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "--:--".into();
-    }
-    let total = secs.floor() as u64;
-    let m = total / 60;
-    let s = total % 60;
-    format!("{m:02}:{s:02}")
-}
-
-impl<'a> Lay<'a> {
-    fn paint_media_controls(&mut self, node: NodeId, content: Rect, is_video: bool) {
-        let st = media_ui_state(node);
-        let lay = media_controls_layout(content, is_video);
-        if lay.bar.w < 4.0 || lay.bar.h < 4.0 {
-            return;
-        }
-        let bar_radii = if is_video {
-            Radii::ZERO
-        } else {
-            Radii::uniform(6.0)
-        };
-        self.push(DisplayItem::RoundRect {
-            rect: lay.bar,
-            radii: bar_radii,
-            color: Color::rgba(24, 26, 32, if is_video { 215 } else { 245 }),
-        });
-
-        // Botão Play / Pause.
-        let pcx = lay.play_btn.x + lay.play_btn.w * 0.5;
-        let pcy = lay.play_btn.y + lay.play_btn.h * 0.5;
-        if st.paused {
-            let tw = 9.0f32.min(lay.play_btn.w * 0.45);
-            for col in 0..=tw as i32 {
-                let frac = col as f32 / tw.max(1.0);
-                let half = (tw * 0.6 * (1.0 - frac)).max(1.0);
-                self.push(DisplayItem::Rect {
-                    rect: Rect::new(pcx - tw * 0.35 + col as f32, pcy - half, 1.5, half * 2.0),
-                    color: Color::WHITE,
-                });
-            }
-        } else {
-            let bar_h = 12.0f32.min(lay.play_btn.h * 0.6);
-            self.push(DisplayItem::Rect {
-                rect: Rect::new(pcx - 4.5, pcy - bar_h * 0.5, 3.0, bar_h),
-                color: Color::WHITE,
-            });
-            self.push(DisplayItem::Rect {
-                rect: Rect::new(pcx + 1.5, pcy - bar_h * 0.5, 3.0, bar_h),
-                color: Color::WHITE,
-            });
-        }
-
-        // Texto mm:ss / mm:ss.
-        if lay.show_time {
-            let label = format!(
-                "{} / {}",
-                format_mm_ss(st.current_time),
-                format_mm_ss(st.duration)
-            );
-            let mut font = FontSpec::new(11.0);
-            font.mono = true;
-            self.push(DisplayItem::Text {
-                x: lay.time_x,
-                baseline: lay.time_y + 10.0,
-                text: label.into(),
-                font,
-                color: Color::rgb(230, 234, 240),
-            });
-        }
-
-        // Barra de progresso / scrub.
-        if lay.track.w >= 8.0 {
-            self.push(DisplayItem::RoundRect {
-                rect: lay.track,
-                radii: Radii::uniform(3.0),
-                color: Color::rgba(255, 255, 255, 65),
-            });
-            let frac = if st.duration.is_finite() && st.duration > 0.0 {
-                (st.current_time / st.duration).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            let fill_w = lay.track.w * frac;
-            if fill_w > 0.5 {
-                self.push(DisplayItem::RoundRect {
-                    rect: Rect::new(lay.track.x, lay.track.y, fill_w, lay.track.h),
-                    radii: Radii::uniform(3.0),
-                    color: Color::rgb(74, 158, 255),
-                });
-            }
-            let thumb_r = 5.0;
-            let tx = lay.track.x + fill_w - thumb_r;
-            let ty = lay.track.y + lay.track.h * 0.5 - thumb_r;
-            self.push(DisplayItem::RoundRect {
-                rect: Rect::new(tx, ty, thumb_r * 2.0, thumb_r * 2.0),
-                radii: Radii::uniform(thumb_r),
-                color: Color::WHITE,
-            });
-        }
-
-        // Botão Mute / Unmute.
-        let mcx = lay.mute_btn.x + lay.mute_btn.w * 0.5;
-        let mcy = lay.mute_btn.y + lay.mute_btn.h * 0.5;
-        let sp_col = if st.muted {
-            Color::rgb(155, 160, 170)
-        } else {
-            Color::WHITE
-        };
-        self.push(DisplayItem::Rect {
-            rect: Rect::new(mcx - 6.0, mcy - 3.0, 4.0, 6.0),
-            color: sp_col,
-        });
-        self.push(DisplayItem::Rect {
-            rect: Rect::new(mcx - 2.0, mcy - 5.5, 3.0, 11.0),
-            color: sp_col,
-        });
-        if st.muted {
-            self.push(DisplayItem::Rect {
-                rect: Rect::new(mcx + 3.0, mcy - 3.0, 5.0, 2.0),
-                color: Color::rgb(235, 95, 95),
-            });
-            self.push(DisplayItem::Rect {
-                rect: Rect::new(mcx + 3.0, mcy + 1.0, 5.0, 2.0),
-                color: Color::rgb(235, 95, 95),
-            });
-        } else {
-            self.push(DisplayItem::Rect {
-                rect: Rect::new(mcx + 3.0, mcy - 4.0, 2.0, 8.0),
-                color: sp_col,
-            });
-            self.push(DisplayItem::Rect {
-                rect: Rect::new(mcx + 6.0, mcy - 6.0, 2.0, 12.0),
-                color: sp_col,
-            });
         }
     }
 }

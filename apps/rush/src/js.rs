@@ -717,6 +717,11 @@ impl PageJs {
         );
     }
 
+    /// O navegador não deixou `play()` começar.
+    pub fn refuse_play(&mut self, id: u32) {
+        self.web.refuse_play(id);
+    }
+
     /// O player parou (ou voltou) esperando chave da EME.
     pub fn apply_waiting_for_key(&mut self, id: u32, waiting: bool) {
         self.web.apply_waiting_for_key(id, waiting);
@@ -733,8 +738,8 @@ impl PageJs {
     }
 
     /// Dimensão dos quadros de um `<video>` (o primeiro quadro decodificado).
-    pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
-        self.web.set_video_size(id, w, h);
+    pub fn set_video_size(&mut self, page: &mut Page, id: u32, w: u32, h: u32) {
+        self.web.set_video_size(page, id, w, h);
     }
 
     /// Contadores do runtime (tarefas, timers, quadros, layouts síncronos).
@@ -831,6 +836,11 @@ impl PageJs {
         if self.web.boxes_current(page) {
             self.web.mouse_move(page, x, y);
         }
+    }
+
+    /// O ponteiro saiu da página.
+    pub fn mouse_leave(&mut self, page: &mut Page) {
+        self.web.mouse_leave(page);
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -686,6 +686,7 @@ pub(crate) fn update_ready(s: &mut State, id: NodeId) {
             bubbles: false,
         });
     }
+    crate::play::settle(s, id);
 }
 
 /// Liga o elemento `id` ao `MediaSource` da URL `src`, se for uma URL de
@@ -696,7 +697,6 @@ pub(crate) fn attach_if_mse(s: &mut State, id: NodeId, src: &str) -> bool {
     };
     let st = s.media.entry(id).or_default();
     st.mse = Some(cb);
-    st.has_external_engine = true;
     st.protected_open = false;
     s.media_cmds.push((id.0, MediaCmd::MseOpen));
     // `setMediaKeys` (de caminho protegido) antes de ligar a fonte.

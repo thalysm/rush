@@ -1300,34 +1300,6 @@ fn window_get_selection_syncs_and_clears() {
 /// O laço de eventos dá muitas voltas por segundo: o `timeupdate` sai a cada
 /// 250 ms de relógio, não uma vez por volta.
 #[test]
-fn timeupdate_is_throttled() {
-    let (mut page, mut web) = page_with(
-        r#"<audio id="a"></audio><script>
-          var n = 0, a = document.getElementById('a');
-          a.addEventListener('timeupdate', function () { n++; });
-          a.src = 'https://example.com/sound.wav';
-        </script>"#,
-        &[],
-    );
-    settle(&mut page, &mut web);
-    eval(&mut page, &mut web, "a.play();");
-    settle_now(&mut page, &mut web);
-    eval(&mut page, &mut web, "n = 0;");
-    for _ in 0..200 {
-        web.advance_clock(5.0);
-        web.run_timers(&mut page);
-        web.run_tasks(&mut page, Duration::from_millis(5));
-    }
-    let n: u32 = eval(&mut page, &mut web, "n").parse().unwrap();
-    assert!((3..=6).contains(&n), "{n} timeupdate em 1 s");
-    let t: f64 = eval(&mut page, &mut web, "a.currentTime").parse().unwrap();
-    assert!((0.9..2.0).contains(&t), "currentTime {t}");
-    // Dorme até o próximo aviso, em vez de acordar a cada volta.
-    let wait = web.next_wake_time().unwrap() - web.now();
-    assert!(wait <= 250.0, "{wait}");
-}
-
-#[test]
 fn html_media_element_playback_and_events() {
     let (mut page, mut web) = page_with(r#"<body><audio id="a" controls></audio></body>"#, &[]);
     settle(&mut page, &mut web);
@@ -1371,6 +1343,14 @@ fn html_media_element_playback_and_events() {
         "#,
     );
     settle(&mut page, &mut web);
+    // Sem o motor ter aberto o arquivo, não se sabe nada dele.
+    assert_eq!(
+        eval(&mut page, &mut web, "a.readyState + ' ' + a.duration"),
+        "0 NaN"
+    );
+    let id = web.take_media_commands()[0].0;
+    web.apply_media_state(&mut page, id, 4, 10.0, 0.0, true, false, false);
+    settle(&mut page, &mut web);
     assert_eq!(eval(&mut page, &mut web, "a.readyState"), "4");
     assert_eq!(eval(&mut page, &mut web, "a.duration"), "10");
     assert_eq!(eval(&mut page, &mut web, "a.paused"), "true");
@@ -1390,8 +1370,7 @@ fn html_media_element_playback_and_events() {
     assert_eq!(eval(&mut page, &mut web, "a.paused"), "false");
     assert!(eval(&mut page, &mut web, "window.__events.join(',')").contains("play"));
 
-    web.advance_clock(2_500.0);
-    web.run_timers(&mut page);
+    web.apply_media_state(&mut page, id, 4, 10.0, 2.5, false, false, false);
     settle_now(&mut page, &mut web);
     let t: f64 = eval(&mut page, &mut web, "a.currentTime").parse().unwrap();
     assert!(t >= 2.0, "expected currentTime >= 2.0, got {t}");
@@ -1404,8 +1383,7 @@ fn html_media_element_playback_and_events() {
 
     eval(&mut page, &mut web, "a.currentTime = 9.5; a.play();");
     settle_now(&mut page, &mut web);
-    web.advance_clock(1_000.0);
-    web.run_timers(&mut page);
+    web.apply_media_state(&mut page, id, 4, 10.0, 10.0, true, true, false);
     settle_now(&mut page, &mut web);
     assert_eq!(eval(&mut page, &mut web, "a.ended"), "true");
     assert_eq!(eval(&mut page, &mut web, "a.paused"), "true");
@@ -1418,6 +1396,8 @@ fn html_media_element_interactive_controls_click() {
         r#"<body style="margin:0"><audio id="a" controls src="https://example.com/a.wav"></audio></body>"#,
         &[],
     );
+    let id = web.take_media_commands()[0].0;
+    web.apply_media_state(&mut page, id, 4, 10.0, 0.0, true, false, false);
     settle_now(&mut page, &mut web);
     let _ = web.layout(&mut page, 400.0, 200.0, &DummyMeasurer);
 
@@ -1453,10 +1433,18 @@ fn html_media_element_interactive_controls_click() {
         "true"
     );
 
+    use rush_layout::media_ui::{place, MediaUi, Part};
+    let ui = MediaUi {
+        duration: 10.0,
+        ..MediaUi::default()
+    };
+    let lay = place(rush_gfx::Rect::new(0.0, 0.0, 300.0, 40.0), false, &ui);
+
     // Click Mute button (right side of 300x40 bar).
+    let mute = lay.rect(Part::Mute).unwrap();
     web.click(
         &mut page,
-        282.0,
+        mute.x + mute.w * 0.5,
         20.0,
         rush_webapi::Button::Left,
         rush_webapi::Modifiers::default(),
@@ -1468,8 +1456,8 @@ fn html_media_element_interactive_controls_click() {
     );
 
     // Click scrub bar at midpoint.
-    let lay = rush_layout::media_controls_layout(rush_gfx::Rect::new(0.0, 0.0, 300.0, 40.0), false);
-    let mid_x = lay.track.x + lay.track.w * 0.5;
+    let track = lay.rect(Part::Track).unwrap();
+    let mid_x = track.x + track.w * 0.5;
     web.click(
         &mut page,
         mid_x,

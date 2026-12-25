@@ -379,11 +379,11 @@ fn rich_text_moves_and_foreign_html_is_cleaned() {
     assert_eq!(t.js("kinds.join()"), "deleteByDrag,insertFromDrop");
     // De fora: nada do que vem roda na página.
     let evil = "<b onclick='x()' style='color:red'>oi</b><img src=x onerror='hit=1'>\
-        <script>hit=1</script><a href=' javascript:hit=1'>l</a><iframe srcdoc='<script>1</script>'></iframe><svg onload=hit=1>";
+        <script>hit=1</script><a href=' javascript:hit=1'>l</a><a href='java&#9;scr&#10;ipt:hit=1'>m</a><iframe srcdoc='<script>1</script>'></iframe><svg onload=hit=1>";
     t.js("hit = 0; e.innerHTML = 'z'; 0");
     t.web.paste_clip(&mut t.page, "oi", Some(evil), None);
     let out = t.js("e.innerHTML");
-    for no in ["on", "script", "iframe", "svg"] {
+    for no in ["on", "script", "iframe", "svg", "java"] {
         assert!(!out.contains(no), "{no}: {out}");
     }
     assert!(out.contains("<b") && out.contains(">oi</b>"), "{out}");
