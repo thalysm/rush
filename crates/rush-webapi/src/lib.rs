@@ -24,6 +24,7 @@
 mod anims;
 mod autofill;
 mod autofocus;
+mod backlog;
 mod canvas;
 mod cng;
 mod compose;

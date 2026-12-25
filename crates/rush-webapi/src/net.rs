@@ -1,6 +1,6 @@
 //! Rede dos scripts (`fetch`, XHR, `EventSource`, `WebSocket`, scripts e
-//! folhas inseridos por JS): um pequeno grupo de threads chama a porta
-//! `ResourceLoader` do motor e devolve as respostas por um canal. O laço de
+//! folhas inseridos por JS): threads ([`Crew`]) chamam a porta
+//! `ResourceLoader` do motor e devolvem as respostas por um canal. O laço de
 //! eventos recolhe o que chegou (`poll`) e transforma em tarefas na thread
 //! da página.
 //!
@@ -14,36 +14,46 @@
 //! resolve a promessa e os pedaços vêm depois, cada um guardado aqui (o JS
 //! recebe só o id) até alguém pedir os bytes ou o texto. Assim
 //! `response.text()` decodifica tudo de uma vez no lado Rust, e
-//! `response.body.getReader()` vê os pedaços à medida que chegam.
+//! `response.body.getReader()` vê os pedaços à medida que chegam. O que
+//! ninguém consome segura a rede ([`Backlog`]).
 //!
 //! WebSockets ([`Net::open_socket`]) entregam os eventos pelo mesmo canal;
 //! não contam como pedido em curso (a página não fica "carregando" por
 //! causa de um socket aberto).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rush_engine::crew::{Crew, Turn};
 use rush_engine::{
-    BodySink, Encoding, Request, ResourceLoader, Response, ResponseType, SocketEvent, SocketHandle,
-    SocketRequest,
+    BodySink, Destination, Encoding, Request, ResourceLoader, Response, ResponseType, SocketEvent,
+    SocketHandle, SocketRequest,
 };
 use rush_js::embed as E;
 use rush_js::{Root, Runtime, Value};
 
+use crate::backlog::{self, Added, Backlog};
 use crate::dom::{arg, js_str, num_arg, str_arg, to_str, R};
 use crate::state::{with, Purpose, State, Task};
 
-/// Threads de rede. O carregador limita as conexões por host (6, como o
-/// navegador); mais threads deixam hosts diferentes andarem juntos.
-const WORKERS: usize = 8;
-/// Pedidos em fluxo podem ficar abertos muito tempo (SSE): threads a mais
-/// para eles não segurarem a fila dos outros.
-const STREAM_WORKERS: usize = 8;
-/// Pedaços guardados à espera do JS, no total. Acima disso os mais antigos
-/// são descartados (uma resposta cujo corpo ninguém lê).
-const CHUNKS_MAX: usize = 128 << 20;
+/// Pedidos em curso ao mesmo tempo. O carregador limita as conexões por
+/// servidor; aqui cada pedido só precisa de uma thread que espere.
+const WORKERS: usize = 256;
+
+/// Quantos de uma origem (fora os que já estão recebendo o corpo).
+/// Especulativos deixam vaga para o que a página precisa agora.
+fn per_origin(prio: u8) -> usize {
+    match prio {
+        PRIO_HIGH => 32,
+        _ => 6,
+    }
+}
+
+/// Pedaços seguidos do mesmo corpo viram um só até este tamanho: uma tarefa
+/// por pedaço do soquete deixaria o corpo tão lento quanto o JS.
+const JOIN: usize = 1 << 20;
 
 /// Prioridades da fila (maior primeiro).
 pub(crate) const PRIO_HIGH: u8 = 3;
@@ -57,32 +67,10 @@ pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 
 struct Job {
     id: u32,
-    prio: u8,
     req: Request,
     loader: Arc<dyn ResourceLoader>,
     stream: bool,
     encoding: &'static Encoding,
-}
-
-#[derive(Default)]
-struct Queue {
-    jobs: Vec<Job>,
-    closed: bool,
-}
-
-struct Shared {
-    queue: Mutex<Queue>,
-    cv: Condvar,
-    aborted: Mutex<HashSet<u32>>,
-}
-
-impl Shared {
-    fn is_aborted(&self, id: u32) -> bool {
-        self.aborted
-            .lock()
-            .map(|a| a.contains(&id))
-            .unwrap_or(false)
-    }
 }
 
 /// Uma folha pronta para valer em qualquer lugar: o que ela importa no lugar
@@ -133,9 +121,8 @@ pub(crate) enum Feed {
 }
 
 pub(crate) struct Net {
-    shared: Arc<Shared>,
-    workers: usize,
-    streams_open: usize,
+    crew: Arc<Crew<String, Job>>,
+    backlog: Arc<Backlog>,
     done_tx: Sender<Event>,
     done_rx: Receiver<Event>,
     next_id: u32,
@@ -146,26 +133,21 @@ pub(crate) struct Net {
     /// URL de cada pedido em curso (diagnóstico).
     urls: HashMap<u32, String>,
     pub waker: Arc<Mutex<Option<Waker>>>,
-    /// Pedidos que entregam em fluxo.
-    streaming: HashSet<u32>,
-    /// Pedaços de corpo à espera do JS: id → bytes (em ordem de chegada).
-    chunks: HashMap<u32, Vec<u8>>,
-    chunk_order: VecDeque<u32>,
-    chunk_bytes: usize,
+    /// Pedidos em curso que se interrompem quando a página acaba (os envios
+    /// vão até o fim).
+    droppable: HashSet<u32>,
+    /// Pedaços de corpo à espera do JS: id → (pedido, bytes).
+    chunks: HashMap<u32, (u32, Vec<u8>)>,
     next_chunk: u32,
     sockets: HashMap<u32, Arc<dyn SocketHandle>>,
 }
 
 impl Drop for Net {
     fn drop(&mut self) {
-        if let Ok(mut q) = self.shared.queue.lock() {
-            q.closed = true;
-            q.jobs.clear();
-        }
-        self.shared.cv.notify_all();
-        // Pedidos em fluxo param no próximo pedaço; sockets fecham.
-        if let Ok(mut a) = self.shared.aborted.lock() {
-            a.extend(self.streaming.iter().copied());
+        self.crew.close();
+        self.backlog.close();
+        for id in self.droppable.drain() {
+            self.backlog.abort(id);
         }
         for s in self.sockets.values() {
             s.close(1001, "");
@@ -181,25 +163,43 @@ fn wake(waker: &Mutex<Option<Waker>>) {
     }
 }
 
-/// Entrega as partes de um pedido em fluxo pelo canal.
-struct Sink {
-    id: u32,
+/// O canal até a thread da página.
+struct Out {
     tx: Sender<Event>,
-    shared: Arc<Shared>,
     waker: Arc<Mutex<Option<Waker>>>,
+    backlog: Arc<Backlog>,
 }
 
-impl Sink {
-    fn send(&self, p: Part) -> bool {
-        let ok = self.tx.send(Event::Part(self.id, p)).is_ok();
+impl Out {
+    fn send(&self, e: Event) -> bool {
+        let ok = self.tx.send(e).is_ok();
         wake(&self.waker);
         ok
     }
 }
 
-impl BodySink for Sink {
+/// Recebe as partes de um pedido e as passa adiante (`fetch`) ou junta.
+struct Sink<'a> {
+    id: u32,
+    out: &'a Out,
+    turn: &'a Turn<String, Job>,
+    whole: Option<Response>,
+    too_big: bool,
+}
+
+impl BodySink for Sink<'_> {
     fn head(&mut self, resp: &Response) -> bool {
-        if self.shared.is_aborted(self.id) || !self.send(Part::Head(resp.clone())) {
+        // O servidor respondeu: não é ele que prende a origem.
+        self.turn.loosen();
+        if self.out.backlog.is_aborted(self.id) {
+            return false;
+        }
+        if let Some(w) = &mut self.whole {
+            *w = resp.clone();
+        } else if !self
+            .out
+            .send(Event::Part(self.id, Part::Head(resp.clone())))
+        {
             return false;
         }
         // Resposta opaca: o JS não vê o corpo, então nem o lê.
@@ -210,32 +210,92 @@ impl BodySink for Sink {
     }
 
     fn data(&mut self, chunk: &[u8]) -> bool {
-        !self.shared.is_aborted(self.id) && self.send(Part::Data(chunk.to_vec()))
+        if let Some(w) = &mut self.whole {
+            self.too_big = w.body.len() + chunk.len() > backlog::WHOLE;
+            if self.too_big || self.out.backlog.is_aborted(self.id) {
+                return false;
+            }
+            w.body.extend_from_slice(chunk);
+            return true;
+        }
+        let added = self.out.backlog.add(self.id, chunk.len());
+        self.too_big = added == Added::TooBig;
+        added == Added::Yes
+            && self
+                .out
+                .send(Event::Part(self.id, Part::Data(chunk.to_vec())))
     }
+
+    fn on_cancel(&mut self, stop: Box<dyn Fn() + Send>) {
+        self.out.backlog.on_abort(self.id, stop);
+    }
+}
+
+/// Faz um pedido, numa thread da rede.
+fn run(out: &Out, turn: &Turn<String, Job>, job: Job) {
+    let id = job.id;
+    let mut sink = Sink {
+        id,
+        out,
+        turn,
+        // XHR e afins querem a resposta inteira, mas podem desistir dela no
+        // meio como o `fetch`.
+        whole: (!job.stream).then(Response::default),
+        too_big: false,
+    };
+    let mut res = Ok(());
+    let mut other = None;
+    if out.backlog.is_aborted(id) {
+        res = Err(ABORTED.to_string());
+    } else if job.stream || job.req.destination == Destination::Fetch {
+        res = job.loader.request_streaming(&job.req, &mut sink);
+    } else {
+        let r = job.loader.request(&job.req);
+        other = Some(match job.req.destination {
+            Destination::Style => r.map(|r| whole_sheet(r, &job)),
+            _ => r,
+        });
+    }
+    if sink.too_big {
+        res = Err(backlog::TOO_BIG.into());
+    }
+    if out.backlog.finish(id) {
+        res = Err(ABORTED.into());
+    }
+    out.send(match (other, sink.whole) {
+        (Some(result), _) => Event::Done(Done { id, result }),
+        (None, Some(w)) => Event::Done(Done {
+            id,
+            result: res.map(|()| w),
+        }),
+        (None, None) => Event::Part(id, Part::End(res)),
+    });
 }
 
 impl Net {
     pub fn new() -> Net {
         let (done_tx, done_rx) = mpsc::channel();
+        let waker = Arc::new(Mutex::new(None));
+        let backlog = Arc::new(Backlog::default());
+        let out = Out {
+            tx: done_tx.clone(),
+            waker: waker.clone(),
+            backlog: backlog.clone(),
+        };
         Net {
-            shared: Arc::new(Shared {
-                queue: Mutex::new(Queue::default()),
-                cv: Condvar::new(),
-                aborted: Mutex::new(HashSet::new()),
+            crew: Crew::new("rush-js-net", WORKERS, per_origin, move |turn, job| {
+                run(&out, turn, job)
             }),
-            workers: 0,
-            streams_open: 0,
+            backlog,
             done_tx,
             done_rx,
             next_id: 1,
             in_flight: 0,
             encoding: &rush_engine::encoding::UTF_8,
             urls: HashMap::new(),
-            waker: Arc::new(Mutex::new(None)),
-            streaming: HashSet::new(),
+            waker,
+            droppable: HashSet::new(),
             chunks: HashMap::new(),
-            chunk_order: VecDeque::new(),
-            chunk_bytes: 0,
             next_chunk: 1,
             sockets: HashMap::new(),
         }
@@ -281,12 +341,15 @@ impl Net {
         if let Some(result) = local {
             let tx = &self.done_tx;
             if stream {
-                self.streaming.insert(id);
                 let _ = match result {
                     Ok(mut r) => {
                         let body = std::mem::take(&mut r.body);
                         let _ = tx.send(Event::Part(id, Part::Head(r)));
-                        let _ = tx.send(Event::Part(id, Part::Data(body)));
+                        self.backlog.want_all(id);
+                        if self.backlog.add(id, body.len()) == Added::Yes {
+                            let _ = tx.send(Event::Part(id, Part::Data(body)));
+                        }
+                        self.backlog.finish(id);
                         tx.send(Event::Part(id, Part::End(Ok(()))))
                     }
                     Err(e) => tx.send(Event::Part(id, Part::End(Err(e)))),
@@ -296,38 +359,28 @@ impl Net {
             }
             return id;
         }
-        if stream {
-            self.streaming.insert(id);
-            self.streams_open += 1;
+        if matches!(req.method.as_str(), "GET" | "HEAD") {
+            self.droppable.insert(id);
         }
-        // Cada fluxo aberto pode prender uma thread por muito tempo: o teto
-        // cresce com eles.
-        let cap = WORKERS + self.streams_open.min(STREAM_WORKERS);
-        if self.workers < cap && self.in_flight > self.workers {
-            self.spawn_worker();
-        }
-        if let Ok(mut q) = self.shared.queue.lock() {
-            q.jobs.push(Job {
-                id,
-                prio,
-                req,
-                loader,
-                stream,
-                encoding: self.encoding,
-            });
-        }
-        self.shared.cv.notify_one();
+        let origin = rush_engine::origin_of(&req.url).unwrap_or_default();
+        let job = Job {
+            id,
+            req,
+            loader,
+            stream,
+            encoding: self.encoding,
+        };
+        self.crew.push(origin, prio, job);
         id
     }
 
     /// Sobe a prioridade de um pedido ainda na fila (pré-carga que virou
     /// necessária).
     pub fn promote(&mut self, url: &str) {
-        if let Ok(mut q) = self.shared.queue.lock() {
-            for j in q.jobs.iter_mut().filter(|j| j.req.url == url) {
-                j.prio = j.prio.max(PRIO_HIGH);
-            }
-        }
+        self.crew.reprioritize(|j, prio| match j.req.url == url {
+            true => prio.max(PRIO_HIGH),
+            false => prio,
+        });
     }
 
     /// URLs dos pedidos em curso (para diagnóstico).
@@ -337,86 +390,31 @@ impl Net {
         v.into_iter().map(|p| p.1).collect()
     }
 
-    /// Aborta um pedido: se ainda não saiu, nem vai à rede; em fluxo, para
-    /// no próximo pedaço.
+    /// Aborta um pedido: se ainda não saiu, nem vai à rede; se saiu, a
+    /// espera pelo servidor acaba.
     pub fn abort(&mut self, id: u32) {
-        if let Ok(mut a) = self.shared.aborted.lock() {
-            a.insert(id);
+        if !self.urls.contains_key(&id) {
+            return;
         }
+        if let Some(j) = self.crew.take_waiting(|j| j.id == id).pop() {
+            let e = Err(ABORTED.to_string());
+            let _ = self.done_tx.send(match j.stream {
+                true => Event::Part(id, Part::End(e)),
+                false => Event::Done(Done {
+                    id,
+                    result: Err(ABORTED.into()),
+                }),
+            });
+            wake(&self.waker);
+            return;
+        }
+        self.backlog.abort(id);
     }
 
-    fn spawn_worker(&mut self) {
-        let shared = self.shared.clone();
-        let done = self.done_tx.clone();
-        let waker = self.waker.clone();
-        let ok = std::thread::Builder::new()
-            .name("rush-js-net".into())
-            .spawn(move || loop {
-                let job = {
-                    let Ok(mut q) = shared.queue.lock() else {
-                        return;
-                    };
-                    loop {
-                        if q.closed {
-                            return;
-                        }
-                        // Maior prioridade; empate: quem chegou antes.
-                        let best = q
-                            .jobs
-                            .iter()
-                            .enumerate()
-                            .max_by(|a, b| a.1.prio.cmp(&b.1.prio).then(b.1.id.cmp(&a.1.id)))
-                            .map(|(i, _)| i);
-                        if let Some(i) = best {
-                            break q.jobs.remove(i);
-                        }
-                        q = match shared.cv.wait(q) {
-                            Ok(g) => g,
-                            Err(_) => return,
-                        };
-                    }
-                };
-                let ev = if job.stream {
-                    let r = if shared.is_aborted(job.id) {
-                        Err(ABORTED.to_string())
-                    } else {
-                        let mut sink = Sink {
-                            id: job.id,
-                            tx: done.clone(),
-                            shared: shared.clone(),
-                            waker: waker.clone(),
-                        };
-                        job.loader.request_streaming(&job.req, &mut sink)
-                    };
-                    if let Ok(mut a) = shared.aborted.lock() {
-                        a.remove(&job.id);
-                    }
-                    Event::Part(job.id, Part::End(r))
-                } else {
-                    let aborted = shared
-                        .aborted
-                        .lock()
-                        .map(|mut a| a.remove(&job.id))
-                        .unwrap_or(false);
-                    let result = if aborted {
-                        Err(ABORTED.to_string())
-                    } else {
-                        let r = job.loader.request(&job.req);
-                        match job.req.destination {
-                            rush_engine::Destination::Style => r.map(|r| whole_sheet(r, &job)),
-                            _ => r,
-                        }
-                    };
-                    Event::Done(Done { id: job.id, result })
-                };
-                if done.send(ev).is_err() {
-                    return;
-                }
-                wake(&waker);
-            })
-            .is_ok();
-        if ok {
-            self.workers += 1;
+    /// A página quer o corpo inteiro do pedido.
+    fn want_all(&mut self, id: u32) {
+        if self.urls.contains_key(&id) {
+            self.backlog.want_all(id);
         }
     }
 
@@ -424,16 +422,12 @@ impl Net {
     fn finished(&mut self, e: &Event) {
         let id = match e {
             Event::Done(d) => d.id,
-            Event::Part(id, Part::End(_)) => {
-                if self.streaming.remove(id) {
-                    self.streams_open = self.streams_open.saturating_sub(1);
-                }
-                *id
-            }
+            Event::Part(id, Part::End(_)) => *id,
             _ => return,
         };
         self.in_flight = self.in_flight.saturating_sub(1);
         self.urls.remove(&id);
+        self.droppable.remove(&id);
     }
 
     /// O que já chegou (sem esperar).
@@ -455,44 +449,55 @@ impl Net {
         Some(e)
     }
 
-    /// Guarda um pedaço de corpo; devolve o id.
-    fn keep_chunk(&mut self, b: Vec<u8>) -> u32 {
+    /// Guarda um pedaço do corpo do pedido `req`; devolve o id.
+    fn keep_chunk(&mut self, req: u32, b: Vec<u8>) -> u32 {
         let id = self.next_chunk;
         self.next_chunk = self.next_chunk.wrapping_add(1).max(1);
-        self.chunk_bytes += b.len();
-        self.chunks.insert(id, b);
-        self.chunk_order.push_back(id);
-        while self.chunk_bytes > CHUNKS_MAX {
-            let Some(old) = self.chunk_order.pop_front() else {
-                break;
-            };
-            if let Some(b) = self.chunks.remove(&old) {
-                self.chunk_bytes -= b.len();
-            }
-        }
+        self.chunks.insert(id, (req, b));
         id
+    }
+
+    /// Junta `b` ao pedaço `id`, se couber. Devolve o tamanho novo.
+    fn grow_chunk(&mut self, id: u32, b: &[u8]) -> Option<usize> {
+        let (_, c) = self.chunks.get_mut(&id)?;
+        if c.len() + b.len() > JOIN {
+            return None;
+        }
+        c.extend_from_slice(b);
+        Some(c.len())
     }
 
     /// Tira (e esquece) os pedaços `ids`, concatenados.
     fn take_chunks(&mut self, ids: &[u32]) -> Vec<u8> {
+        let size = |id| {
+            self.chunks
+                .get(id)
+                .map_or(0, |c: &(u32, Vec<u8>)| c.1.len())
+        };
+        let total = ids.iter().map(size).sum();
         let mut out = Vec::new();
         for id in ids {
-            if let Some(b) = self.chunks.remove(id) {
-                self.chunk_bytes -= b.len();
-                if out.is_empty() {
-                    out = b;
-                } else {
-                    out.extend_from_slice(&b);
-                }
+            let Some((req, b)) = self.chunks.remove(id) else {
+                continue;
+            };
+            self.backlog.sub(req, b.len());
+            if b.len() == total {
+                out = b;
+            } else {
+                out.reserve_exact(total - out.len());
+                out.extend_from_slice(&b);
             }
         }
-        if self.chunks.is_empty() {
-            self.chunk_order.clear();
-        } else if self.chunk_order.len() > 2 * self.chunks.len() + 64 {
-            let chunks = &self.chunks;
-            self.chunk_order.retain(|id| chunks.contains_key(id));
-        }
         out
+    }
+
+    /// Larga os pedaços `ids`.
+    fn free_chunks(&mut self, ids: &[u32]) {
+        for id in ids {
+            if let Some((req, b)) = self.chunks.remove(id) {
+                self.backlog.sub(req, b.len());
+            }
+        }
     }
 
     /// Abre um WebSocket; os eventos chegam como [`Event::Socket`].
@@ -532,14 +537,28 @@ pub(crate) fn route(s: &mut State, ev: Event) {
         Event::Done(d) => crate::route_done(s, d),
         Event::Part(id, part) => {
             let Some(Purpose::Stream(cb)) = s.requests.get(&id) else {
+                if let Part::Data(b) = part {
+                    s.net.backlog.sub(id, b.len());
+                }
                 return;
             };
             let cb = *cb;
+            // Continua o pedaço que ainda está na fila.
+            if let (Part::Data(b), Some(Task::Feed(of, Feed::Data(chunk, n), _))) =
+                (&part, s.tasks.back_mut())
+            {
+                if *of == cb {
+                    if let Some(len) = s.net.grow_chunk(*chunk, b) {
+                        *n = len;
+                        return;
+                    }
+                }
+            }
             let (feed, last) = match part {
                 Part::Head(r) => (Feed::Head(r), false),
                 Part::Data(b) => {
                     let n = b.len();
-                    (Feed::Data(s.net.keep_chunk(b), n), false)
+                    (Feed::Data(s.net.keep_chunk(id, b), n), false)
                 }
                 Part::End(Ok(())) => (Feed::End, true),
                 Part::End(Err(e)) => (Feed::Error(e), true),
@@ -617,7 +636,7 @@ pub(crate) fn run_feed(rt: &mut Runtime, cb: Root, feed: Feed, last: bool) {
             }
             SocketEvent::Binary(b) => {
                 push_str(rt, &mut args, "binary");
-                let v = crate::window::bytes_value(rt, &b);
+                let v = crate::window::bytes_vec(rt, b);
                 args.push(rt.temp_root(v));
             }
             SocketEvent::Error(m) => {
@@ -661,14 +680,14 @@ fn ids_arg(rt: &mut Runtime, v: Value) -> Result<Vec<u32>, Value> {
 fn chunk_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = num_arg(rt, args, 0)? as u32;
     let b = with(|s| s.net.take_chunks(&[id]));
-    Ok(crate::window::bytes_value(rt, &b))
+    Ok(crate::window::bytes_vec(rt, b))
 }
 
 /// `N.chunksBytes([ids])`: os pedaços concatenados.
 fn chunks_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let ids = ids_arg(rt, arg(args, 0))?;
     let b = with(|s| s.net.take_chunks(&ids));
-    Ok(crate::window::bytes_value(rt, &b))
+    Ok(crate::window::bytes_vec(rt, b))
 }
 
 /// `N.chunksText([ids])`: os pedaços concatenados, como UTF-8 (o
@@ -680,10 +699,17 @@ fn chunks_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(js_str(rt, &String::from_utf8_lossy(b)))
 }
 
+/// `N.bodyAll(pedido)`: a página vai juntar o corpo inteiro.
+fn body_all(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    with(|s| s.net.want_all(id));
+    Ok(Value::Undefined)
+}
+
 /// `N.chunksFree([ids])`.
 fn chunks_free(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let ids = ids_arg(rt, arg(args, 0))?;
-    with(|s| s.net.take_chunks(&ids));
+    with(|s| s.net.free_chunks(&ids));
     Ok(Value::Undefined)
 }
 
@@ -776,6 +802,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("chunksBytes", chunks_bytes, 1),
         ("chunksText", chunks_text, 1),
         ("chunksFree", chunks_free, 1),
+        ("bodyAll", body_all, 1),
         ("wsOpen", ws_open, 3),
         ("wsSend", ws_send, 2),
         ("wsClose", ws_close, 3),

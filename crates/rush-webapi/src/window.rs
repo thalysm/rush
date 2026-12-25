@@ -288,7 +288,12 @@ pub(crate) fn bytes_of(rt: &mut Runtime, v: Value) -> Result<Vec<u8>, Value> {
 
 /// `Uint8Array` novo com os bytes.
 pub(crate) fn bytes_value(rt: &mut Runtime, b: &[u8]) -> Value {
-    E::new_uint8_array(rt, b).unwrap_or(Value::Undefined)
+    bytes_vec(rt, b.to_vec())
+}
+
+/// [`bytes_value`] sem copiar.
+pub(crate) fn bytes_vec(rt: &mut Runtime, b: Vec<u8>) -> Value {
+    E::uint8_array_from(rt, b).unwrap_or(Value::Undefined)
 }
 
 /// `blobPut(url, bytes, tipo)`.
@@ -975,7 +980,7 @@ fn fetch_abort(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 fn body_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = num_arg(rt, args, 0)? as u32;
     let b = with(|s| s.bodies.iter().find(|b| b.0 == id).map(|b| b.2.clone()));
-    Ok(bytes_value(rt, &b.unwrap_or_default()))
+    Ok(bytes_vec(rt, b.unwrap_or_default()))
 }
 
 fn body_free(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
