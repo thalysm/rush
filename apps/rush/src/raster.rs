@@ -414,32 +414,28 @@ fn check_repaint() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSH_CHECK_REPAINT").is_some())
 }
 
-/// Cresce cada área até ter por inteiro as caixas de `glass` em que encosta
-/// ([`repaint::frosted`]).
+/// Acrescenta a `rects`, no fim, as caixas de `glass` ([`repaint::frosted`])
+/// que alguma área só pega em parte: o pedaço sai errado e a caixa inteira,
+/// pintada depois, o cobre. Somar a caixa à área pintaria o que há entre as
+/// duas: na atlastreino.com, um cartão que flutua repintava a janela toda.
 pub fn whole_glass(rects: &mut Vec<Rect>, glass: &[Rect]) {
     let holds = |a: &Rect, b: &Rect| a.union(b) == *a;
     let meets = |a: &Rect, b: &Rect| {
         let x = a.intersect(b);
         x.w > 0.0 && x.h > 0.0
     };
-    let mut done = false;
-    while !done {
-        done = true;
-        for r in rects.iter_mut() {
-            for g in glass {
-                if meets(r, g) && !holds(r, g) {
-                    *r = r.union(g);
-                    done = false;
-                }
-            }
+    // Vidros que se cobrem vão juntos: um cortaria o outro.
+    let mut boxes: Vec<Rect> = Vec::new();
+    for g in glass {
+        let mut g = *g;
+        while let Some(i) = boxes.iter().position(|b| meets(b, &g)) {
+            g = g.union(&boxes.swap_remove(i));
         }
+        boxes.push(g);
     }
-    for i in (0..rects.len()).rev() {
-        let r = rects[i];
-        if (0..rects.len()).any(|j| j != i && holds(&rects[j], &r)) {
-            rects.swap_remove(i);
-        }
-    }
+    boxes.retain(|g| rects.iter().any(|r| meets(r, g) && !holds(r, g)));
+    rects.retain(|r| !boxes.iter().any(|g| holds(g, r)));
+    rects.extend(boxes);
 }
 
 /// Junta áreas que se tocam quando a união não pinta muito mais que as
@@ -537,12 +533,56 @@ mod tests {
         let spot = Rect::new(8.0, 35.0, 2.0, 2.0);
         r.update(&tree, 1, (40, 60), 1.5, (0, 14), &[spot], &NoGlyphs);
         assert_eq!(r.pixels(), &fresh(&tree, 14)[..]);
-        let mut two = vec![Rect::new(0.0, 0.0, 4.0, 4.0), Rect::new(3.0, 9.0, 4.0, 4.0)];
-        whole_glass(&mut two, &[Rect::new(2.0, 2.0, 6.0, 8.0)]);
-        assert_eq!(two.len(), 2);
-        assert!(two
-            .iter()
-            .all(|r| r.union(&Rect::new(2.0, 2.0, 6.0, 8.0)) == *r));
+        // Só a caixa cortada entra, por último; o que está dentro dela sai, e
+        // dois vidros que se cobrem valem por um.
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(x, y, w, h);
+        let mut some = vec![
+            r(0.0, 0.0, 4.0, 4.0),
+            r(3.0, 3.0, 1.0, 1.0),
+            r(50.0, 0.0, 9.0, 9.0),
+        ];
+        let glass = [
+            r(2.0, 2.0, 6.0, 8.0),
+            r(7.0, 7.0, 6.0, 8.0),
+            r(51.0, 1.0, 2.0, 2.0),
+            r(0.0, 80.0, 9.0, 9.0),
+        ];
+        whole_glass(&mut some, &glass);
+        let all = [
+            r(0.0, 0.0, 4.0, 4.0),
+            r(50.0, 0.0, 9.0, 9.0),
+            r(2.0, 2.0, 11.0, 13.0),
+        ];
+        assert_eq!(some, all);
+        // Um dano longe do vidro, mas que o toca, não pinta o que há no meio.
+        let mut tree = page();
+        for y in [10.0, 40.0] {
+            let mut l = Layer::new(Rect::default());
+            l.backdrop = vec![Filter::Blur(3.0)];
+            l.backdrop_rect = r(20.0, y, 6.0, 8.0);
+            tree.items.push(DisplayItem::PushLayer(Box::new(l)));
+            tree.items.push(DisplayItem::PopLayer);
+        }
+        let mut p = PageRaster::new();
+        p.update(&tree, 1, (40, 60), 1.0, (0, 0), &[], &NoGlyphs);
+        let (work, _) = p.update(
+            &tree,
+            1,
+            (40, 60),
+            1.0,
+            (0, 0),
+            &[r(0.0, 12.0, 21.0, 2.0)],
+            &NoGlyphs,
+        );
+        assert_eq!(
+            p.pixels(),
+            &{
+                let mut f = PageRaster::new();
+                f.update(&tree, 1, (40, 60), 1.0, (0, 0), &[], &NoGlyphs);
+                f.pixels().to_vec()
+            }[..]
+        );
+        assert!(work.painted < 300, "{}", work.painted);
     }
 
     #[test]
