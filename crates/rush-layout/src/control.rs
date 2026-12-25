@@ -545,11 +545,17 @@ impl FieldText {
     ) -> FieldText {
         let area_field = c.kind == CtlKind::Area;
         let spin_col = matches!(c.kind, CtlKind::Text { spin: true });
-        let font = s.font();
+        // O texto de exemplo tem a letra, a linha e o alinhamento de
+        // `::placeholder`.
+        let hint = s
+            .pseudo(PseudoElement::Placeholder)
+            .filter(|_| c.placeholder);
+        let t = hint.unwrap_or(s);
+        let font = t.font();
         let (base, line_h) = if area_field {
-            line_box(m, s)
+            line_box(m, t)
         } else {
-            field_line(m, s)
+            field_line(m, t)
         };
         let mut area = content;
         let mut view = content;
@@ -609,7 +615,7 @@ impl FieldText {
             let w = f.width(m, r.text.trim_end_matches(' '));
             let free = (f.area.w - w).max(0.0);
             widest = widest.max(if area_field { w } else { f.width(m, &r.text) });
-            f.rows[i].x = match s.text_align {
+            f.rows[i].x = match t.text_align {
                 TextAlign::Center => free / 2.0,
                 TextAlign::Right => free,
                 TextAlign::Start if s.inh().rtl => free,
@@ -1255,13 +1261,14 @@ impl Lay<'_> {
                     Some(c) => Color::hex(c[7]),
                     None => either(s.inh().dark, 0x8a8a8a, 0x757575),
                 },
-                |p| p.color,
+                |p| p.color.fade(p.opacity.clamp(0.0, 1.0)),
             )
         } else {
             s.color
         };
         let tag = tag_of(s, TagProp::Color).filter(|_| !c.placeholder);
-        for (i, r) in f.rows.iter().enumerate() {
+        let rows = f.rows.iter().enumerate();
+        for (i, r) in rows.filter(|_| color.a > 0) {
             let top = f.area.y + i as f32 * f.line_h - f.scroll[1];
             if top > f.view.bottom() || top + f.line_h < f.view.y {
                 continue;
@@ -1298,15 +1305,25 @@ impl Lay<'_> {
         }
         if let Some(k) = caret {
             let pos = if c.placeholder { 0 } else { k.pos };
+            // O cursor é do campo, mesmo com o texto de exemplo de outro
+            // tamanho.
+            let mut h = f.line_h;
             let (x, y) = if c.placeholder {
-                (f.area.x + f.rows[0].x, f.area.y)
+                let mut y = f.area.y;
+                if c.kind == CtlKind::Area {
+                    h = line_box(self.m, s).1;
+                } else {
+                    h = field_line(self.m, s).1;
+                    y += (f.line_h - h) / 2.0;
+                }
+                (f.area.x + f.rows[0].x, y)
             } else {
                 f.caret_at(self.m, pos)
             };
             // No fim de um campo cheio, o cursor fica do lado de dentro.
             let x = x.min((f.area.right() - 1.0).max(f.area.x));
             self.push(DisplayItem::Rect {
-                rect: Rect::new(x.round(), y, 1.0, f.line_h),
+                rect: Rect::new(x.round(), y, 1.0, h),
                 color: s.inh().caret_color.unwrap_or(s.color),
             });
         }

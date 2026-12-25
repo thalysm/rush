@@ -144,3 +144,21 @@ fn word_spacing_widens_the_spaces() {
     let ps = page("<p>aa <b>bb</b></p>", "p{word-spacing:6px}", 400.0);
     assert_eq!(texts(&ps)[1].0, 36.0);
 }
+
+/// GitHub: o rótulo mora dentro do campo e o texto de exemplo só aparece com
+/// o foco (`::placeholder { opacity: 0 }`).
+#[test]
+fn placeholder_has_its_own_opacity_and_font() {
+    let hint = |css: &str| {
+        let t = page("<input placeholder=abc>", css, 400.0);
+        t.items.iter().find_map(|i| match i {
+            DisplayItem::Text { font, color, .. } => Some((font.size, color.a)),
+            _ => None,
+        })
+    };
+    assert_eq!(hint("input::placeholder{opacity:0}"), None);
+    assert_eq!(
+        hint("input{font-size:20px} input::placeholder{color:#000;opacity:.6;font-size:10px}"),
+        Some((10.0, 153))
+    );
+}
