@@ -785,6 +785,9 @@ pub struct ComputedStyle {
     /// ou filtro agora: cria contexto de empilhamento. Uma camada só de
     /// prontidão (um `:hover` que ainda não aconteceu) não cria.
     pub anim_stacks: bool,
+    /// A camada de `will_animate` está só de prontidão e há um posicionado
+    /// antes do elemento: ele pinta no fluxo, por baixo.
+    pub anim_waits: bool,
     /// O motor vai trocar cores dos itens deste elemento sem layout
     /// ([`TAG_TEXT`]: texto e decorações; [`TAG_BOX`]: fundo e borda, com o
     /// fundo emitido mesmo transparente; [`TAG_BG`]: ladrilhos de fundo): o
@@ -912,6 +915,7 @@ impl ComputedStyle {
             will_animate: false,
             anim_contains: false,
             anim_stacks: false,
+            anim_waits: false,
             paint_tag: 0,
             tag_node: 0,
             ext: None,

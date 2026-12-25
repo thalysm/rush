@@ -2007,8 +2007,8 @@ impl<'a> Lay<'a> {
         let effects =
             s.has_transform() || s.has_filter() || blend || s.anim_stacks || masked || clipped;
         let stacks = s.stacks();
-        let lift =
-            positioned || z.is_some() || s.opacity < 1.0 || stacks || effects || s.will_animate;
+        let ready = s.will_animate && !s.anim_waits;
+        let lift = positioned || z.is_some() || s.opacity < 1.0 || stacks || effects || ready;
         let ctx = z.is_some()
             || s.opacity < 1.0
             || stacks

@@ -3565,6 +3565,7 @@ fn copy_all(s: &mut ComputedStyle, k: &str, parent: Option<&ComputedStyle>) {
             will_animate: false,
             anim_contains: false,
             anim_stacks: false,
+            anim_waits: false,
             paint_tag: 0,
             tag_node: 0,
             pseudo: None,

@@ -256,6 +256,10 @@ pub struct Live {
     /// O que o motor pediu ao layout em cada elemento na última vez (marcas
     /// de cor, camada, caixa): o cache só vale para os mesmos pedidos.
     asks: rush_dom::NodeMap<(u8, u32, u8)>,
+    /// Elementos com camada que têm um posicionado antes deles: ganhar ou
+    /// perder o efeito troca quem fica por cima. `true`: subiu só enquanto
+    /// uma animação passageira durar.
+    after_placed: rush_dom::NodeMap<bool>,
     /// Elementos com valores animados postos direto no estilo do último
     /// layout.
     wrote: rush_dom::NodeSet,
@@ -595,6 +599,7 @@ impl Live {
             slow_at: 0.0,
             layout_cache: rush_layout::LayoutCache::new(),
             asks: rush_dom::NodeMap::default(),
+            after_placed: rush_dom::NodeMap::default(),
             wrote: rush_dom::NodeSet::default(),
             stats: LiveStats {
                 style_ms,
@@ -1422,7 +1427,10 @@ impl Live {
         // Virou (ou deixou de ser) contexto de empilhamento com `z-index`
         // dentro: muda a ordem, não só a camada.
         let own = cur.stacks() || (cur.is_positioned() && cur.z_index.is_some());
-        if !own && faded_or_moved(old) != faded_or_moved(cur) && self.has_ranked(page, n) {
+        if !own
+            && faded_or_moved(old) != faded_or_moved(cur)
+            && (self.after_placed.contains_key(&n) || self.has_ranked(page, n))
+        {
             return false;
         }
         for p in Prop::ALL {
@@ -2074,6 +2082,12 @@ impl Live {
         }
         self.state
             .retain(|_, s| !s.anims.is_empty() || !s.trans.is_empty());
+        // Acabou a animação que punha o elemento por cima de um posicionado
+        // anterior: ele volta para baixo.
+        let over = |n: &NodeId| self.change_window(*n).map_or(true, |(_, end)| end <= now);
+        if self.after_placed.iter().any(|(n, up)| *up && over(n)) {
+            self.stale = true;
+        }
     }
 
     /// Quando o próximo quadro é necessário (ms da linha do tempo), ou
@@ -2205,6 +2219,10 @@ impl Live {
         } else {
             rush_dom::NodeSet::default()
         };
+        let holds = |b: &ComputedStyle| b.is_positioned() || b.stacks();
+        // Quem já teve um posicionado dentro, na ordem do documento.
+        let mut placed = rush_dom::NodeSet::default();
+        self.after_placed.clear();
         let mut requested: Vec<NodeId> = Vec::new();
         let mut wrote: rush_dom::NodeSet = rush_dom::NodeSet::default();
         // Dono da cor do texto de cada elemento (índice + 1, 0 = nenhum): quem
@@ -2221,6 +2239,14 @@ impl Live {
             };
             if base.display == rush_style::Display::None {
                 continue;
+            }
+            if base.is_positioned() {
+                let mut up = parent;
+                while let Some(p) = up.filter(|p| placed.insert(*p)) {
+                    up = doc
+                        .parent(p)
+                        .filter(|_| !self.base.get(p).is_some_and(holds));
+                }
             }
             let heir_of = parent.map_or(0, |p| {
                 let o = color_owner[p.index()];
@@ -2321,6 +2347,19 @@ impl Live {
                 s.anim_contains = s.contains_fixed()
                     || (live && props.iter().any(|p| p.is_layer() && *p != Prop::Opacity));
                 s.anim_stacks = faded_or_moved(s) || base.animation.as_ref().is_some_and(stays);
+                // Um posicionado antes dele, até quem segura os dois.
+                let moving = live && props.iter().any(|p| p.is_layer());
+                let mut up = parent.filter(|_| !holds(base) && !placed.is_empty());
+                while let Some(p) = up {
+                    if placed.contains(&p) {
+                        self.after_placed.insert(n, moving && !s.anim_stacks);
+                        s.anim_waits = !moving && !s.anim_stacks;
+                        break;
+                    }
+                    up = doc
+                        .parent(p)
+                        .filter(|_| !self.base.get(p).is_some_and(holds));
+                }
                 s.opacity = 1.0;
                 s.transform = None;
                 s.translate = [rush_style::Len::Px(0.0); 2];
@@ -2376,7 +2415,8 @@ impl Live {
             let flags = s.will_animate as u8
                 | (s.anim_contains as u8) << 1
                 | (s.anchor as u8) << 2
-                | (s.anim_stacks as u8) << 3;
+                | (s.anim_stacks as u8) << 3
+                | (s.anim_waits as u8) << 4;
             if s.paint_tag != 0 || flags != 0 {
                 asks.insert(n, (s.paint_tag, s.tag_node, flags));
             }
@@ -3497,6 +3537,54 @@ mod tests {
             _ => None,
         };
         l.tree.items.iter().filter_map(red).collect()
+    }
+
+    /// react.dev: a lupa posicionada antes do campo sumia atrás dele, só
+    /// porque o campo pode esmaecer no hover. No hover ele passa por cima.
+    #[test]
+    fn a_layer_waiting_for_hover_stays_under_what_is_placed_before_it() {
+        let p = page(
+            "<style>body{margin:0} #w{position:relative;height:100px}
+             #i{position:absolute;width:20px;height:20px;background:rgb(2,0,0)}
+             #f{height:50px;background:rgb(1,0,0)} #f:hover{opacity:.8}</style>
+             <div id=w><div id=i></div><div><div id=f></div></div></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        assert!(find_layer(&l, el(&p, "f")).is_some(), "camada pronta");
+        assert_eq!(painted(&l), [1, 2]);
+        let inside = Some(((30.0, 30.0), (30.0, 30.0)));
+        l.hover_at(&p, inside, &Mono, 10.0).expect("hover mudou");
+        assert_eq!(painted(&l), [2, 1]);
+        l.hover_at(&p, None, &Mono, 20.0).expect("saiu");
+        assert_eq!(painted(&l), [1, 2]);
+    }
+
+    /// Com transição, o campo fica por cima até ela acabar.
+    #[test]
+    fn a_fading_layer_goes_back_under_when_it_ends() {
+        let p = page(
+            "<style>body{margin:0} #w{position:relative;height:100px}
+             #i{position:absolute;width:20px;height:20px;background:rgb(2,0,0)}
+             #f{height:50px;background:rgb(1,0,0);transition:opacity .1s}
+             #f:hover{opacity:.8}</style>
+             <div id=w><span><div id=i></div></span><div id=f></div></div>",
+        );
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        assert_eq!(painted(&l), [1, 2]);
+        let inside = Some(((30.0, 30.0), (30.0, 30.0)));
+        l.hover_at(&p, inside, &Mono, 10.0).expect("hover mudou");
+        l.frame(&p, 200.0, view, &Mono);
+        l.hover_at(&p, None, &Mono, 300.0).expect("saiu");
+        l.frame(&p, 350.0, view, &Mono);
+        assert_eq!(painted(&l), [2, 1], "ainda some aos poucos");
+        let mut now = 500.0;
+        while l.next_frame(now, view).is_some() {
+            l.frame(&p, now, view, &Mono);
+            now += 16.0;
+            assert!(now < 700.0, "não para de pedir quadros");
+        }
+        assert_eq!(painted(&l), [1, 2]);
     }
 
     /// A camada pronta para um `:hover` não vira contexto de empilhamento: o

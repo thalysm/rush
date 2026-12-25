@@ -51,7 +51,7 @@ fn stacking(s: &ComputedStyle) -> (bool, bool, i32) {
         || s.anim_stacks
         || s.mask.as_ref().is_some_and(|m| m.is_active())
         || s.ext.as_ref().is_some_and(|e| e.clip_path.is_some());
-    let lifted = positioned || context || s.will_animate;
+    let lifted = positioned || context || (s.will_animate && !s.anim_waits);
     let context = z.is_some()
         || context
         || top_of(Some(s)).is_some()
