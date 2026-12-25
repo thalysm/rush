@@ -1852,6 +1852,9 @@ impl Renderer {
             ToRenderer::MediaState(st) => {
                 if let Some(p) = self.page.as_mut() {
                     if let Some(js) = p.js.as_mut() {
+                        if st.file.is_some_and(|f| !js.apply_media_file(st.id, f)) {
+                            return;
+                        }
                         js.apply_media_state(
                             &mut p.page,
                             st.id,
@@ -2829,7 +2832,7 @@ impl Renderer {
     fn send_media_cmds(&mut self, cmds: Vec<(u32, MediaCmd)>) {
         for (id, cmd) in cmds {
             let ipc_cmd = match cmd {
-                MediaCmd::Load(url) => MediaCommandKind::Load { url },
+                MediaCmd::Load(load) => MediaCommandKind::Load(load),
                 MediaCmd::Play => MediaCommandKind::Play,
                 MediaCmd::Pause => MediaCommandKind::Pause,
                 MediaCmd::Seek(time_secs) => MediaCommandKind::Seek { time_secs },

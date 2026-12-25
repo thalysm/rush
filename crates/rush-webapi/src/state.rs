@@ -42,7 +42,7 @@ pub struct PickedFileData {
 /// Comando enviado do `rush-webapi` para o motor de mídia do navegador.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaCmd {
-    Load(String),
+    Load(rush_ipc::MediaLoadMsg),
     Play,
     Pause,
     Seek(f64),
@@ -232,6 +232,13 @@ pub struct MediaElementState {
     /// Relógio da página (ms) do último estado do motor: o `currentTime`
     /// avança entre um aviso e outro.
     pub reported_at: Option<f64>,
+    /// Número da carga em curso e buscas pedidas nela.
+    pub load_no: u32,
+    pub seeks: u32,
+    /// O que o motor contou da carga do arquivo.
+    pub file: Option<rush_ipc::MediaFileMsg>,
+    /// Último `progress` (relógio da página, ms).
+    pub progress_at: f64,
 }
 
 impl Default for MediaElementState {
@@ -262,6 +269,10 @@ impl Default for MediaElementState {
             waiting_for_key: false,
             eme_seen: Vec::new(),
             reported_at: None,
+            load_no: 0,
+            seeks: 0,
+            file: None,
+            progress_at: f64::NEG_INFINITY,
         }
     }
 }

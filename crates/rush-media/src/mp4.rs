@@ -14,19 +14,19 @@ pub(crate) struct Trex {
 }
 
 /// Amostra de um MP4 progressivo, montada a partir das tabelas do `stbl`.
-struct SampleRef {
-    offset: u64,
-    size: u32,
-    dts: i64,
-    cto: i32,
-    duration: u32,
-    key: bool,
+pub(crate) struct SampleRef {
+    pub offset: u64,
+    pub size: u32,
+    pub dts: i64,
+    pub cto: i32,
+    pub duration: u32,
+    pub key: bool,
 }
 
 pub(crate) struct Track {
     pub info: TrackInfo,
     pub trex: Trex,
-    refs: Vec<SampleRef>,
+    pub(crate) refs: Vec<SampleRef>,
     /// Segundos somados a dts/pts pelo edit list.
     pub(crate) shift: f64,
     /// Grupos `seig` do `stbl` (rotação de chaves).

@@ -85,6 +85,8 @@ impl ProtectedSession {
                             ended: false,
                             error: true,
                             waiting_for_key: false,
+                            audible: false,
+                            file: None,
                         }));
                         return;
                     }
@@ -108,6 +110,7 @@ impl ProtectedSession {
                     pending_bytes: 0,
                     buffers: HashMap::new(),
                     waiting_key: false,
+                    audible: volume > 0.0 && !muted,
                     error: false,
                     last: None,
                     last_emit: Instant::now(),
@@ -183,6 +186,8 @@ struct Run {
     /// `SourceBuffer` da página → do sistema.
     buffers: HashMap<u32, Buf>,
     waiting_key: bool,
+    /// Nem mudo nem no volume zero.
+    audible: bool,
     error: bool,
     /// Último estado mandado: tempo, pausado, fim, erro, esperando chave.
     last: Option<(f64, bool, bool, bool, bool)>,
@@ -276,6 +281,7 @@ impl Run {
             MediaCommandKind::Pause => self.control.pause(),
             MediaCommandKind::Seek { time_secs } => self.control.seek(time_secs),
             MediaCommandKind::SetVolume { volume, muted } => {
+                self.audible = !muted && volume > 0.0;
                 self.control.set_volume(f64::from(volume));
                 self.control.set_muted(muted);
             }
@@ -437,6 +443,8 @@ impl Run {
             ended: st.ended,
             error: self.error,
             waiting_for_key: self.waiting_key,
+            audible: self.audible,
+            file: None,
         }));
     }
 

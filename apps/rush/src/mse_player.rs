@@ -12,6 +12,11 @@
 //! elemento ter a chave; aí são decifradas no lugar e seguem para os mesmos
 //! decodificadores. Sem a chave, a reprodução para (`waiting_for_key`, que
 //! vira `waitingforkey` na página) e volta sozinha quando a licença chega.
+//!
+//! O `<video src=arquivo>` usa este mesmo player ([`crate::file_player`]):
+//! as amostras vêm do arquivo que está chegando, ou já decodificadas
+//! ([`MsePlayer::raw_audio`], [`MsePlayer::raw_video`]) quando o formato
+//! não é H.264 com AAC.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -134,6 +139,10 @@ impl Track {
 }
 
 struct VideoState {
+    /// Os quadros chegam prontos ([`MsePlayer::push_frame`]), sem amostras.
+    raw: bool,
+    /// Fim do último quadro pronto que chegou.
+    raw_end: f64,
     track: Track,
     dec: Option<H264Decoder>,
     dec_cfg: usize,
@@ -151,6 +160,10 @@ struct VideoState {
 }
 
 struct AudioState {
+    /// As amostras já são PCM (`i16` intercalado).
+    raw: bool,
+    /// Quadros escritos na placa desde o último `reset`.
+    written: u64,
     track: Track,
     dec: Option<AacDecoder>,
     dec_cfg: usize,
@@ -176,6 +189,8 @@ pub struct MsePlayer {
     audio: Option<AudioState>,
     duration: f64,
     stream_ended: bool,
+    /// Todo o som já está aqui (o vídeo pode faltar).
+    sound_ended: bool,
     playing: bool,
     ended: bool,
     volume: f32,
@@ -201,6 +216,10 @@ pub struct MsePlayer {
     last_unlock: Option<Instant>,
     /// Parado esperando chave.
     waiting_for_key: bool,
+    /// Parado esperando a rede (arquivo).
+    starved: bool,
+    /// Os avisos à página são de quem usa o player.
+    silent: bool,
 }
 
 impl MsePlayer {
@@ -212,6 +231,7 @@ impl MsePlayer {
             audio: None,
             duration: f64::NAN,
             stream_ended: false,
+            sound_ended: false,
             playing: false,
             ended: false,
             volume: 1.0,
@@ -227,6 +247,8 @@ impl MsePlayer {
             locked: false,
             last_unlock: None,
             waiting_for_key: false,
+            starved: false,
+            silent: false,
         }
     }
 
@@ -289,22 +311,33 @@ impl MsePlayer {
         if waiting == self.waiting_for_key {
             return false;
         }
+        self.pos = self.clock();
         self.waiting_for_key = waiting;
-        let now_pos = self.clock();
-        self.pos = now_pos;
-        if waiting {
-            // Para o relógio: o áudio pausa e o relógio de parede congela.
+        self.freeze();
+        true
+    }
+
+    /// Tocando, mas à espera de uma chave ou da rede.
+    fn frozen(&self) -> bool {
+        self.waiting_for_key || self.starved
+    }
+
+    /// Para ou solta o relógio, em `pos`, conforme [`MsePlayer::frozen`].
+    fn freeze(&mut self) {
+        let frozen = self.frozen();
+        let out = self.audio.as_mut().and_then(|a| a.out.as_mut());
+        if frozen {
+            // O áudio pausa e o relógio de parede congela.
             self.wall = None;
-            if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
+            if let Some(o) = out {
                 o.pause();
             }
         } else if self.playing {
-            self.wall = Some((Instant::now(), now_pos));
-            if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
+            self.wall = Some((Instant::now(), self.pos));
+            if let Some(o) = out {
                 o.resume();
             }
         }
-        true
     }
 
     /// A próxima amostra a decodificar de alguma faixa ainda está cifrada.
@@ -343,12 +376,14 @@ impl MsePlayer {
                 self.audio = None;
                 self.duration = f64::NAN;
                 self.stream_ended = false;
+                self.sound_ended = false;
                 self.ended = false;
                 self.pos = 0.0;
                 self.wall = self.playing.then(|| (Instant::now(), 0.0));
                 self.held = self.playing;
                 self.locked = false;
                 self.waiting_for_key = false;
+                self.starved = false;
             }
             MediaCommandKind::MseTracks(tracks) => self.tracks(tracks),
             MediaCommandKind::MseSamples(samples) => self.samples(samples),
@@ -362,6 +397,7 @@ impl MsePlayer {
             MediaCommandKind::MseDuration(d) => self.duration = d,
             MediaCommandKind::MseEnd(b) => {
                 self.stream_ended = b;
+                self.sound_ended = b;
                 if !b {
                     self.ended = false;
                 }
@@ -396,18 +432,7 @@ impl MsePlayer {
     fn tracks(&mut self, tracks: Vec<MseTrackMsg>) {
         for t in tracks {
             if t.video {
-                let v = self.video.get_or_insert_with(|| VideoState {
-                    track: Track::new(t.key),
-                    dec: None,
-                    dec_cfg: usize::MAX,
-                    frames: VecDeque::new(),
-                    shown: None,
-                    skip_before: 0.0,
-                    failed: false,
-                    decoded: 0,
-                    dropped: 0,
-                    last_sent: None,
-                });
+                let v = self.video.get_or_insert_with(|| VideoState::new(t.key));
                 if v.track.key != t.key {
                     // Outro `SourceBuffer` de vídeo: o YouTube usa um só;
                     // ficamos com o primeiro.
@@ -417,19 +442,7 @@ impl MsePlayer {
                     v.track.configs.push(t.config);
                 }
             } else {
-                let a = self.audio.get_or_insert_with(|| AudioState {
-                    track: Track::new(t.key),
-                    dec: None,
-                    dec_cfg: usize::MAX,
-                    out: None,
-                    rate: 0,
-                    channels: 0,
-                    pending: Vec::new(),
-                    base: None,
-                    trim: 0,
-                    stretch: None,
-                    failed: false,
-                });
+                let a = self.audio.get_or_insert_with(|| AudioState::new(t.key));
                 if a.track.key != t.key {
                     continue;
                 }
@@ -444,7 +457,7 @@ impl MsePlayer {
         }
     }
 
-    fn samples(&mut self, samples: Vec<MseSampleMsg>) {
+    pub(crate) fn samples(&mut self, samples: Vec<MseSampleMsg>) {
         let mut v_batch = Vec::new();
         let mut a_batch = Vec::new();
         let vkey = self
@@ -531,6 +544,9 @@ impl MsePlayer {
         if v.failed || v.shown.is_some() {
             return false;
         }
+        if v.raw {
+            return v.frames.is_empty() && !self.stream_ended;
+        }
         if v.track.samples.is_empty() {
             return no_audio && !self.stream_ended;
         }
@@ -539,13 +555,13 @@ impl MsePlayer {
 
     /// Prende ou solta o relógio conforme [`MsePlayer::prerolling`].
     fn update_hold(&mut self) {
-        let hold = self.playing && !self.waiting_for_key && self.prerolling();
+        let hold = self.playing && !self.frozen() && self.prerolling();
         if hold && !self.held {
             self.pos = self.clock();
             self.held = true;
         } else if !hold && self.held {
             self.held = false;
-            if self.playing && !self.waiting_for_key {
+            if self.playing && !self.frozen() {
                 self.wall = Some((Instant::now(), self.pos));
             }
         }
@@ -568,7 +584,7 @@ impl MsePlayer {
             self.held = true;
         }
         self.playing = true;
-        if self.waiting_for_key {
+        if self.frozen() {
             return;
         }
         self.wall = Some((Instant::now(), self.pos));
@@ -590,7 +606,7 @@ impl MsePlayer {
     fn seek(&mut self, t: f64) {
         self.pos = t.max(0.0);
         self.ended = false;
-        self.wall = (self.playing && !self.waiting_for_key).then(|| (Instant::now(), self.pos));
+        self.wall = (self.playing && !self.frozen()).then(|| (Instant::now(), self.pos));
         self.held = self.playing;
         if let Some(v) = self.video.as_mut() {
             v.track.seek(t, true);
@@ -609,11 +625,12 @@ impl MsePlayer {
             a.track.seek(t, false);
             a.pending.clear();
             a.base = None;
+            a.written = 0;
             a.trim = 0;
             a.stretch = None;
             if let Some(o) = a.out.as_mut() {
                 o.reset();
-                if !self.playing {
+                if !self.playing || self.starved {
                     o.pause();
                 }
             }
@@ -650,13 +667,14 @@ impl MsePlayer {
             self.emit();
         }
         self.update_hold();
-        if self.playing && !self.waiting_for_key && !self.held {
+        if self.playing && !self.frozen() && !self.held {
             self.feed_audio();
+            self.retire_audio_clock();
         }
         let now = self.clock();
         // Sem relógio de áudio, o relógio de parede só anda com dados.
-        if self.playing && !self.waiting_for_key && !self.held && !self.has_audio_clock() {
-            let end = self.video.as_ref().map_or(0.0, |v| v.track.end_time());
+        if self.playing && !self.frozen() && !self.held && !self.has_audio_clock() {
+            let end = self.video.as_ref().map_or(0.0, VideoState::end_time);
             if now > end + 0.05 && !self.stream_ended {
                 self.pos = end;
                 self.wall = Some((Instant::now(), end));
@@ -687,9 +705,30 @@ impl MsePlayer {
         if self.duration.is_finite() {
             return self.duration;
         }
-        let v = self.video.as_ref().map_or(0.0, |v| v.track.end_time());
+        let v = self.video.as_ref().map_or(0.0, VideoState::end_time);
         let a = self.audio.as_ref().map_or(0.0, |a| a.track.end_time());
         v.max(a)
+    }
+
+    /// O som acabou antes do vídeo: o que falta segue pelo relógio de
+    /// parede (o da placa parou no último som).
+    fn retire_audio_clock(&mut self) {
+        let Some(a) = self.audio.as_mut().filter(|_| self.sound_ended) else {
+            return;
+        };
+        let fed = a.pending.is_empty() && a.track.next_index() >= a.track.samples.len();
+        let (Some(_), Some(out)) = (a.base, a.out.as_mut().filter(|_| fed)) else {
+            return;
+        };
+        if out.played_frames() < a.written {
+            return;
+        }
+        let pos = self.clock();
+        if let Some(a) = self.audio.as_mut() {
+            a.base = None;
+        }
+        self.pos = pos;
+        self.wall = Some((Instant::now(), pos));
     }
 
     fn queues_empty(&self) -> bool {
@@ -710,7 +749,7 @@ impl MsePlayer {
             self.playing,
             self.pos,
         );
-        let (speed, over) = (self.playback_rate, self.stream_ended);
+        let (speed, over) = (self.playback_rate, self.sound_ended);
         let Some(a) = self.audio.as_mut() else { return };
         if a.failed {
             return;
@@ -739,7 +778,15 @@ impl MsePlayer {
                 // Sem a chave ainda.
                 return;
             }
-            if a.dec.is_none() || a.dec_cfg != s.cfg {
+            if a.raw {
+                if a.dec_cfg != s.cfg {
+                    a.dec_cfg = s.cfg;
+                    a.out = WaveOut::open(a.rate, a.channels).ok();
+                    if let Some(o) = a.out.as_mut() {
+                        o.set_volume(if muted { 0.0 } else { volume });
+                    }
+                }
+            } else if a.dec.is_none() || a.dec_cfg != s.cfg {
                 let cfg = a.track.configs.get(s.cfg).cloned().unwrap_or_default();
                 match AacDecoder::new(&cfg, a.rate, a.channels) {
                     Ok(d) => {
@@ -749,6 +796,7 @@ impl MsePlayer {
                             a.channels = d.channels();
                             a.out = WaveOut::open(rate, ch).ok();
                             a.base = None;
+                            a.written = 0;
                             a.stretch =
                                 (speed != 1.0).then(|| Stretch::new(rate, ch.into(), speed));
                             if let Some(o) = a.out.as_mut() {
@@ -773,6 +821,20 @@ impl MsePlayer {
                 let start = pos.max(pts);
                 a.base = Some(start);
                 a.trim = ((start - pts).max(0.0) * a.rate as f64) as usize;
+            }
+            if a.raw {
+                let ch = a.channels.max(1) as usize;
+                let skip = a.trim.min(data.len() / (2 * ch));
+                a.trim -= skip;
+                a.pending.extend(
+                    data[skip * 2 * ch..]
+                        .chunks_exact(2)
+                        .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                );
+                if a.pending.len() / ch >= (AUDIO_CHUNK * a.rate as f64) as usize {
+                    flush_pcm(a, playing);
+                }
+                continue;
             }
             let Some(dec) = a.dec.as_mut() else { return };
             let pcm = match dec.decode(&data) {
@@ -913,18 +975,199 @@ impl MsePlayer {
     }
 
     fn emit(&mut self) {
+        if self.silent {
+            return;
+        }
         self.last_emit = Instant::now();
-        let t = self.clock();
-        (self.send)(ToRenderer::MediaState(MediaStateMsg {
+        let st = self.state();
+        (self.send)(ToRenderer::MediaState(st));
+    }
+
+    /// O estado para a página.
+    pub fn state(&mut self) -> MediaStateMsg {
+        MediaStateMsg {
             id: self.id,
             ready_state: 4,
             duration: self.duration,
-            current_time: t,
+            current_time: self.clock(),
             paused: !self.playing,
             ended: self.ended,
             error: false,
             waiting_for_key: self.waiting_for_key,
-        }));
+            audible: self.audio.as_ref().is_some_and(|a| !a.failed)
+                && !self.muted
+                && self.volume > 0.0,
+            file: None,
+        }
+    }
+
+    // ------------------------------------------------------- arquivo
+
+    /// Para um arquivo: os avisos à página ficam com quem o usa.
+    pub fn for_file(id: u32, send: impl Fn(ToRenderer) + Send + 'static) -> Self {
+        MsePlayer {
+            silent: true,
+            ..MsePlayer::new(id, send)
+        }
+    }
+
+    pub fn position(&mut self) -> f64 {
+        self.clock()
+    }
+
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Já saiu um quadro do ponto atual (ou não há vídeo a esperar)?
+    pub fn painted(&self) -> bool {
+        self.video.as_ref().map_or(true, |v| {
+            let over = self.stream_ended
+                && v.frames.is_empty()
+                && v.track.next_index() >= v.track.samples.len();
+            v.failed || v.shown.is_some() || over
+        })
+    }
+
+    /// Faltam dados: som e relógio param até haver.
+    pub fn set_starved(&mut self, on: bool) {
+        if on != self.starved {
+            self.pos = self.clock();
+            self.starved = on;
+            self.freeze();
+        }
+    }
+
+    pub fn starved(&self) -> bool {
+        self.starved
+    }
+
+    /// Todo o som, e tudo o que há para tocar, já está aqui?
+    pub fn set_ends(&mut self, sound: bool, all: bool) {
+        self.sound_ended = sound || all;
+        self.stream_ended = all;
+    }
+
+    /// Recomeça em `t` sem nada guardado: as amostras de lá vêm depois.
+    pub fn restart(&mut self, t: f64) {
+        for tr in self.tracks_mut() {
+            tr.samples.clear();
+        }
+        self.stream_ended = false;
+        self.sound_ended = false;
+        self.seek(t);
+        for tr in self.tracks_mut() {
+            tr.next_dts = None;
+        }
+    }
+
+    /// Solta as amostras já tocadas que acabam antes de `t`.
+    pub fn trim(&mut self, t: f64) {
+        for tr in self.tracks_mut() {
+            let next = tr.next_index();
+            let n = tr.samples[..next]
+                .iter()
+                .take_while(|s| s.pts + s.duration < t)
+                .count();
+            // De uma vez: mexer na lista a cada quadro custa caro.
+            if n >= 32 {
+                tr.samples.drain(..n);
+            }
+        }
+    }
+
+    /// Faixa de som `key` que chega em PCM.
+    pub fn raw_audio(&mut self, key: u32, rate: u32, channels: u16) {
+        let mut a = AudioState::new(key);
+        (a.raw, a.rate, a.channels) = (true, rate, channels);
+        a.track.configs.push(Vec::new());
+        self.audio = Some(a);
+    }
+
+    /// Frequência e canais da faixa em PCM.
+    pub fn raw_format(&self) -> Option<(u32, u16)> {
+        let a = self.audio.as_ref().filter(|a| a.raw)?;
+        Some((a.rate, a.channels))
+    }
+
+    pub fn no_video(&mut self) {
+        self.video = None;
+    }
+
+    /// Vídeo que chega em quadros prontos.
+    pub fn raw_video(&mut self) {
+        let mut v = VideoState::new(u32::MAX);
+        v.raw = true;
+        self.video = Some(v);
+    }
+
+    /// Cabe mais um quadro pronto?
+    pub fn wants_frame(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(|v| v.raw && v.frames.len() < VIDEO_AHEAD)
+    }
+
+    pub fn push_frame(&mut self, f: VideoFrame, duration: f64) {
+        if let Some(v) = self.video.as_mut() {
+            v.raw_end = f.pts + duration;
+            v.frames.push_back(f);
+        }
+    }
+
+    /// Até onde há quadros prontos.
+    pub fn frames_end(&self) -> f64 {
+        self.video.as_ref().map_or(0.0, |v| v.raw_end)
+    }
+}
+
+impl VideoState {
+    fn new(key: u32) -> Self {
+        VideoState {
+            raw: false,
+            raw_end: 0.0,
+            track: Track::new(key),
+            dec: None,
+            dec_cfg: usize::MAX,
+            frames: VecDeque::new(),
+            shown: None,
+            skip_before: 0.0,
+            failed: false,
+            decoded: 0,
+            dropped: 0,
+            last_sent: None,
+        }
+    }
+
+    fn end_time(&self) -> f64 {
+        match self.raw {
+            true => self.raw_end,
+            false => self.track.end_time(),
+        }
+    }
+}
+
+impl AudioState {
+    fn new(key: u32) -> Self {
+        AudioState {
+            raw: false,
+            written: 0,
+            track: Track::new(key),
+            dec: None,
+            dec_cfg: usize::MAX,
+            out: None,
+            rate: 0,
+            channels: 0,
+            pending: Vec::new(),
+            base: None,
+            trim: 0,
+            stretch: None,
+            failed: false,
+        }
     }
 }
 
@@ -941,6 +1184,7 @@ fn write_pcm(a: &mut AudioState, pcm: &[i16], playing: bool) {
     let Some(o) = a.out.as_mut().filter(|_| !pcm.is_empty()) else {
         return;
     };
+    a.written += (pcm.len() / usize::from(a.channels.clamp(1, 2))) as u64;
     let _ = o.write_pcm_i16(pcm);
     if !playing {
         o.pause();
@@ -955,19 +1199,42 @@ mod tests {
     type Sent = Arc<Mutex<Vec<Vec<u8>>>>;
 
     fn player(with_audio: bool) -> (MsePlayer, Sent) {
-        let data = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/rush-media/tests/data/prog.mp4"
-        ))
-        .unwrap();
+        let data = include_bytes!("../../../crates/rush-media/tests/data/prog.mp4");
+        let (tracks, samples) = rush_media::demux_file(data).unwrap();
         let sent = Sent::default();
         let out = sent.clone();
-        let mut m = crate::media::progressive_mp4(1, &data, move |m| {
+        let mut m = MsePlayer::new(1, move |m| {
             if let ToRenderer::MediaFrame { rgba, .. } = m {
                 out.lock().unwrap().push(rgba);
             }
-        })
-        .expect("player");
+        });
+        let longest = tracks.iter().filter_map(|t| t.duration).reduce(f64::max);
+        m.handle(MediaCommandKind::MseDuration(longest.unwrap()));
+        let tracks = tracks.into_iter().map(|t| {
+            let video = t.kind == rush_media::TrackKind::Video;
+            MseTrackMsg {
+                key: t.id,
+                video,
+                codec: t.codec,
+                config: if video { t.avcc } else { t.asc },
+                width: t.width,
+                height: t.height,
+                sample_rate: t.sample_rate,
+                channels: t.channels,
+            }
+        });
+        m.handle(MediaCommandKind::MseTracks(tracks.collect()));
+        let samples = samples.into_iter().map(|s| MseSampleMsg {
+            key: s.track_id,
+            pts: s.pts,
+            dts: s.dts,
+            duration: s.duration,
+            keyframe: s.keyframe,
+            data: s.data,
+            enc: None,
+        });
+        m.handle(MediaCommandKind::MseSamples(samples.collect()));
+        m.handle(MediaCommandKind::MseEnd(true));
         m.set_volume(0.0, true);
         if !with_audio {
             m.audio = None;

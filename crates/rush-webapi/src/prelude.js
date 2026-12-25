@@ -2978,8 +2978,18 @@
     return new TimeRanges(d === d && d > 0 ? [0, d] : []);
   });
   getter(MP, 'played', function () { return new TimeRanges(this.currentTime > 0 ? [0, this.currentTime] : []); });
-  getter(MP, 'networkState', function () { return this.currentSrc ? (this.readyState >= 4 ? 1 : 2) : 0; });
-  getter(MP, 'error', function () { return this.__err || null; });
+  getter(MP, 'networkState', function () { return N.mediaNetwork(this)[0]; });
+  // O mesmo objeto enquanto o erro for o mesmo.
+  getter(MP, 'error', function () {
+    var code = N.mediaNetwork(this)[1];
+    if (!code) { this.__err = null; return null; }
+    if (!this.__err || this.__err.code !== code) {
+      var e = Object.create(G.MediaError.prototype);
+      Object.defineProperties(e, { code: { value: code }, message: { value: code === 4 ? 'Failed to load because no supported source was found.' : '' } });
+      def(this, '__err', e);
+    }
+    return this.__err;
+  });
   getter(MP, 'playbackRate', function () { return this.__rate === undefined ? 1 : this.__rate; }, function (v) {
     v = Number(v);
     if (!isFinite(v) || v <= 0) return;

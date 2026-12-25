@@ -227,3 +227,22 @@ fn nosniff_wants_the_right_type() {
     assert!(ok(Kind::Image, "text/plain"));
     assert!(nosniff_ok(Kind::Script, "", "text/plain"));
 }
+
+#[test]
+fn a_redirect_is_checked_with_the_lists_sent_to_the_browser() {
+    let rules = "default-src 'none'; media-src 'self' https://cdn.test/v/";
+    let two = [(false, rules.into()), (false, "img-src *".into())];
+    let p = Policy::with("https://app.test/p#x", &two);
+    let (page, lists) = p.sources(Kind::Media);
+    assert_eq!(lists.len(), 1, "a política sem regra de mídia não conta");
+    assert_eq!(page, "https://app.test/p");
+    let ok = |url: &str| landing_ok(&lists, url, &page);
+    assert!(ok("https://app.test/a.mp4") && ok("https://cdn.test/v/a.mp4"));
+    // Depois de um desvio, o caminho não conta (CSP3 § 6.7.2.8).
+    assert!(ok("https://cdn.test/outro.mp4"));
+    assert!(!ok("https://fora.test/a.mp4") && !ok("lixo"));
+    assert!(landing_ok(&[], "https://fora.test/a.mp4", &page));
+    assert!(!landing_ok(&["'none'".into()], "https://app.test/a", &page));
+    let only = Policy::with("https://app.test/", &[(true, "media-src 'none'".into())]);
+    assert!(only.sources(Kind::Media).1.is_empty());
+}

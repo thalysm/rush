@@ -692,6 +692,12 @@ impl PageJs {
         self.web.apply_picked_files(page, id, files);
     }
 
+    /// A parte do estado que é da carga do arquivo (ver
+    /// [`WebRuntime::apply_media_file`]).
+    pub fn apply_media_file(&mut self, id: u32, f: rush_ipc::MediaFileMsg) -> bool {
+        self.web.apply_media_file(id, f)
+    }
+
     /// Aplica o estado atualizado de um `<audio>`/`<video>` vindo do navegador.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_media_state(

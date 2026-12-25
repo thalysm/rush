@@ -357,6 +357,30 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             ended: false,
             error: false,
             waiting_for_key: true,
+            audible: false,
+            file: None,
+        }),
+        ToRenderer::MediaState(MediaStateMsg {
+            id: 8,
+            ready_state: 1,
+            duration: f64::INFINITY,
+            current_time: 0.0,
+            paused: true,
+            ended: false,
+            error: true,
+            waiting_for_key: false,
+            audible: true,
+            file: Some(MediaFileMsg {
+                load: 3,
+                seeks: 2,
+                seeking: true,
+                loading: true,
+                stalled: false,
+                progress: true,
+                buffered: vec![(0.0, 1.5), (4.0, 9.25)],
+                size: Some((1920, 1080)),
+                failure: 2,
+            }),
         }),
         ToRenderer::Cdm(CdmReply::Done {
             req: 1,
@@ -456,6 +480,17 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         ToBrowser::MediaCommand {
             id: 3,
             cmd: MediaCommandKind::SetMediaKeys(Some(9)),
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::Load(MediaLoadMsg {
+                url: "https://a.com/v.mp4".into(),
+                load: 4,
+                metadata_only: true,
+                referrer: 1,
+                sources: vec!["'self'".into(), String::new()],
+                page: "https://a.com/".into(),
+            }),
         },
         ToBrowser::MediaCommand {
             id: 3,

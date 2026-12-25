@@ -1989,6 +1989,48 @@ impl WebRuntime {
         self.inside(page, |_| with(|s| media_ui::refresh(s, node)));
     }
 
+    /// Como vai a carga do arquivo de um `<audio>`/`<video>`, antes do
+    /// [`WebRuntime::apply_media_state`] que veio junto. `false`: o aviso é
+    /// de uma carga que já não vale, e o estado também não.
+    pub fn apply_media_file(&mut self, id: u32, f: rush_ipc::MediaFileMsg) -> bool {
+        let s = self.st_mut();
+        let (node, now) = (NodeId(id), s.now());
+        let Some(st) = s.media.get_mut(&node) else {
+            return false;
+        };
+        if st.mse.is_some() || f.load != st.load_no {
+            return false;
+        }
+        let mut events: Vec<&'static str> = Vec::new();
+        let before = st.file.as_ref();
+        let loading = before.map_or(true, |b| b.loading);
+        // Pelo menos a cada 350 ms, e um no fim da carga (HTML § 4.8.11.5).
+        let done = loading && !f.loading && f.failure == 0;
+        if f.progress && (done || now - st.progress_at >= 350.0) {
+            st.progress_at = now;
+            events.push("progress");
+        }
+        if done {
+            events.push("suspend");
+        }
+        if f.stalled && !before.is_some_and(|b| b.stalled) {
+            events.push("stalled");
+        }
+        if f.size.is_some() && f.size != st.video_size {
+            st.video_size = f.size;
+            events.push("resize");
+        }
+        st.file = Some(f);
+        for kind in events {
+            s.tasks.push_back(Task::Event {
+                target: Target::Node(node),
+                kind,
+                bubbles: false,
+            });
+        }
+        true
+    }
+
     /// Atualiza o estado de um `<audio>`/`<video>` a partir do motor de mídia externo.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_media_state(
@@ -2014,7 +2056,16 @@ impl WebRuntime {
             let was_ready = st.ready_state;
             let was_paused = st.paused;
             let was_ended = st.ended;
+            let was_long = st.duration;
             let prev_time = st.current_time;
+            // Um aviso de antes de a busca chegar lá não desfaz o novo
+            // `currentTime`.
+            let away = !mse
+                && st.seeking
+                && st
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.seeks != st.seeks || f.seeking);
             if mse {
                 // MSE: `readyState`, duração e `paused` são da página (o
                 // que foi anexado e o que o script pediu); do motor vêm o
@@ -2031,7 +2082,11 @@ impl WebRuntime {
                 // Sem a duração não há metadados: `loadedmetadata` espera.
                 st.ready_state = if duration.is_nan() { 0 } else { ready_state };
                 st.duration = duration;
-                st.current_time = current_time;
+                if away {
+                    st.ready_state = st.ready_state.min(1);
+                } else {
+                    st.current_time = current_time;
+                }
                 // Um `play()` recente pode ainda não ter chegado lá.
                 st.engine_plays |= !paused;
                 st.paused = paused && (st.engine_plays || st.paused || ended || error);
@@ -2060,12 +2115,24 @@ impl WebRuntime {
             }
             if was_ready == 0 && ready_state >= 1 {
                 events.extend(["durationchange", "loadedmetadata"]);
+            } else if !mse && ready_state >= 1 && was_long != duration {
+                events.push("durationchange");
+            }
+            if !mse && st.seeking && !away {
+                st.seeking = false;
+                events.extend(["seeked", "timeupdate"]);
             }
             if was_ready < 2 && ready_state >= 2 {
                 events.push("loadeddata");
             }
+            if was_ready < 3 && ready_state >= 3 {
+                events.push("canplay");
+            }
             if was_ready < 4 && ready_state >= 4 {
-                events.extend(["canplay", "canplaythrough"]);
+                events.push("canplaythrough");
+            }
+            if st.running && !mse && ready_state < 3 && !paused && !ended && !error {
+                events.push("waiting");
             }
             let running = !mse && !paused && !ended && ready_state >= 3;
             if running && !st.running {

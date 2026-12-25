@@ -597,14 +597,45 @@ fn media_buffered(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(flat(rt, &b))
 }
 
+/// `networkState` e `error.code` (0: nenhum) do elemento.
+fn media_network(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = crate::wrap::this_node(rt, arg(args, 0))?;
+    let (net, code) = with(|s| {
+        let Some(st) = s.media.get(&id) else {
+            return (0, 0);
+        };
+        let code = match &st.file {
+            _ if !st.error => 0,
+            Some(f) if f.failure > 0 => f.failure,
+            _ => 4,
+        };
+        let loading = st.file.as_ref().map_or(st.ready_state < 4, |f| f.loading);
+        let net = match (code, st.src.is_empty()) {
+            (4, _) => 3,
+            (_, true) => 0,
+            _ if loading => 2,
+            _ => 1,
+        };
+        (net, code)
+    });
+    let out = rt.new_array(&[Value::Number(net.into()), Value::Number(code.into())]);
+    Ok(out)
+}
+
 /// O que o elemento tem armazenado: a interseção das fontes (MSE) ou o
-/// arquivo inteiro quando o motor já o carregou.
+/// que o motor já guardou do arquivo.
 pub(crate) fn element_buffered(s: &State, id: NodeId) -> TimeRanges {
     let Some(st) = s.media.get(&id) else {
         return TimeRanges::default();
     };
     if st.mse.is_none() {
         let mut r = TimeRanges::default();
+        if let Some(f) = &st.file {
+            for &(a, b) in &f.buffered {
+                r.add(a, b);
+            }
+            return r;
+        }
         if st.ready_state >= 1 && st.duration.is_finite() && st.duration > 0.0 {
             r.add(0.0, st.duration);
         }
@@ -862,6 +893,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("sbChangeType", sb_change_type, 2),
         ("sbBuffered", sb_buffered, 1),
         ("mediaBuffered", media_buffered, 1),
+        ("mediaNetwork", media_network, 1),
     ] {
         rt.define_function(n, name, f, len);
     }
