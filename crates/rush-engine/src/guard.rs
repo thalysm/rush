@@ -95,6 +95,10 @@ impl BodySink for Watch<'_> {
     fn data(&mut self, chunk: &[u8]) -> bool {
         self.sink.data(chunk)
     }
+
+    fn on_cancel(&mut self, stop: Box<dyn Fn() + Send>) {
+        self.sink.on_cancel(stop);
+    }
 }
 
 impl ResourceLoader for Guarded {

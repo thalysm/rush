@@ -379,7 +379,13 @@ pub trait BodySink {
     /// [`BodySink::data`]). `false` cancela o pedido.
     fn head(&mut self, resp: &Response) -> bool;
     /// Um pedaço do corpo (já sem `Content-Encoding`). `false` cancela.
+    /// Pode demorar: enquanto não volta, nada mais é lido da rede.
     fn data(&mut self, chunk: &[u8]) -> bool;
+    /// Quem busca deixa aqui como interrompê-lo no meio de uma espera (o
+    /// padrão só cancela no próximo pedaço).
+    fn on_cancel(&mut self, stop: Box<dyn Fn() + Send>) {
+        drop(stop);
+    }
 }
 
 /// Pedido de abertura de um WebSocket.
