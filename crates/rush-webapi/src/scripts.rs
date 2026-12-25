@@ -68,10 +68,25 @@ fn may_run(s: &mut State, id: NodeId, url: Option<&str>) -> bool {
     ok
 }
 
+/// Um script do parser que vem antes de `idx` na página ainda não rodou: o
+/// parser nem teria chegado a `idx`, por mais cedo que ele chegue da rede.
+fn behind(s: &State, idx: usize) -> bool {
+    let parsed = s.parser_script_count == 0 || idx < s.parser_script_count;
+    parsed && s.parser_queue.iter().any(|&q| q < idx)
+}
+
+/// Solta os `async` que o parser já alcançou.
+fn reach(s: &mut State) {
+    for idx in std::mem::take(&mut s.early_async) {
+        arrived(s, idx);
+    }
+}
+
 /// O script `idx` chegou (ou falhou): os `async` rodam já; os inseridos com
 /// `async = false`, na vez deles. Os do parser quem chama é [`pump`].
 fn arrived(s: &mut State, idx: usize) {
     match s.scripts[idx].mode {
+        ScriptMode::Async if behind(s, idx) => s.early_async.push(idx),
         ScriptMode::Async => s.tasks.push_back(crate::state::Task::Script(idx)),
         ScriptMode::Ordered => {
             while let Some(&i) = s.ordered_queue.front() {
@@ -284,7 +299,7 @@ pub(crate) fn discover(s: &mut State) {
         if let Some(u) = url.filter(|_| !denied) {
             fetch_script(s, idx, &u);
         } else if mode == ScriptMode::Async {
-            s.tasks.push_back(crate::state::Task::Script(idx));
+            arrived(s, idx);
         }
     }
 }
@@ -473,6 +488,7 @@ pub(crate) fn pump(rt: &mut Runtime) {
             Wait,
         }
         let next = with(|s| {
+            reach(s);
             if let Some(&i) = s.parser_queue.front() {
                 if s.scripts[i].status == ScriptStatus::Fetching {
                     return Next::Wait;

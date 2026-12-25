@@ -15,6 +15,9 @@ struct Fake {
 
 impl ResourceLoader for Fake {
     fn fetch(&self, url: &str) -> Result<Resource, String> {
+        if url.contains("devagar") {
+            std::thread::sleep(Duration::from_millis(300));
+        }
         match self.files.get(url) {
             Some((ct, body)) => Ok(Resource {
                 url: url.to_string(),
@@ -341,6 +344,42 @@ fn url_and_search_params() {
     assert_eq!(
         r,
         "https://exemplo.test/a/b?x=1&y=+z&k=v+w#h|/a/b| z|exemplo.test|https://exemplo.test|1+2|q=%C3%A1+b|false"
+    );
+}
+
+/// Um `async` que chega cedo não passa na frente dos scripts que o parser
+/// ainda tem de rodar antes dele.
+#[test]
+fn async_scripts_wait_for_the_parser() {
+    let (mut page, mut web) = page_with(
+        "<script>window.log = []</script><script src=/cedo.js async></script>\
+         <script src=/devagar.js></script><script>log.push('inline')</script>\
+         <script src=/tarde.js async></script><script type=module async>log.push('mod')</script>\
+         <script>addEventListener('load', () => log.push('load'))</script>",
+        &[
+            (
+                "https://exemplo.test/cedo.js",
+                "text/javascript",
+                "log.push('cedo')",
+            ),
+            (
+                "https://exemplo.test/devagar.js",
+                "text/javascript",
+                "log.push('devagar')",
+            ),
+            (
+                "https://exemplo.test/tarde.js",
+                "text/javascript",
+                "log.push('tarde')",
+            ),
+        ],
+    );
+    settle(&mut page, &mut web);
+    let r = eval(&mut page, &mut web, "log.join(' ')");
+    assert!(r.starts_with("cedo devagar inline "), "{r}");
+    assert!(
+        r.ends_with(" load") && r.contains("tarde") && r.contains("mod"),
+        "{r}"
     );
 }
 

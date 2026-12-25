@@ -705,6 +705,8 @@ pub(crate) struct State {
     /// Próximo script do parser a rodar (índices em `scripts`).
     pub parser_queue: VecDeque<usize>,
     pub defer_queue: VecDeque<usize>,
+    /// Scripts `async` que chegaram antes de o parser alcançá-los.
+    pub early_async: Vec<usize>,
     /// Os inseridos por JS com `async = false`, na ordem.
     pub ordered_queue: VecDeque<usize>,
     /// `<script>` em que a página já mexeu no `async` (deixam de ser `async`
@@ -1047,6 +1049,7 @@ impl State {
             scripts: Vec::new(),
             parser_queue: VecDeque::new(),
             defer_queue: VecDeque::new(),
+            early_async: Vec::new(),
             ordered_queue: VecDeque::new(),
             async_unforced: rush_dom::NodeSet::default(),
             current_script: None,
