@@ -1,5 +1,6 @@
 //! Picture-in-picture do lado da página: quem pode pedir, os eventos, o que
-//! a janela do navegador manda de volta e quando ela fecha. O navegador é
+//! a janela do navegador manda de volta e quando ela fecha. E o que vai aos
+//! controles de mídia do sistema. O navegador é
 //! este teste: ele aceita todo `pip.open`.
 
 use std::sync::{Arc, Mutex};
@@ -12,8 +13,8 @@ use rush_ipc::eme::{CdmReply, CdmRequest, CdmValue};
 use rush_ipc::MediaOp;
 use rush_layout::media_ui::{self, place, Part};
 use rush_webapi::{
-    Button, Modifiers, Options, PVal, PermissionKind, PermissionState, PlatformPort, PlatformReply,
-    WebRuntime,
+    Button, MediaCmd, Modifiers, Options, PVal, PermissionKind, PermissionState, PlatformPort,
+    PlatformReply, WebRuntime,
 };
 
 struct Stub;
@@ -44,9 +45,9 @@ impl TextMeasurer for Fixed {
     }
 }
 
-/// Anota os pedidos `pip.*`.
+/// Anota os pedidos `pip.*` e o último `media.session`.
 #[derive(Default)]
-struct Port(Mutex<Vec<String>>);
+struct Port(Mutex<Vec<String>>, Mutex<String>);
 
 impl PlatformPort for Port {
     fn call(&self, method: &str, args: PVal, reply: PlatformReply) {
@@ -56,6 +57,11 @@ impl PlatformPort for Port {
                 .map(|b| if b { '1' } else { '0' })
                 .collect();
             self.0.lock().unwrap().push(format!("{m}{on}"));
+        }
+        if method == "media.session" {
+            let n = |i: usize| args.at(i).as_num().unwrap().round();
+            let s = |i: usize| args.at(i).as_str().unwrap().to_string();
+            *self.1.lock().unwrap() = format!("{}|{} {}/{} {}", s(0), s(4), n(7), n(6), n(8));
         }
         reply(Ok(if method == "pip.open" {
             PVal::list([400.0.into(), 225.0.into()])
@@ -179,6 +185,9 @@ impl Doc {
         self.js("ask(); 0");
         assert_eq!(self.log(), "enter, ok 400x225");
         assert_eq!(self.calls(), "open100 state100");
+        // Pausado: o quadro de agora é pedido, sem a página ver uma busca.
+        let cmds = self.web.take_media_commands();
+        assert!(matches!(cmds.last(), Some((_, MediaCmd::Seek(_)))));
     }
 
     fn event(&mut self, items: impl IntoIterator<Item = PVal>) {
@@ -327,6 +336,37 @@ fn button_and_context_menu_use_it() {
     assert!(m.pip);
     d.web.media_command(&mut d.page, v, MediaOp::Pip);
     assert_eq!(d.log(), "leave");
+}
+
+#[test]
+fn system_controls_follow_plain_media() {
+    let mut d = Doc::new().ready();
+    let system = |d: &mut Doc| {
+        d.settle();
+        d.port.1.lock().unwrap().clone()
+    };
+    d.js("document.title = 'Filme'; v.play(); 0");
+    assert_eq!(system(&mut d), "Filme|playing 30/100 1");
+    // O sistema não conta o tempo: o Rush o corrige de vez em quando.
+    let id = d.id;
+    d.web.advance_clock(6_000.0);
+    d.web
+        .apply_media_state(&mut d.page, id, 4, 100.0, 36.0, false, false, false);
+    assert_eq!(system(&mut d), "Filme|playing 36/100 1");
+    // Pausada, a tecla de tocar ainda a encontra.
+    let key = |d: &mut Doc, k: &str| {
+        let data = PVal::list([k.into()]);
+        d.web.platform_event(&mut d.page, "media.action", data);
+    };
+    key(&mut d, "pause");
+    assert_eq!(system(&mut d), "Filme|paused 36/100 1");
+    key(&mut d, "play");
+    assert!(system(&mut d).starts_with("Filme|playing"));
+    // O que a página diz vale mais.
+    d.js("navigator.mediaSession.setPositionState({duration: 50, position: 5}); 0");
+    assert!(system(&mut d).ends_with(" 5/50 1"));
+    d.js("navigator.mediaSession.setPositionState(); v.src = '/b.mp4'; 0");
+    assert_eq!(system(&mut d), "|none -1/-1 1");
 }
 
 #[test]
