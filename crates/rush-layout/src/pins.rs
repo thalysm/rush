@@ -33,8 +33,9 @@ struct Group {
     area: Rect,
     /// Último item dele na ordem de pintura.
     last: usize,
-    /// Mistura com o que está embaixo (`backdrop-filter`): a camada que
-    /// segura não pode isolá-lo do resto da página.
+    /// Mistura com o que está embaixo (`mix-blend-mode`): a camada que
+    /// segura não pode isolá-lo do resto da página. (Para o
+    /// `backdrop-filter`, a pintura passa por ela.)
     blends: bool,
     /// A camada do próprio elemento, se tudo dele está nela.
     own: Option<u32>,
@@ -107,7 +108,7 @@ pub(crate) fn settle(
             _ if up != 0 => {
                 let g = &mut groups[up - 1];
                 if n.parent == g.layer {
-                    g.blends |= n.l.reads_backdrop();
+                    g.blends |= n.l.blend != Blend::Normal;
                     g.own = match g.own {
                         None => Some(i as u32 + 1),
                         Some(_) => Some(0),
