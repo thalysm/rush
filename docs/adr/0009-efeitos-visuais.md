@@ -65,10 +65,12 @@ rasterização por CPU (ADR 0006) e nos crates do núcleo, sem dependências (AD
 10. **Fundos em ladrilhos**: `background-size` (`cover`, `contain`, um ou dois
    comprimentos/porcentagens), `background-position` (1 a 4 valores, com deslocamento
    a partir das bordas) e `background-repeat` (`space`/`round` repetem como `repeat`)
-   valem para imagens e degradês; a primeira camada da lista vale para todas. Cada
-   ladrilho é um item; `DisplayItem::Gradient` ganhou `clip` (como `Image`): `rect` é
+   valem para imagens e degradês; a primeira camada da lista vale para todas. Até
+   32 ladrilhos, cada um é um item; acima disso a camada inteira é um item só
+   (`DisplayItem::Tiles`: o primeiro ladrilho e quantos há em cada direção), sem teto,
+   que a pintura desenha uma vez e copia. `DisplayItem::Gradient` ganhou `clip` (como `Image`): `rect` é
    a geometria do degradê (o ladrilho) e `clip` a parte visível, com os cantos
-   `radii` da caixa. No máximo 4096 ladrilhos por camada. Paradas de degradê em px
+   `radii` da caixa. Paradas de degradê em px
    (`white 1px, transparent 1px`, as linhas de grade do Tailwind) viram frações do
    comprimento da linha do degradê no layout.
 11. **Máscaras** (`mask-*` e `-webkit-mask-*`: `image`, `size`, `position`, `repeat`,
