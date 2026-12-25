@@ -391,9 +391,10 @@ mod tests {
             held.push(s);
             c.push(1, 0, j);
         }
-        for n in ["a", "b", "c"] {
-            assert_eq!(began.recv_timeout(LONG), Ok(n));
-        }
+        // Soltos, andam ao mesmo tempo: a ordem dos avisos é livre.
+        let mut all: Vec<_> = (0..3).map(|_| began.recv_timeout(LONG).ok()).collect();
+        all.sort();
+        assert_eq!(all, [Some("a"), Some("b"), Some("c")]);
         c.close();
         drop(held);
     }
