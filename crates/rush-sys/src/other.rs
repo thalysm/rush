@@ -162,6 +162,14 @@ pub fn clipboard_get() -> Option<String> {
     None
 }
 
+pub fn clipboard_rich(_limits: (usize, usize)) -> crate::clip::Rich {
+    crate::clip::Rich::default()
+}
+
+pub fn clipboard_offers() -> bool {
+    false
+}
+
 pub fn clipboard_set(_text: &str) {}
 
 pub fn clipboard_set_image(_png: &[u8], _dib: &[u8]) -> std::io::Result<()> {
@@ -314,4 +322,6 @@ impl DropTarget {
     pub fn new(_hwnd: isize, _f: Box<dyn Fn(crate::DropEvent)>) -> Result<DropTarget, String> {
         Err("arrastar e soltar só existe no Windows".into())
     }
+
+    pub fn reply(&self, _r: crate::DropReply) {}
 }

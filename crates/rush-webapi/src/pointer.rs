@@ -67,6 +67,17 @@ impl Pointer {
         self.click.as_ref().map_or(0, |c| c.count)
     }
 
+    /// O sistema levou o ponteiro (começou um arrasto): nenhum botão está
+    /// apertado, e o que desceu não vira clique.
+    pub fn abandon(&mut self) {
+        self.buttons = 0;
+        self.muted = false;
+        self.click = None;
+        for chain in &mut self.down {
+            chain.clear();
+        }
+    }
+
     pub fn forget(&mut self, id: NodeId) {
         for chain in &mut self.down {
             chain.retain(|n| *n != id);

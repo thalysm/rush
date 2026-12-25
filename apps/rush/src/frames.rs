@@ -28,12 +28,18 @@ use rush_ipc::frames::{
     Allowed, FocusMove, FrameContext, FrameIn, FrameInfo, FrameMessage, FrameOut, FrameRef,
     FrameSlot, FrameSource, PostBody, ROOT_FRAME,
 };
-use rush_ipc::{Disposition, IRect, InputEvent, PermissionKind, ToBrowser, ToRenderer, Viewport};
+use rush_ipc::{
+    Button, Disposition, DragIn, DragOver, IRect, InputEvent, PermissionKind, ToBrowser,
+    ToRenderer, Viewport,
+};
 
 use crate::adblock;
 use crate::host::{self, site_of, FrameLock, Host, HostEvent, NavFetch, Sink};
 use crate::internal::AppLoader;
 use crate::policy;
+
+mod drag;
+pub use drag::PATIENCE;
 
 /// Quadros vivos por aba (contando os aninhados) e fundura da árvore.
 /// Passando disso o quadro fica vazio, com o `load` disparado.
@@ -86,6 +92,12 @@ pub enum Effect {
     Audio,
     /// Um processo de quadro acabou.
     HostGone(u64),
+    /// Mudou o que se vê de um arrasto (ou ele acabou).
+    Drag,
+    /// O ponteiro de um arrasto (ou o comum, quando ele acaba).
+    Pointer(&'static str),
+    /// O que veio de outro programa foi solto na página, que respondeu isto.
+    Dropped(rush_ipc::Verdict),
 }
 
 /// Um `<video>` dentro de um quadro (ver `ShownVideo` da janela).
@@ -177,6 +189,7 @@ pub struct Frames {
     focus: u32,
     hover: u32,
     capture: Option<u32>,
+    carry: drag::Carry,
 }
 
 impl Default for Frames {
@@ -198,6 +211,7 @@ impl Default for Frames {
             focus: ROOT_FRAME,
             hover: ROOT_FRAME,
             capture: None,
+            carry: drag::Carry::default(),
         }
     }
 }
@@ -475,13 +489,28 @@ fn blend(
     }
 }
 
+/// A entrada `seq` que esperava a resposta de quem está embaixo do ponteiro.
+/// As mais velhas, sem resposta, saem da fila.
+fn take_pending(queue: &mut VecDeque<(u64, InputEvent)>, seq: u64) -> Option<InputEvent> {
+    while queue.front().is_some_and(|(s, _)| *s <= seq) {
+        // Duas entradas podem ter o mesmo número (o movimento que começou um
+        // arrasto e a pergunta dele): as respostas vêm na mesma ordem.
+        match queue.pop_front() {
+            Some((s, e)) if s == seq => return Some(e),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn event_at(ev: &InputEvent, nx: f32, ny: f32) -> InputEvent {
     let mut ev = ev.clone();
     match &mut ev {
         InputEvent::MouseMove { x, y }
         | InputEvent::Click { x, y, .. }
         | InputEvent::MouseDown { x, y, .. }
-        | InputEvent::MouseUp { x, y, .. } => (*x, *y) = (nx, ny),
+        | InputEvent::MouseUp { x, y, .. }
+        | InputEvent::Drag(DragIn::Over(DragOver { x, y, .. })) => (*x, *y) = (nx, ny),
         _ => {}
     }
     ev
@@ -492,7 +521,8 @@ fn point_of(ev: &InputEvent) -> Option<(f32, f32)> {
         InputEvent::MouseMove { x, y }
         | InputEvent::Click { x, y, .. }
         | InputEvent::MouseDown { x, y, .. }
-        | InputEvent::MouseUp { x, y, .. } => Some((*x, *y)),
+        | InputEvent::MouseUp { x, y, .. }
+        | InputEvent::Drag(DragIn::Over(DragOver { x, y, .. })) => Some((*x, *y)),
         _ => None,
     }
 }
@@ -721,6 +751,7 @@ impl Frames {
             self.remove(c, out);
         }
         self.touch(id);
+        self.drag_gone(id);
         if let Some(n) = self.nodes.remove(&id) {
             if let Some(h) = &n.host {
                 out.push(Effect::HostGone(h.id));
@@ -979,6 +1010,7 @@ impl Frames {
     /// O bloqueador recusou o documento do quadro: ele fica vazio e
     /// transparente, e para a página ele carregou.
     fn vacate(&mut self, root: &Host, id: u32, url: &str, out: &mut Vec<Effect>) {
+        self.drag_gone(id);
         for c in self.children(id) {
             self.remove(c, out);
         }
@@ -1124,6 +1156,7 @@ impl Frames {
         for c in self.children(id) {
             self.remove(c, out);
         }
+        self.drag_gone(id);
         let ancestors = self
             .ancestors(id)
             .into_iter()
@@ -1601,6 +1634,7 @@ impl Frames {
         }
         match m {
             ToBrowser::Frames(f) => return self.on_out(env, root, id, f),
+            ToBrowser::Drag(d) => self.on_drag(root, id, d, &mut out),
             ToBrowser::Committed { nav, .. } => {
                 if let Some(n) = self.nodes.get_mut(&id) {
                     if n.nav == nav || !n.doc.live {
@@ -2003,9 +2037,25 @@ impl Frames {
         }
     }
 
-    /// Uma entrada da aba (px CSS da página de cima). `Some`: vai para a
-    /// página de cima com o número `seq`; `None`: já foi para um quadro.
-    pub fn route(&mut self, seq: u64, event: InputEvent) -> Option<InputEvent> {
+    /// Uma entrada da aba (px CSS da página de cima). Devolve o que vai para
+    /// a página de cima com o número `seq`; nada: já foi para um quadro.
+    pub fn route(&mut self, seq: u64, event: InputEvent) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        if !self.drag_input(seq, &event, &mut out) {
+            out.extend(self.route_plain(seq, event));
+        }
+        out
+    }
+
+    /// Guarda a entrada até a página de cima dizer quem está embaixo dela.
+    fn wait_target(&mut self, seq: u64, event: &InputEvent) {
+        self.root_pending.push_back((seq, event.clone()));
+        if self.root_pending.len() > MAX_PENDING {
+            self.root_pending.pop_front();
+        }
+    }
+
+    fn route_plain(&mut self, seq: u64, event: InputEvent) -> Option<InputEvent> {
         if self.nodes.is_empty() {
             return Some(event);
         }
@@ -2033,10 +2083,7 @@ impl Frames {
             }
             InputEvent::ScrollTo(_) => Some(event),
             e if is_pointer(e) => {
-                self.root_pending.push_back((seq, event.clone()));
-                if self.root_pending.len() > MAX_PENDING {
-                    self.root_pending.pop_front();
-                }
+                self.wait_target(seq, &event);
                 Some(event)
             }
             _ if self.focus != ROOT_FRAME => {
@@ -2059,11 +2106,9 @@ impl Frames {
                 None => return,
             }
         };
-        let mut found = None;
-        while queue.front().is_some_and(|(s, _)| *s <= seq) {
-            found = queue.pop_front().filter(|(s, _)| *s == seq);
-        }
-        let Some((_, event)) = found else { return };
+        let Some(mut event) = take_pending(queue, seq) else {
+            return;
+        };
         let to = match node {
             0 => from,
             n => match self.child(from, n) {
@@ -2071,11 +2116,22 @@ impl Frames {
                 None => return,
             },
         };
-        if !matches!(event, InputEvent::Wheel(_)) || to != from {
+        if let InputEvent::Drag(DragIn::Over(o)) = &mut event {
+            if !self.drag_down(to, o) {
+                return;
+            }
+        } else if !matches!(event, InputEvent::Wheel(_)) || to != from {
             self.set_hover(to, out);
         }
         if matches!(event, InputEvent::MouseDown { .. }) {
             self.set_focus(root, to);
+        }
+        if let InputEvent::MouseDown {
+            button: Button::Left,
+            ..
+        } = event
+        {
+            self.drag_press(to);
         }
         if to == from {
             return;
@@ -2450,6 +2506,16 @@ mod tests {
     fn a_sandbox_keeps_other_programs_out() {
         assert!(leads_out(Allowed::ALL) && leads_out(Allowed::parse("allow-popups")));
         assert!(!leads_out(Allowed::parse("allow-scripts allow-forms")));
+    }
+
+    #[test]
+    fn answers_find_their_input_even_with_the_same_number() {
+        let e = |x| InputEvent::MouseMove { x, y: 0.0 };
+        let mut q: VecDeque<_> = [(1, e(1.0)), (2, e(2.0)), (2, e(3.0)), (4, e(4.0))].into();
+        assert_eq!(take_pending(&mut q, 2), Some(e(2.0)));
+        assert_eq!(take_pending(&mut q, 2), Some(e(3.0)));
+        assert_eq!(take_pending(&mut q, 3), None);
+        assert_eq!(take_pending(&mut q, 4), Some(e(4.0)));
     }
 
     #[test]

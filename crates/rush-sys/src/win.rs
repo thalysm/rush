@@ -1229,6 +1229,77 @@ pub fn clipboard_get() -> Option<String> {
     }
 }
 
+/// Até `max` bytes de um formato da área de transferência já aberta. O que
+/// passa disso fica de fora inteiro.
+///
+/// # Safety
+/// A thread precisa ter a área de transferência aberta.
+unsafe fn take_clipboard(format: u32, max: usize) -> Option<Vec<u8>> {
+    let h = GetClipboardData(format);
+    if h.is_null() {
+        return None;
+    }
+    let ptr = GlobalLock(h) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let n = windows_sys::Win32::System::Memory::GlobalSize(h);
+    let out = (n <= max).then(|| std::slice::from_raw_parts(ptr, n).to_vec());
+    GlobalUnlock(h);
+    out
+}
+
+fn html_format() -> u32 {
+    let name: Vec<u16> = "HTML Format".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: nome terminado em zero, vivo durante a chamada.
+    unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+}
+
+/// O sistema monta este a partir de qualquer imagem copiada.
+const CF_DIB: u32 = 8;
+
+pub fn clipboard_rich((html_max, image_max): (usize, usize)) -> crate::clip::Rich {
+    use crate::clip::{html_fragment, plain_png, ClipImage, Rich};
+    let (html, png) = (html_format(), png_format());
+    if !open_clipboard() {
+        return Rich::default();
+    }
+    // SAFETY: aberta logo acima e fechada antes de sair.
+    let (text, html, png, dib) = unsafe {
+        // Um texto maior que isto não cabe na mensagem para a página.
+        let text = take_clipboard(CF_UNICODETEXT, 1 << 30);
+        let html = take_clipboard(html, html_max);
+        let png = take_clipboard(png, image_max);
+        // Sem compressão: bem maior que o PNG que ele vira.
+        let dib = png.is_none().then(|| take_clipboard(CF_DIB, 256 << 20));
+        CloseClipboard();
+        (text, html, png, dib.flatten())
+    };
+    let text = text.map(|b| {
+        let u: Vec<u16> = b
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|c| *c != 0)
+            .collect();
+        String::from_utf16_lossy(&u)
+    });
+    Rich {
+        text: text.filter(|t| !t.is_empty()),
+        html: html.as_deref().and_then(html_fragment),
+        image: match png.as_deref().and_then(plain_png) {
+            Some(p) => Some(ClipImage::Png(p)),
+            None => dib.map(ClipImage::Dib),
+        },
+    }
+}
+
+pub fn clipboard_offers() -> bool {
+    [CF_UNICODETEXT, CF_DIB, png_format()]
+        .into_iter()
+        // SAFETY: a consulta não abre a área de transferência.
+        .any(|f| unsafe { IsClipboardFormatAvailable(f) } != 0)
+}
+
 /// Texto que não deve ir ao histórico (Win+V), à nuvem nem aos programas que
 /// vigiam a área de transferência: os três formatos que o Windows documenta
 /// para isso, junto do texto.

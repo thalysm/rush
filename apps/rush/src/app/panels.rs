@@ -928,6 +928,7 @@ impl App {
             || self.picker_shown()
             || self.autoscrolling()
             || self.drop_at.is_some()
+            || self.page_dragging()
             || self.x.drag.as_ref().is_some_and(|d| d.active)
             || self.shot.is_some()
             // Senão um quadro da página (animação) pinta por cima delas.

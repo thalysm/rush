@@ -124,6 +124,7 @@ impl Renderer {
         }
         let cmd = match o.cmd {
             MenuCmd::Paste(t) => return self.paste(&t),
+            MenuCmd::PasteClip(c) => return self.paste_clip(&c),
             MenuCmd::Media { node, op } => {
                 self.run_js(|js, page| js.web().media_command(page, NodeId(node), op));
                 return;

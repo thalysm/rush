@@ -882,6 +882,11 @@ impl PageJs {
         self.web.select_text(page, text, at);
     }
 
+    /// Ver [`WebRuntime::drag_armed`].
+    pub fn drag_armed(&self) -> Option<bool> {
+        self.web.drag_armed()
+    }
+
     pub fn click_keeps_selection(&self) -> bool {
         self.web.click_keeps_selection()
     }

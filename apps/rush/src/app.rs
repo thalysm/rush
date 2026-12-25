@@ -52,6 +52,8 @@ mod links;
 mod login;
 mod menu;
 mod naps;
+mod pagedrag;
+pub use pagedrag::read_files;
 mod pagefile;
 mod panels;
 mod picker;
@@ -129,6 +131,19 @@ pub enum UserEvent {
     Remote(crate::launch::Launch, crate::launch::Ack),
     /// Arrastaram algo de outro programa sobre a janela.
     Dropped(winit::window::WindowId, rush_sys::DropEvent),
+    /// A página teve o prazo dela para responder sobre o que foi solto.
+    DropLate(winit::window::WindowId, u64),
+    /// Os arquivos soltos numa página que os aceitou, já lidos.
+    DropRead {
+        tab: TabId,
+        files: Vec<rush_ipc::PickedFile>,
+    },
+    /// Colagem com uma imagem que faltava comprimir.
+    Pasted {
+        tab: TabId,
+        url: String,
+        clip: rush_ipc::Clip,
+    },
     /// Uma linha de `RUSH_UI_SCRIPT` (depuração, `script.rs`).
     Script(String),
     /// Impressão: impressoras, "Salvar como" e o trabalho na impressora.
@@ -385,6 +400,8 @@ pub struct App {
     autoscroll: Option<autoscroll::AutoScroll>,
     /// Ponteiro de um arrasto de fora sobre a janela.
     drop_at: Option<(f32, f32)>,
+    /// O que veio de outro programa (`pagedrag.rs`).
+    incoming: pagedrag::Incoming,
     /// Barra de busca na página (`Ctrl+F`).
     find: findbar::FindBar,
     /// Menu de contexto flutuante (botão direito na página).
@@ -482,6 +499,7 @@ impl App {
             host_name_cache: std::cell::RefCell::new(None),
             autoscroll: None,
             drop_at: None,
+            incoming: pagedrag::Incoming::default(),
             find: findbar::FindBar::default(),
             ctx: ctxmenu::Ctx::default(),
             x: panels::Extras::new(),
@@ -776,10 +794,16 @@ impl App {
         let seq = self.input_seq;
         // Com quadros, o teclado pode ser de um deles.
         let sent = self.tabs.active_mut().content.as_mut().is_some_and(|c| {
-            let event = c.frames.route(seq, event);
-            let input = event.map(|event| ToRenderer::Input { seq, event });
-            c.host.as_ref().zip(input).is_some_and(|(h, m)| h.send(&m))
+            let events = c.frames.route(seq, event);
+            c.host.as_ref().is_some_and(|h| {
+                let mut any = false;
+                for event in events {
+                    any |= h.send(&ToRenderer::Input { seq, event });
+                }
+                any
+            })
         });
+        self.drag_moved();
         if sent && measure {
             self.inputs.push_back((seq, Instant::now()));
             if self.inputs.len() > 64 {
@@ -1627,8 +1651,11 @@ impl App {
             ToBrowser::Url(u) => self.on_page_url(id, u, false),
             ToBrowser::HistoryPush(u) => self.on_page_url(id, u, true),
             ToBrowser::HistoryGo(delta) => self.traverse(id, delta),
+            ToBrowser::Drag(m) => {
+                self.with_frames(id, active, |f, _, root| f.on_root_drag(root, m));
+            }
             ToBrowser::Cursor(c) => {
-                if active {
+                if active && !self.page_frames().is_some_and(|f| f.carrying()) {
                     self.page_cursor = Pointer::from_css(&c);
                     self.update_cursor();
                 }
@@ -2153,7 +2180,7 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
-        if self.top_mouse_move(x, y) {
+        if self.drag_mouse_move(x, y) || self.top_mouse_move(x, y) {
             return;
         }
         if self.x_mouse_move(x, y) {
@@ -2430,7 +2457,7 @@ impl App {
             self.ui_anim.release_all(Instant::now());
             self.request_frame();
         }
-        if button == MouseButton::Left && self.picker_release() {
+        if button == MouseButton::Left && (self.drag_mouse_release() || self.picker_release()) {
             return;
         }
         if self.shot_release(button) || self.top_release(button) {
@@ -2486,6 +2513,9 @@ impl App {
     }
 
     fn on_key(&mut self, ev: KeyEvent) {
+        if self.drag_key(&ev) {
+            return;
+        }
         if ev.state == ElementState::Released && self.devtools_key(&ev) {
             return;
         }
@@ -2585,11 +2615,8 @@ impl App {
         }
         if ctrl {
             if let Key::Character(c) = &ev.logical_key {
-                if c.eq_ignore_ascii_case("v") {
-                    if let Some(clip) = rush_sys::clipboard_get() {
-                        self.send_input(InputEvent::Paste(clip), true);
-                        return;
-                    }
+                if c.eq_ignore_ascii_case("v") && self.paste_into_page(shift) {
+                    return;
                 }
             }
         }
@@ -2846,6 +2873,7 @@ impl App {
             self.shot_paint(&mut p, g.card);
             self.paint_overlays(&mut p, &g);
             self.paint_autoscroll(&mut p);
+            self.paint_page_drag(&mut p, g.card);
             self.paint_drop_hint(&mut p);
             self.paint_top_bar(&mut p, Instant::now());
         }
@@ -3355,6 +3383,9 @@ impl App {
             UserEvent::Host { id, ev } => self.on_host(id, ev),
             UserEvent::Print(ev) => self.on_print_event(ev),
             UserEvent::Dropped(_, ev) => self.on_drop_event(ev),
+            UserEvent::DropLate(_, n) => self.drop_late(n),
+            UserEvent::DropRead { tab, files } => self.drop_give(tab, Vec::new(), files),
+            UserEvent::Pasted { tab, url, clip } => self.pasted(tab, &url, clip),
             UserEvent::FocusHost(host) => {
                 if let Some(tab) = self.tab_of_host(host) {
                     let pos = self.tabs.iter().position(|t| t.id == tab);
@@ -3370,15 +3401,7 @@ impl App {
                 host,
                 id,
                 files,
-            } => {
-                let content = self.tabs.get(tab).and_then(|t| t.content.as_ref());
-                if let Some(h) = content.and_then(|c| match host {
-                    Some(hid) => c.frames.host(hid),
-                    None => c.host.as_ref(),
-                }) {
-                    h.send(&ToRenderer::FilePicked { id, files });
-                }
-            }
+            } => self.send_picked(tab, host, id, files),
             UserEvent::SavePage { tab, nav, path } => self.save_page_to(tab, nav, path),
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
             UserEvent::Shot(_, d) => self.on_shot_done(d),
@@ -3462,6 +3485,10 @@ impl App {
                 }
             }
             WindowEvent::Focused(false) => {
+                if self.page_dragging() {
+                    self.page_mouse_down = false;
+                    self.cancel_page_drag();
+                }
                 self.stop_autoscroll();
                 self.close_fill_menu();
                 self.close_picker();

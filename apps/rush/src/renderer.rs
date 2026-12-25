@@ -568,6 +568,7 @@ mod ctxmenu;
 mod debug;
 mod devtools;
 mod dialogs;
+mod drag;
 mod filter;
 mod find;
 mod fontset;
@@ -739,6 +740,8 @@ struct Renderer {
     guard_told: Option<u64>,
     /// Link em que o botão do mouse desceu.
     link_down: Option<rush_dom::NodeId>,
+    /// Arrastar e soltar (`renderer/drag.rs`).
+    drag: drag::Drag,
     /// A roda do mouse e os botões laterais (`renderer/wheel.rs`).
     wheels: wheel::Wheels,
     /// Lugar do próximo documento no histórico da aba.
@@ -944,6 +947,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         guard_told: None,
         entry: None,
         link_down: None,
+        drag: Default::default(),
         wheels: Default::default(),
         view: Viewport {
             width: 800.0,
@@ -1182,6 +1186,19 @@ fn coalesce_events(events: Vec<Event>) -> Vec<Event> {
             (
                 Some(Event::Msg(ToRenderer::Input {
                     seq: prev_seq,
+                    event: InputEvent::Drag(rush_ipc::DragIn::Over(prev)),
+                })),
+                Event::Msg(ToRenderer::Input {
+                    seq,
+                    event: InputEvent::Drag(rush_ipc::DragIn::Over(o)),
+                }),
+            ) => {
+                *prev_seq = *seq;
+                prev.clone_from(o);
+            }
+            (
+                Some(Event::Msg(ToRenderer::Input {
+                    seq: prev_seq,
                     event: InputEvent::Wheel(prev),
                 })),
                 Event::Msg(ToRenderer::Input {
@@ -1307,6 +1324,7 @@ impl Renderer {
             self.apply_dom_changes();
             self.maybe_frame();
             self.share.frame(t1.elapsed() + (t_js - t0));
+            self.drag_tick();
             self.fill_tick();
             self.queue_fonts();
             self.forms_tick();
@@ -1415,6 +1433,9 @@ impl Renderer {
             sooner(t);
         }
         if let Some(t) = self.forms.wake() {
+            sooner(t);
+        }
+        if let Some(t) = self.drag.wake() {
             sooner(t);
         }
         let running = self
@@ -1707,6 +1728,10 @@ impl Renderer {
                         | InputEvent::Key { .. }
                         | InputEvent::KeyDown { .. }
                         | InputEvent::Compose { .. }
+                        | InputEvent::PasteClip(_)
+                        | InputEvent::Drag(
+                            rush_ipc::DragIn::Drop(_) | rush_ipc::DragIn::End { .. }
+                        )
                 ) {
                     self.last_gesture = Some(Instant::now());
                     self.forms.touched();
@@ -2866,6 +2891,9 @@ impl Renderer {
         }
         let touch = rush_css::device().is_some_and(|d| d.touch);
         match ev {
+            InputEvent::Drag(d) => self.drag_event(d),
+            // Já estavam a caminho quando o arrasto começou.
+            InputEvent::MouseMove { .. } | InputEvent::MouseUp { .. } if self.drag.holds() => {}
             InputEvent::MouseMove { x, y } if touch => self.finger_move(x, y),
             InputEvent::MouseDown {
                 x,
@@ -2927,6 +2955,7 @@ impl Renderer {
             InputEvent::KeyUp { key, code, mods: m } => self.key_up(&key, &code, m),
             InputEvent::TextInput(s) => self.text_input(&s),
             InputEvent::Paste(s) => self.paste(&s),
+            InputEvent::PasteClip(c) => self.paste_clip(&c),
             InputEvent::Compose { text, commit } => self.compose(&text, commit),
         }
     }
@@ -3206,6 +3235,7 @@ impl Renderer {
         // O cursor não espera os ouvintes da página.
         self.over(Some((x, y)));
         self.run_js(|js, page| js.mouse_move(page, x, y));
+        self.drag_check(x, y);
         self.over(Some((x, y)));
     }
 
@@ -3216,16 +3246,25 @@ impl Renderer {
         let mut js_cleared_sel = false;
         let mut keeps_sel = false;
         let mut side_kept = false;
+        let mut armed = None;
+        self.drag_abandoned();
+        self.drag.mods = m;
         if button == Button::Left {
             self.press(Some((x, y)));
         }
         self.catch_up(x, y);
         self.link_down = self.link_node_at(x, y);
         self.aim(x, y);
+        let on_sel = self.page.as_ref().is_some_and(|p| {
+            let at = (x + p.scroll_x, y + p.scroll_y);
+            !p.sel_text.is_empty() && p.sel_rects.iter().any(|r| r.contains(at.0, at.1))
+        });
         let fonts = self.fonts.clone();
         fonts.set_scope(self.page.as_ref().map(|p| p.font_owner));
         self.run_js(|js, page| {
+            js.web().press_on_selection(on_sel);
             let ok = js.mouse_down(page, x, y, b, mods(m), view, &*fonts);
+            armed = js.drag_armed();
             keeps_sel = !ok || js.click_keeps_selection();
             text_focus = js.has_text_focus(page);
             js_cleared_sel = js.take_selection_cleared();
@@ -3247,6 +3286,13 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else {
             return;
         };
+        if armed == Some(true) {
+            // Em cima da seleção: ela fica, e só o soltar a desfaz.
+            p.sel_dragging = false;
+            p.sel_moved = false;
+            p.sel_last_click = None;
+            return;
+        }
         if text_focus {
             p.sel_dragging = false;
             p.sel_moved = false;
@@ -3293,7 +3339,7 @@ impl Renderer {
         }
         p.sel_last_click = Some((now, x, y));
         // Arrastar a partir de um link não seleciona texto.
-        p.sel_dragging = self.link_down.is_none();
+        p.sel_dragging = self.link_down.is_none() && armed.is_none();
         p.sel_drag_origin = (x, y);
         p.sel_moved = false;
         if clear_page_selection(p) {
@@ -3612,6 +3658,15 @@ impl Renderer {
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 js.text_input(&mut p.page, text);
+            }
+        }
+    }
+
+    fn paste_clip(&mut self, c: &rush_ipc::Clip) {
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                let (html, image) = (c.html.as_deref(), c.image.as_deref());
+                js.web().paste_clip(&mut p.page, &c.text, html, image);
             }
         }
     }
@@ -4996,6 +5051,7 @@ mod tests {
             guard_told: None,
             entry: None,
             link_down: None,
+            drag: Default::default(),
             wheels: Default::default(),
             view: Viewport {
                 width: 800.0,

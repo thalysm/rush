@@ -391,7 +391,7 @@ impl App {
             can_forward: t.history.can_forward(),
             can_shot: self.page_valid && self.crashed().is_none(),
             search: &search,
-            clip: a.edit.is_some_and(|e| e.write) && rush_sys::clipboard_get().is_some(),
+            clip: a.edit.is_some_and(|e| e.write) && rush_sys::clipboard_offers(),
         };
         let items = page_items(a, &around);
         let card = self.geom().card;
@@ -426,7 +426,7 @@ impl App {
 
     /// Manda ao processo de onde veio o menu. É um gesto da pessoa: a
     /// página pode, por exemplo, escrever na área de transferência.
-    fn menu_send(&mut self, cmd: MenuCmd) {
+    pub(super) fn menu_send(&mut self, cmd: MenuCmd) {
         let Some(from) = self.ctx.from else { return };
         let order = ToRenderer::Menu(MenuOrder { nav: from.nav, cmd });
         let Some(c) = self.tabs.get(from.tab).and_then(|t| t.content.as_ref()) else {
@@ -468,11 +468,8 @@ impl App {
                 self.new_tab(&url, false);
             }
             CtxAction::Edit(cmd) => self.menu_send(cmd),
-            CtxAction::Paste | CtxAction::PastePlain => {
-                if let Some(clip) = rush_sys::clipboard_get() {
-                    self.menu_send(MenuCmd::Paste(clip));
-                }
-            }
+            CtxAction::Paste => self.paste_from_menu(false),
+            CtxAction::PastePlain => self.paste_from_menu(true),
             CtxAction::CopyImage(node) => self.want_image(node, false),
             CtxAction::SaveImage(node) => self.want_image(node, true),
             CtxAction::Media(node, op) => self.menu_send(MenuCmd::Media { node, op }),

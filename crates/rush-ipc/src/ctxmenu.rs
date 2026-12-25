@@ -76,6 +76,7 @@ pub enum MenuCmd {
     Copy,
     /// O texto da área de transferência, lido pelo navegador.
     Paste(String),
+    PasteClip(Box<crate::transfer::Clip>),
     Delete,
     SelectAll,
     /// Pede os pixels (copiar) ou o arquivo (salvar) de uma imagem; a
@@ -202,6 +203,10 @@ pub(crate) fn put_order(e: &mut Enc, o: &MenuOrder) {
             e.u8(4);
             e.str(t);
         }
+        MenuCmd::PasteClip(c) => {
+            e.u8(9);
+            c.put(e);
+        }
         MenuCmd::Delete => e.u8(5),
         MenuCmd::SelectAll => e.u8(6),
         MenuCmd::Image { id, node, pixels } => {
@@ -226,6 +231,7 @@ pub(crate) fn get_order(d: &mut Dec) -> Result<MenuOrder> {
         2 => MenuCmd::Cut,
         3 => MenuCmd::Copy,
         4 => MenuCmd::Paste(d.str(MAX_BODY)?),
+        9 => MenuCmd::PasteClip(Box::new(crate::transfer::Clip::get(d)?)),
         5 => MenuCmd::Delete,
         6 => MenuCmd::SelectAll,
         7 => MenuCmd::Image {
@@ -341,6 +347,11 @@ mod tests {
             MenuCmd::Cut,
             MenuCmd::Copy,
             MenuCmd::Paste("a\nb".into()),
+            MenuCmd::PasteClip(Box::new(crate::transfer::Clip {
+                text: "a".into(),
+                html: Some("<i>a</i>".into()),
+                image: None,
+            })),
             MenuCmd::Delete,
             MenuCmd::SelectAll,
             MenuCmd::Image {

@@ -918,3 +918,119 @@ fn the_page_chooses_the_pointer() {
     ];
     assert_eq!(seen, want, "{out}");
 }
+
+#[test]
+fn drags_cross_frames_and_only_the_target_reads() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            concat!(
+                "<!doctype html><body style='margin:0;font:16px/20px Arial'>",
+                title_log!(),
+                "<div id=a draggable=true style='width:200px;height:40px;background:#08f'>item</div>
+                <iframe src='@B/dentro' style='border:0;display:block;width:300px;height:100px'></iframe>
+                <div id=z style='width:300px;height:60px'>zona</div>
+                <script>
+                a.ondragstart=function(e){e.dataTransfer.setData('text/plain','segredo');
+                  e.dataTransfer.effectAllowed='copyMove';L('inicio')};
+                a.ondragend=function(e){L('fim:'+e.dataTransfer.dropEffect+','+e.dataTransfer.types.length)};
+                a.addEventListener('pointercancel',function(){L('cancelou')});
+                a.onclick=function(){L('clique')};
+                z.ondragover=function(e){e.preventDefault();e.dataTransfer.dropEffect='move'};
+                z.ondragleave=function(){L('saiu')};
+                z.ondrop=function(e){e.preventDefault();L('z:'+e.dataTransfer.getData('text'));
+                  var f=e.dataTransfer.files[0];if(f)f.text().then(function(t){L([f.name,f.type,f.size,t].join(','))})};
+                L('ok')
+                </script>"
+            ),
+        ),
+        (
+            "/dentro",
+            "",
+            "<!doctype html><body style='margin:0'><div id=d style='width:300px;height:50px'>alvo</div>
+                <div id=fora draggable=true style='width:300px;height:50px'>leva</div>
+                <script>
+                function L(t){parent.postMessage(t,'*')}
+                var visto=[];
+                d.ondragover=function(e){e.preventDefault();e.dataTransfer.dropEffect='copy';
+                  visto=[e.dataTransfer.types.join(),e.dataTransfer.getData('text/plain').length]};
+                d.ondrop=function(e){e.preventDefault();var f=e.dataTransfer.files[0];
+                  L('d:'+visto.join('/')+'/'+e.dataTransfer.getData('text/plain')+'/'+e.clientX+','+e.clientY+(f?'/'+f.name:''))};
+                fora.ondragstart=function(e){e.dataTransfer.setData('text/plain','do-quadro')};
+                fora.ondragend=function(e){L('fora:'+e.dataTransfer.dropEffect)};
+                L('pronto')
+                </script>",
+        ),
+    ]);
+    let dir = std::env::temp_dir().join(format!("rush-soltos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nota.txt"), "conteudo").unwrap();
+    let file = dir.join("nota.txt");
+    let file = file.to_str().unwrap();
+    let out = drive(
+        "arrastar",
+        &format!("http://{host}/"),
+        &format!(
+            "until ok
+until q:pronto
+wait 300
+move 20 20
+down 20 20
+move 40 20
+until inicio
+until cancelou
+move 100 60
+wait 400
+pointer
+up 100 60
+until q:d:text/plain/0/segredo/100,20
+until fim:copy,0
+wait 200
+click 20 20
+until clique
+move 20 100
+down 20 100
+move 40 110
+wait 200
+move 60 170
+wait 300
+pointer
+up 60 170
+until z:do-quadro
+until q:fora:move
+drag 20 20 60 170
+until z:segredo
+move 20 20
+down 20 20
+move 60 170
+wait 200
+key Escape
+until saiu
+until fim:none,0
+move 70 170
+up 70 170
+drop 60 170 {file}
+until nota.txt,text/plain,8,conteudo
+drop 60 60 {file}
+until q:d:Files/0//60,20/nota.txt
+drop 400 300 {file}
+wait 200
+title
+"
+        ),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    has(
+        &out,
+        &[
+            "ponteiro: copy",
+            "ponteiro: move",
+            "soltou: Some(Take(Effects(4)))",
+            "soltou: Some(Take(Effects(1)))",
+            // Onde ninguém quis, o navegador abre o arquivo.
+            "soltou: Some(Unwanted)",
+        ],
+    );
+    assert_eq!(out.matches("nota.txt,").count(), 1, "{out}");
+}

@@ -70,10 +70,41 @@ pub fn clear_jump_list(app_id: &str) -> Result<(), String> {
 /// Algo de outro programa arrastado sobre uma janela (px físicos da tela).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropEvent {
-    Over(i32, i32),
+    /// Chegou: o que se sabe antes de soltar.
+    Enter(Offer),
+    Over(i32, i32, DropKeys),
     /// Saiu da janela ou desistiu.
     Leave,
-    Drop(i32, i32, Dropped),
+    Drop(i32, i32, DropKeys, Dropped),
+}
+
+/// Teclas apertadas durante o arrasto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DropKeys {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// O que o outro programa oferece.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Offer {
+    Url,
+    /// A extensão de cada arquivo (sem o nome nem a pasta).
+    Files(Vec<String>),
+    Text,
+}
+
+/// O que dizer ao outro programa sobre soltar aqui. Nunca é "mover": para um
+/// arquivo, quem ouve isso apaga o original.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DropReply {
+    /// Copiar, ou criar um atalho se é só o que ele permite.
+    #[default]
+    Copy,
+    Link,
+    /// Aqui não.
+    No,
 }
 
 /// O que foi solto.
@@ -93,8 +124,14 @@ impl DropTarget {
     pub fn new(hwnd: isize, f: impl Fn(DropEvent) + 'static) -> Result<DropTarget, String> {
         imp::DropTarget::new(hwnd, Box::new(f)).map(DropTarget)
     }
+
+    /// A resposta para os próximos movimentos deste arrasto.
+    pub fn reply(&self, r: DropReply) {
+        self.0.reply(r);
+    }
 }
 
+pub mod clip;
 mod desktop;
 pub mod instance;
 pub mod print;
@@ -376,6 +413,17 @@ pub fn crash() -> ! {
 /// principal; o renderer é barrado pelo Job Object).
 pub fn clipboard_get() -> Option<String> {
     imp::clipboard_get()
+}
+
+/// O texto, o HTML e a imagem da área de transferência, dos que houver.
+/// `limits`: até quantos bytes de HTML e de imagem ler.
+pub fn clipboard_rich(limits: (usize, usize)) -> clip::Rich {
+    imp::clipboard_rich(limits)
+}
+
+/// Há algo que dá para colar?
+pub fn clipboard_offers() -> bool {
+    imp::clipboard_offers()
 }
 
 /// Escreve texto Unicode na área de transferência do sistema.

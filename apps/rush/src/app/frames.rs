@@ -9,7 +9,7 @@ use crate::frames::{Effect, Env, Fetched, Frames};
 impl App {
     /// Roda `f` com os quadros da aba e o processo da página, e aplica os
     /// efeitos.
-    fn with_frames(
+    pub(super) fn with_frames(
         &mut self,
         id: TabId,
         active: bool,
@@ -46,7 +46,7 @@ impl App {
         }
     }
 
-    fn frame_effect(&mut self, id: TabId, active: bool, e: Effect) {
+    pub(super) fn frame_effect(&mut self, id: TabId, active: bool, e: Effect) {
         match e {
             Effect::Damage(r) => {
                 if active && self.page_valid {
@@ -79,6 +79,18 @@ impl App {
             Effect::Tab(m) => self.on_message(id, active, m),
             Effect::Ask(hid, m) => self.on_frame_ask(id, active, hid, m),
             Effect::Audio => self.on_frame_audio(id),
+            Effect::Drag => {
+                if active {
+                    self.redraw();
+                }
+            }
+            Effect::Pointer(c) => {
+                if active {
+                    self.page_cursor = Pointer::from_css(c);
+                    self.update_cursor();
+                }
+            }
+            Effect::Dropped(v) => self.drop_answered(id, v),
             Effect::HostGone(hid) => self.shared.platform_ui.borrow_mut().host_gone(hid),
         }
     }
@@ -109,7 +121,14 @@ impl App {
             return;
         };
         let gone: Vec<u64> = c.frames.hosts().map(|h| h.id).collect();
+        let carrying = c.frames.carrying();
         c.frames.reset(url, headers);
+        if carrying && self.is_active(id) {
+            // O arrasto acabou com o documento.
+            self.page_cursor = Pointer::DEFAULT;
+            self.update_cursor();
+            self.redraw();
+        }
         let mut ui = self.shared.platform_ui.borrow_mut();
         for h in gone {
             ui.host_gone(h);
@@ -206,37 +225,7 @@ impl App {
             .name("rush-file-picker".into())
             .spawn(move || {
                 let paths = rush_sys::open_file_dialog(&accept, multiple);
-                let mut files = Vec::new();
-                for path in paths.into_iter().take(rush_ipc::MAX_PICKED_FILES) {
-                    let Ok(meta) = std::fs::metadata(&path) else {
-                        continue;
-                    };
-                    if meta.len() as usize > rush_ipc::MAX_PICKED_FILE_BYTES {
-                        continue;
-                    }
-                    let Ok(bytes) = std::fs::read(&path) else {
-                        continue;
-                    };
-                    if bytes.len() > rush_ipc::MAX_PICKED_FILE_BYTES {
-                        continue;
-                    }
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "file".into());
-                    let mime = guess_picked_mime(&path).to_string();
-                    let last_modified = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_millis() as u64);
-                    files.push(rush_ipc::PickedFile {
-                        name,
-                        mime,
-                        bytes,
-                        last_modified,
-                    });
-                }
+                let files = super::pagedrag::read_files(paths);
                 let _ = proxy.send_event(UserEvent::FilePicked {
                     tab: id,
                     host: from,

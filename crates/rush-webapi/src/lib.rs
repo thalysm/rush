@@ -34,6 +34,7 @@ pub mod debugger;
 mod devtools;
 mod dialogs;
 mod dom;
+mod drag;
 mod edit;
 mod embedder;
 mod eme;
@@ -88,6 +89,7 @@ pub use autofill::{Polled, Visible};
 pub use ctxmenu::EditCmd;
 pub use dialogs::DialogPort;
 pub use dom::is_contenteditable;
+pub use drag::{DragContent, DragItem, DragPicture, DragReply, DragStart};
 pub use fields::PickerAsk;
 pub use fontset::FontWork;
 pub use icu::{set_local_zone, system_zone_name};
@@ -1382,6 +1384,9 @@ impl WebRuntime {
                 );
             let ok = p_ok && m_ok;
             with(|s| s.edit.keeps = edit::keeps_selection(s, target));
+            // Na seleção, mexer nela fica para quando soltar: pode ser o
+            // começo de um arrasto.
+            let held = button == Button::Left && ok && first && drag::press(rt, target, (x, y));
             if button == Button::Left && ok {
                 let focus_target = find_focus_target(target);
                 dom::set_focus_node(rt, focus_target, false);
@@ -1401,6 +1406,8 @@ impl WebRuntime {
                         scrub_media_from_x(target, x);
                     } else if let Some(sel) = with(|s| select::enabled_at(s, target)) {
                         select::press(sel, target, mods);
+                    } else if held {
+                        // Ver `drag::lifted`.
                     } else if let Some(root) = with(|s| {
                         edit::focused_host(s).filter(|_| ft == target || s.focused == Some(ft))
                     }) {
@@ -1463,6 +1470,9 @@ impl WebRuntime {
         };
         let b = button.number();
         self.inside(page, |rt| {
+            if b == 0 {
+                drag::lifted(rt, (x, y), mods);
+            }
             let send = |rt: &mut Runtime, class: &str, n: NodeId, kind: &str| {
                 mouse_event(rt, class, n, kind, x, y, b, mods, true, true)
             };
@@ -1625,14 +1635,27 @@ impl WebRuntime {
     /// Cola texto da área de transferência: o evento `paste` e, se a página
     /// não o tratar, o texto no lugar editável em foco.
     pub fn paste(&mut self, page: &mut Page, text: &str) {
-        if text.is_empty() {
+        self.paste_clip(page, text, None, None);
+    }
+
+    /// Colagem que também pode ter html e uma imagem (arquivo PNG).
+    pub fn paste_clip(
+        &mut self,
+        page: &mut Page,
+        text: &str,
+        html: Option<&str>,
+        image: Option<&[u8]>,
+    ) {
+        if text.is_empty() && html.is_none() && image.is_none() {
             return;
         }
         self.inside(page, |rt| {
             let t = rt.new_string(text);
-            let go = matches!(dom::call_hook(rt, "paste", &[t]), Value::Bool(true));
+            let h = html.map_or(Value::Null, |h| rt.new_string(h));
+            let i = image.map_or(Value::Null, |b| window::bytes_value(rt, b));
+            let go = matches!(dom::call_hook(rt, "paste", &[t, h, i]), Value::Bool(true));
             let f = with(|s| s.focused.filter(|f| go && s.doc.is_connected(*f)));
-            if let Some(f) = f {
+            if let Some(f) = f.filter(|_| !text.is_empty()) {
                 let single_line = with(|s| s.doc.is_tag(f, "input"));
                 let clean = if single_line {
                     text.replace("\r\n", " ").replace(['\r', '\n'], " ")
@@ -2769,6 +2792,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.carets.remove(id);
                 s.field_scroll.remove(id);
                 s.pointer.forget(*id);
+                s.drag.forget(*id);
                 webgl::forget(s, *id);
                 s.wheel.forget(*id);
             }
