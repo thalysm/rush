@@ -21,6 +21,9 @@ fn opt_num(rt: &mut Runtime, v: Value) -> Result<Option<f64>, Value> {
     }
 }
 
+/// `synced_gen` de um canvas sem cópia na página.
+const UNSYNCED: u64 = u64::MAX;
+
 pub(crate) struct CanvasRec {
     pub ctx: Context2D,
     pub synced_gen: u64,
@@ -51,7 +54,7 @@ fn ensure_ctx(s: &mut State, id: NodeId) -> &mut CanvasRec {
             id,
             CanvasRec {
                 ctx: Context2D::new(w, h),
-                synced_gen: u64::MAX,
+                synced_gen: UNSYNCED,
             },
         );
     }
@@ -945,6 +948,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("canvasNewGrad", new_gradient, 7),
         ("canvasGradStop", grad_stop, 3),
         ("canvasNewPat", new_pattern, 2),
+        ("canvasFree", free_obj, 1),
         ("canvasPatTransform", pat_transform, 7),
         ("canvasDrawImage", draw_image, 10),
         ("imageSize", image_size, 1),
@@ -958,8 +962,19 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
 /// Sincroniza `<canvas>` alterados para `page.images` com a chave `__canvas:<id>`.
 pub(crate) fn sync_to_page(s: &mut State, images: &mut rush_layout::Images) {
     let gl = &s.webgl.ctxs;
+    let mut loose = 0;
     for (&node, rec) in &mut s.canvases {
         if gl.contains_key(&node) {
+            continue;
+        }
+        let key = |n: NodeId| -> Box<str> { format!("__canvas:{}", n.0).into() };
+        if !s.doc.is_connected(node) {
+            // Fora da árvore nada o mostra: sem a segunda cópia dos pixels.
+            loose += bitmap_bytes(rec.ctx.image());
+            if rec.synced_gen != UNSYNCED {
+                rec.synced_gen = UNSYNCED;
+                images.remove(&key(node));
+            }
             continue;
         }
         let g = rec.ctx.generation();
@@ -967,7 +982,7 @@ pub(crate) fn sync_to_page(s: &mut State, images: &mut rush_layout::Images) {
             continue;
         }
         rec.synced_gen = g;
-        let key: Box<str> = format!("__canvas:{}", node.0).into();
+        let key = key(node);
         let img = rec.ctx.image().clone();
         images.insert(
             key,
@@ -981,6 +996,72 @@ pub(crate) fn sync_to_page(s: &mut State, images: &mut rush_layout::Images) {
         );
         s.canvas_dirty = true;
     }
+    for p in s.canvas_patterns.values() {
+        loose += bitmap_bytes(&p.image);
+    }
+    s.loose_bitmaps.bytes = loose + crate::webgl::bytes(s, |n| !s.doc.is_connected(n));
+}
+
+fn bitmap_bytes(i: &Image) -> usize {
+    i.px.len() * 4
+}
+
+/// Pixels que só um objeto JS segura (canvas fora da árvore, padrões). O
+/// coletor do JS vê objetos de poucos bytes: sem contar os pixels, uma página
+/// que cria um canvas por quadro enche a memória antes de ele rodar.
+#[derive(Default)]
+pub(crate) struct LooseBitmaps {
+    pub bytes: usize,
+    /// Os que sobraram da última coleta.
+    kept: usize,
+}
+
+impl LooseBitmaps {
+    /// Cresceram o bastante para uma coleta valer.
+    pub fn grown(&self) -> bool {
+        self.bytes > (self.kept * 2).max(64 << 20)
+    }
+
+    /// Não dá para esperar a vez da próxima coleta.
+    pub fn urgent(&self) -> bool {
+        self.grown() && self.bytes > self.kept + (512 << 20)
+    }
+
+    pub fn collected(&mut self, left: usize) {
+        self.bytes = left;
+        self.kept = left;
+    }
+}
+
+/// Pixels de todos os canvas da página.
+pub(crate) fn bytes(s: &State) -> usize {
+    let flat = s.canvases.values().map(|r| bitmap_bytes(r.ctx.image()));
+    flat.sum::<usize>() + crate::webgl::bytes(s, |_| true)
+}
+
+/// Bytes dos canvas fora da árvore, depois de uma coleta.
+pub(crate) fn loose_left(s: &State) -> usize {
+    let off = |n: NodeId| !s.doc.is_connected(n);
+    let own = s.canvases.iter().filter(|(&n, _)| off(n));
+    own.map(|(_, r)| bitmap_bytes(r.ctx.image())).sum::<usize>() + crate::webgl::bytes(s, off)
+}
+
+/// Nó de um canvas liberado.
+pub(crate) fn forget(s: &mut State, id: NodeId) {
+    if s.canvases.remove(&id).is_some() | crate::webgl::forget(s, id) {
+        s.images.remove(format!("__canvas:{}", id.0).as_str());
+    }
+}
+
+/// `N.canvasFree(id)`: o `Path2D`, gradiente ou padrão foi coletado.
+fn free_obj(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    with(|s| {
+        s.canvas_paths.remove(&id);
+        s.canvas_gradients.remove(&id);
+        s.canvas_patterns.remove(&id);
+    });
+    Ok(Value::Undefined)
 }
 
 /// Cria `Image` transparente se `id` for necessário para `drawImage` futuro.

@@ -82,3 +82,48 @@ fn canvas_2d_draws_pixels_exports_png_and_renders_in_layout() {
     });
     assert!(has_canvas_img, "esperava imagem de canvas na display list");
 }
+
+/// Um canvas por quadro, largado a seguir: a memória não cresce com eles.
+#[test]
+fn dropped_canvases_give_their_pixels_back() {
+    let html = "<!doctype html><body><canvas id=c width=8 height=8></canvas></body>";
+    let loader = Arc::new(Stub);
+    let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    let copies = |p: &Page| {
+        p.images
+            .keys()
+            .filter(|k| k.starts_with("__canvas:"))
+            .count()
+    };
+    web.run_tasks(&mut page, Duration::from_millis(100));
+    // 100 de 4 MB: sem coleta, 400 MB.
+    for i in 0..100 {
+        let src = match i % 2 {
+            0 => "var c = document.createElement('canvas'); c.width = c.height = 1000; c.getContext('2d').fillRect(0, 0, 9, 9); c = null",
+            _ => "var o = new OffscreenCanvas(1000, 1000); o.getContext('2d').fillRect(0, 0, 9, 9); o = null",
+        };
+        web.eval(&mut page, src).unwrap();
+        web.run_tasks(&mut page, Duration::from_millis(100));
+        assert_eq!(copies(&page), 0, "fora da árvore, sem cópia para pintar");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let left = web.memory(&page).canvas;
+    assert!(left < 200 << 20, "{left}");
+    // O que a página ainda usa fica, dentro e fora da árvore.
+    web.eval(
+        &mut page,
+        "var keep = document.createElement('canvas'); keep.getContext('2d').fillRect(1, 1, 1, 1)",
+    )
+    .unwrap();
+    web.collect_garbage(&mut page);
+    assert!(web.memory(&page).canvas < 1 << 20);
+    let px = "keep.getContext('2d').getImageData(1, 1, 1, 1).data[3]";
+    assert_eq!(web.eval(&mut page, px).unwrap(), "255");
+    // Posto na página, aparece mesmo sem desenhar de novo; tirado, solta a cópia.
+    web.eval(&mut page, "document.body.appendChild(keep)")
+        .unwrap();
+    assert_eq!(copies(&page), 1);
+    web.eval(&mut page, "keep.remove()").unwrap();
+    assert_eq!(copies(&page), 0);
+}

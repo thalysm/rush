@@ -212,9 +212,17 @@ pub(crate) fn sync_to_page(s: &mut State, images: &mut rush_layout::Images) {
 }
 
 /// Nó removido pelo coletor.
-pub(crate) fn forget(s: &mut State, id: NodeId) {
-    s.webgl.ctxs.remove(&id);
+pub(crate) fn forget(s: &mut State, id: NodeId) -> bool {
     s.webgl.lost.remove(&id);
+    s.webgl.ctxs.remove(&id).is_some()
+}
+
+/// Bytes, por alto, dos canvas WebGL que `which` escolhe: o quadro, a
+/// profundidade e a cópia da página.
+pub(crate) fn bytes(s: &State, which: impl Fn(NodeId) -> bool) -> usize {
+    let own = s.webgl.ctxs.iter().filter(|(&n, _)| which(n));
+    own.map(|(_, c)| c.width as usize * c.height as usize * 12)
+        .sum()
 }
 
 // ------------------------------------------------------------ imagens

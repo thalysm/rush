@@ -25,7 +25,9 @@
   }
   G.ImageData = ImageData;
 
-  function CanvasGradient(id) { this._id = id; }
+  // Os três guardam o desenho no lado Rust: sem o objeto, ele sai de lá.
+  var lostDrawings = new G.FinalizationRegistry(N.canvasFree);
+  function CanvasGradient(id) { this._id = id; lostDrawings.register(this, id); }
   CanvasGradient.prototype.addColorStop = function (offset, color) {
     var o = Number(offset);
     if (!(o >= 0 && o <= 1)) throw new DOMException('offset fora de [0, 1]', 'IndexSizeError');
@@ -33,7 +35,7 @@
   };
   G.CanvasGradient = CanvasGradient;
 
-  function CanvasPattern(id) { this._id = id; }
+  function CanvasPattern(id) { this._id = id; lostDrawings.register(this, id); }
   CanvasPattern.prototype.setTransform = function (m) {
     if (!m) return;
     N.canvasPatTransform(this._id, Number(m.a || 1), Number(m.b || 0), Number(m.c || 0), Number(m.d || 1), Number(m.e || 0), Number(m.f || 0));
@@ -79,6 +81,7 @@
     if (!new.target) throw new TypeError("Failed to construct 'Path2D': Please use the 'new' operator.");
     if (arg0 !== undefined && !(arg0 instanceof Path2D)) this._id = N.canvasSvgPath(String(arg0));
     else this._id = N.canvasNewPath(arg0 ? arg0._id : null);
+    lostDrawings.register(this, this._id);
   }
   installPathMethods(Path2D.prototype, true);
   Path2D.prototype.addPath = function (other, m) {
