@@ -8,8 +8,6 @@
 
 use super::*;
 
-/// Mais ladrilhos que numa caixa comum: a página inteira cabe nesse recorte.
-
 /// Dono ainda não anotado de um item ([`own`]).
 pub(crate) const UNOWNED: NodeId = NodeId::ROOT;
 
