@@ -10,7 +10,7 @@
 //! A posição de rolagem do buffer é inteira em px físicos, então deslocar
 //! e repintar dá exatamente os mesmos pixels que uma pintura completa.
 
-use rush_engine::LayoutTree;
+use rush_engine::{repaint, LayoutTree};
 use rush_gfx::{Color, GlyphSource, Rect};
 use rush_paint::Canvas;
 
@@ -131,6 +131,15 @@ impl PageRaster {
             self.scroll = None;
         }
         let whole = Rect::new(0.0, 0.0, w as f32, h as f32);
+        // Documento (px CSS) → buffer (px físicos).
+        let device = |r: &Rect| {
+            Rect::new(
+                r.x * scale - scroll.0 as f32,
+                r.y * scale - scroll.1 as f32,
+                r.w * scale,
+                r.h * scale,
+            )
+        };
         let Some(old) = self.scroll else {
             work.full = true;
             work.painted += self.paint(tree, scale, scroll, whole, glyphs);
@@ -138,6 +147,7 @@ impl PageRaster {
             return (work, Some(whole));
         };
         let mut changed: Option<Rect> = None;
+        let mut strips = Vec::new();
         let (dx, d) = (scroll.0 - old.0, scroll.1 - old.1);
         if (dx, d) != (0, 0) {
             if d.unsigned_abs() >= h || dx.unsigned_abs() >= w {
@@ -154,6 +164,7 @@ impl PageRaster {
                         Rect::new(0.0, 0.0, w as f32, n)
                     };
                     work.painted += self.paint(tree, scale, (old.0, scroll.1), strip, glyphs);
+                    strips.push(strip);
                 }
                 if dx != 0 {
                     self.shift_across(dx);
@@ -164,30 +175,35 @@ impl PageRaster {
                         Rect::new(0.0, 0.0, n, h as f32)
                     };
                     work.painted += self.paint(tree, scale, scroll, strip, glyphs);
+                    strips.push(strip);
                 }
             }
             self.scroll = Some(scroll);
             changed = Some(whole);
         }
-        // Documento (px CSS) → buffer (px físicos), com folga para o
-        // antisserrilhado das bordas; áreas vizinhas viram uma só (cada
-        // pintura percorre a lista inteira).
-        let rects = coalesce(
+        // Com folga para o antisserrilhado das bordas; áreas vizinhas viram
+        // uma só (cada pintura percorre a lista inteira).
+        let mut rects = coalesce(
             damage
                 .iter()
-                .map(|r| {
-                    let m = Rect::new(
-                        r.x * scale - scroll.0 as f32,
-                        r.y * scale - scroll.1 as f32,
-                        r.w * scale,
-                        r.h * scale,
-                    )
-                    .outset(2.0);
-                    snap(m).intersect(&whole)
-                })
+                .map(|r| snap(device(r).outset(2.0)).intersect(&whole))
                 .filter(|m| m.w > 0.0 && m.h > 0.0)
                 .collect(),
         );
+        if !(rects.is_empty() && strips.is_empty()) {
+            let glass: Vec<Rect> = repaint::frosted(&tree.items)
+                .iter()
+                .map(|r| snap(device(r)).intersect(&whole))
+                .collect();
+            // A faixa que entrou já está pintada, menos o vidro cortado por
+            // ela.
+            for s in strips {
+                let mut grown = vec![s];
+                whole_glass(&mut grown, &glass);
+                rects.extend(grown.into_iter().filter(|g| *g != s));
+            }
+            whole_glass(&mut rects, &glass);
+        }
         for m in rects {
             work.painted += self.paint(tree, scale, scroll, m, glyphs);
             changed = Some(changed.map_or(m, |c| c.union(&m)));
@@ -397,6 +413,34 @@ fn check_repaint() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSH_CHECK_REPAINT").is_some())
 }
 
+/// Cresce cada área até ter por inteiro as caixas de `glass` em que encosta
+/// ([`repaint::frosted`]).
+pub fn whole_glass(rects: &mut Vec<Rect>, glass: &[Rect]) {
+    let holds = |a: &Rect, b: &Rect| a.union(b) == *a;
+    let meets = |a: &Rect, b: &Rect| {
+        let x = a.intersect(b);
+        x.w > 0.0 && x.h > 0.0
+    };
+    let mut done = false;
+    while !done {
+        done = true;
+        for r in rects.iter_mut() {
+            for g in glass {
+                if meets(r, g) && !holds(r, g) {
+                    *r = r.union(g);
+                    done = false;
+                }
+            }
+        }
+    }
+    for i in (0..rects.len()).rev() {
+        let r = rects[i];
+        if (0..rects.len()).any(|j| j != i && holds(&rects[j], &r)) {
+            rects.swap_remove(i);
+        }
+    }
+}
+
 /// Junta áreas que se tocam quando a união não pinta muito mais que as
 /// partes (ladrilhos de fundo, fragmentos de texto); muitas sobrando viram
 /// uma só caixa envolvente.
@@ -444,7 +488,7 @@ mod tests {
         assert!(out.contains(&Rect::new(0.0, 0.0, 540.0, 54.0)), "{out:?}");
     }
     use rush_engine::DisplayItem;
-    use rush_gfx::{FontSpec, GlyphBitmap};
+    use rush_gfx::{Filter, FontSpec, GlyphBitmap, Layer};
 
     struct NoGlyphs;
     impl GlyphSource for NoGlyphs {
@@ -472,6 +516,32 @@ mod tests {
         let mut r = PageRaster::new();
         r.update(tree, 1, (40, 60), 1.5, (0, scroll), &[], &NoGlyphs);
         r.pixels().to_vec()
+    }
+
+    #[test]
+    fn frosted_glass_is_repainted_whole() {
+        // Vidro no meio da página, cortado pela faixa que entra ao rolar e
+        // por um dano pequeno.
+        let mut tree = page();
+        let mut l = Layer::new(Rect::default());
+        l.backdrop = vec![Filter::Blur(6.0)];
+        l.backdrop_rect = Rect::new(5.0, 30.0, 15.0, 25.0);
+        tree.items.push(DisplayItem::PushLayer(Box::new(l)));
+        tree.items.push(DisplayItem::PopLayer);
+        let mut r = PageRaster::new();
+        for s in [0, 10, 14] {
+            r.update(&tree, 1, (40, 60), 1.5, (0, s), &[], &NoGlyphs);
+            assert_eq!(r.pixels(), &fresh(&tree, s)[..], "rolagem {s}");
+        }
+        let spot = Rect::new(8.0, 35.0, 2.0, 2.0);
+        r.update(&tree, 1, (40, 60), 1.5, (0, 14), &[spot], &NoGlyphs);
+        assert_eq!(r.pixels(), &fresh(&tree, 14)[..]);
+        let mut two = vec![Rect::new(0.0, 0.0, 4.0, 4.0), Rect::new(3.0, 9.0, 4.0, 4.0)];
+        whole_glass(&mut two, &[Rect::new(2.0, 2.0, 6.0, 8.0)]);
+        assert_eq!(two.len(), 2);
+        assert!(two
+            .iter()
+            .all(|r| r.union(&Rect::new(2.0, 2.0, 6.0, 8.0)) == *r));
     }
 
     #[test]

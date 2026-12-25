@@ -4347,6 +4347,12 @@ impl Renderer {
         };
         let (left, top) = (scroll.0 as f32, scroll.1 as f32);
         find::whole_boxes(p, &mut rects_to_paint, whole, s, (left, top));
+        let glass: Vec<Rect> = rush_engine::repaint::frosted(&live.tree.fixed)
+            .iter()
+            .map(|r| raster::snap(Rect::new(r.x * s, r.y * s, r.w * s, r.h * s)))
+            .map(|r| r.intersect(&whole))
+            .collect();
+        raster::whole_glass(&mut rects_to_paint, &glass);
         // Compõe na superfície: desloca em-lugar na rolagem e repinta só as faixas/fixed/danos.
         let px = surface.pixels();
         if let Some(d) = scroll_delta {
