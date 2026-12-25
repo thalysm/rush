@@ -24,7 +24,6 @@
     return GL;
   }
 
-  function illegal() { throw new TypeError('Illegal constructor'); }
   function glClass(name, base) {
     var C = function () { illegal(); };
     if (base) C.prototype = Object.create(base.prototype, { constructor: { value: C, writable: true, configurable: true } });

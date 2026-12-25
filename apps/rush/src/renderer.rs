@@ -2471,8 +2471,9 @@ impl Renderer {
     /// o ponteiro já saiu do documento (menus que se refazem ao passar o
     /// mouse), o layout não espera a vez dele.
     fn catch_up(&mut self, x: f32, y: f32) {
+        let now = self.now();
         let Some(p) = self.page.as_mut() else { return };
-        if devtools::stale_at(p, x, y) {
+        if devtools::stale_at(p, now, x, y) {
             p.dom_dirty = true;
             self.apply_changes_now();
             let now = self.now();
@@ -2622,14 +2623,10 @@ impl Renderer {
         self.last_js_pump = Instant::now();
         self.tell_wheels();
         let view = (self.view.width, self.view.height);
-        let now = self.now();
         let Some(p) = self.page.as_mut() else { return };
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let live_boxes = p.live.is_some();
-        if let Some(live) = &mut p.live {
-            js.sync_animated(live, now);
-        }
         js.set_frame_interval(self.clock.interval);
         let at = (p.scroll_x, p.want_scroll.unwrap_or(p.scroll_y));
         let fonts = self.fonts.clone();
@@ -3093,8 +3090,8 @@ impl Renderer {
 
     /// Botão esquerdo apertado no ponto (`None`: soltou): `:active`.
     fn press(&mut self, point: Option<(f32, f32)>) {
+        let node = point.and_then(|(x, y)| self.node_at(x, y));
         let Some(p) = self.page.as_ref() else { return };
-        let node = point.and_then(|(x, y)| devtools::element_at(p, x, y));
         let changed = rush_style::state::set_pressed(&p.page.doc, &p.page.sheets, node);
         self.states_changed(&changed);
     }
@@ -3102,7 +3099,7 @@ impl Renderer {
     /// O `<a>` (ou `<area>`) com `href` em volta do que está sob o ponto. O
     /// que cobre um link esconde o link.
     fn link_node_at(&self, x: f32, y: f32) -> Option<rush_dom::NodeId> {
-        self.link_above(devtools::element_at(self.page.as_ref()?, x, y)?)
+        self.link_above(self.node_at(x, y)?)
     }
 
     /// O link em que `n` está.
@@ -3253,10 +3250,11 @@ impl Renderer {
 
     /// Diz ao JS quem está pintado sob o ponteiro.
     fn aim(&mut self, x: f32, y: f32) {
+        let now = self.now();
         let Some(p) = self.page.as_mut().filter(|p| p.js.is_some()) else {
             return;
         };
-        let target = devtools::element_at(p, x, y);
+        let target = devtools::element_at(p, now, x, y);
         if let Some(js) = p.js.as_mut() {
             js.aim(target);
         }
@@ -4076,7 +4074,7 @@ impl Renderer {
         } else if !p.dom_dirty && !live.needs_layout() {
             // Mudanças do JS só remendadas: o layout (e as caixas) seguem.
             if let Some(js) = p.js.as_mut() {
-                js.boxes_unchanged(&p.page);
+                js.boxes_unchanged(&p.page, live);
             }
         }
         if was_scrolling && !p.moving() {

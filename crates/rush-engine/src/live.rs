@@ -26,37 +26,38 @@ use std::sync::Arc;
 use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
 use rush_layout::{snap, TagProp};
-use rush_style::anim::{self, AnimValue, FillMode, KeyframeSet, Prop, Transition};
+use rush_style::anim::{self, AnimValue, AnimationSpec, FillMode, Prop};
+use rush_style::part;
 use rush_style::registered::{changed, with_animated, Animated};
+use rush_style::tracks::{self, Clock, Tracks};
 use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles, Touch};
 
 use crate::{LayoutTree, Page};
 
 mod events;
-pub use events::{AnimEvent, Control, Effect, Interest, Kind, Watch};
-
-/// Uma animação CSS em curso num elemento.
-#[derive(Clone, Debug)]
-struct Running {
-    id: u64,
-    /// Posição na lista de `animation-name` (o par nome/posição identifica).
-    index: usize,
-    name: Arc<str>,
-    /// Início na linha do tempo do documento (ms).
-    start: f64,
-    paused_at: Option<f64>,
-    /// `Animation.cancel()`: não vale mais, até o `animation-name` mudar.
-    cancelled: bool,
-    /// Quem pausa e solta é o script, não o `animation-play-state`.
-    scripted: bool,
-}
+pub use events::{effects_of, AnimEvent, Effect, Interest, Kind, Watch};
 
 #[derive(Clone, Debug, Default)]
 struct NodeState {
-    anims: Vec<Running>,
-    trans: Vec<Transition>,
+    tracks: Tracks,
     /// Último instante em que os valores do elemento foram aplicados.
     patched: f64,
+    /// A página mexeu nas faixas: aplicar de novo mesmo com tudo parado.
+    dirty: bool,
+    /// Os que só o layout aplica, como o último layout os usou.
+    laid: Vec<(Prop, AnimValue)>,
+}
+
+/// As faixas de um elemento em que a página mexeu, para [`Live::adopt`].
+#[derive(Clone, Debug)]
+pub struct Touched {
+    pub node: NodeId,
+    pub tracks: Tracks,
+    /// O estilo de antes e o de depois que a página viu, se ela recalculou
+    /// o do elemento.
+    pub seen: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>)>,
+    /// Já entrou em cena ([`Live::entered`]).
+    pub entered: bool,
 }
 
 /// Border box de um elemento marcado; `fixed`: em coordenadas da janela.
@@ -162,6 +163,49 @@ pub struct LiveStats {
     pub colors: usize,
 }
 
+/// As caixas de [`Live`] com as transformações que estão na tela
+/// ([`Live::seen`]).
+pub struct Seen<'a> {
+    live: &'a Live,
+    doc: &'a Document,
+    moves: rush_dom::NodeMap<Affine>,
+}
+
+impl Seen<'_> {
+    fn put(&self, n: NodeId, mut a: Anchor) -> Anchor {
+        let mut up = (!self.moves.is_empty() && n.index() < self.doc.len()).then_some(n);
+        while let Some(n) = up {
+            if let Some(t) = self.moves.get(&n) {
+                a.rect = t.map_rect(&a.rect);
+            }
+            up = self.doc.flat_parent(n);
+        }
+        a
+    }
+
+    /// A caixa de `n`.
+    pub fn anchor(&self, n: NodeId) -> Option<Anchor> {
+        Some(self.put(n, self.live.anchor(n)?))
+    }
+
+    /// O retângulo de `n` que tem o ponto `(x, y)` (na página ou, se a caixa
+    /// é fixa, na janela), ou a caixa toda. Um texto quebrado em linhas tem
+    /// um retângulo por linha, e o canto entre elas não é dele.
+    pub fn part_at(&self, n: NodeId, (x, y): (f32, f32)) -> Option<Anchor> {
+        let a = self.live.anchor(n)?;
+        let Some(ps) = self.live.parts.get(&n) else {
+            return Some(self.put(n, a));
+        };
+        let [dx, dy] = self.live.stuck.shift(n, a.fixed);
+        ps.iter()
+            .map(|r| {
+                let rect = r.translate(dx, dy);
+                self.put(n, Anchor { rect, ..a })
+            })
+            .find(|a| a.rect.contains(x, y))
+    }
+}
+
 /// Documento com estado dinâmico e o layout corrente.
 pub struct Live {
     pub tree: LayoutTree,
@@ -190,12 +234,29 @@ pub struct Live {
     shadow_sensitive: Vec<NodeId>,
     hover: Vec<NodeId>,
     state: rush_dom::NodeMap<NodeState>,
+    /// Muda quando as faixas de alguém mudam (fora o tempo passando).
+    version: u64,
+    /// Qual motor é este: um novo começa as contagens de novo.
+    serial: u64,
+    /// Estilo na tela de quem a página já levou adiante ([`Live::adopt`]):
+    /// a transição já foi feita, falta remendar.
+    ahead: rush_dom::NodeMap<Arc<ComputedStyle>>,
+    /// Quem mudou de estilo tendo transições ou animações, com o estilo
+    /// novo, para a página ([`Live::take_restyled`]).
+    restyled: Vec<(NodeId, Arc<ComputedStyle>)>,
+    /// Os `<svg>` com algo animado dentro, e quem anima: o desenho é
+    /// rasterizado de novo, sem layout.
+    drawings: rush_dom::NodeMap<Vec<NodeId>>,
     /// Propriedades personalizadas com valor de animação na última cascata.
     vars: Arc<Animated>,
     anchors: rush_dom::NodeMap<Anchor>,
     /// Elementos inline com mais de um fragmento: os retângulos de cada um
     /// (o `Anchor` tem a união).
     parts: rush_dom::NodeMap<Vec<Rect>>,
+    /// Quem já entrou em cena com o `@starting-style` dele.
+    entered: rush_dom::NodeSet,
+    /// As caixas dos pseudo-elementos que animam ([`part`]).
+    generated: rush_dom::NodeMap<Anchor>,
     /// Elementos que pediram caixa e não ganharam nenhuma (sem box, ex.
     /// dentro de `display: none`): animações neles não pedem quadros.
     boxless: rush_dom::NodeSet,
@@ -566,9 +627,16 @@ impl Live {
             shadow_sensitive: Vec::new(),
             hover: Vec::new(),
             state: rush_dom::NodeMap::default(),
+            version: 0,
+            serial: anim::next_id(),
+            ahead: rush_dom::NodeMap::default(),
+            restyled: Vec::new(),
+            drawings: rush_dom::NodeMap::default(),
             vars: Arc::default(),
             anchors: rush_dom::NodeMap::default(),
             parts: rush_dom::NodeMap::default(),
+            entered: rush_dom::NodeSet::default(),
+            generated: rush_dom::NodeMap::default(),
             boxless: rush_dom::NodeSet::default(),
             layers: Vec::new(),
             colors: Vec::new(),
@@ -1085,21 +1153,18 @@ impl Live {
         })
     }
 
-    /// O retângulo de `n` que tem o ponto `(x, y)` (na página ou, se a caixa
-    /// é fixa, na janela), ou a caixa toda. Um texto quebrado em linhas tem
-    /// um retângulo por linha, e o canto entre elas não é dele.
-    pub fn part_at(&self, n: NodeId, (x, y): (f32, f32)) -> Option<Anchor> {
-        let a = self.anchor(n)?;
-        match self.parts.get(&n) {
-            Some(ps) => {
-                let [dx, dy] = self.stuck.shift(n, a.fixed);
-                let rect = *ps.iter().find(|r| r.contains(x - dx, y - dy))?;
-                Some(Anchor {
-                    rect: rect.translate(dx, dy),
-                    ..a
-                })
-            }
-            None => Some(a),
+    /// As caixas onde a pessoa as vê em `now`, para achar o que está sob o
+    /// ponteiro: um menu que deslizou por `transform` recebe o clique onde
+    /// ele parou, e não onde o layout o pôs.
+    pub fn seen<'a>(&'a self, doc: &'a Document, now: f64) -> Seen<'a> {
+        Seen {
+            live: self,
+            doc,
+            moves: {
+                let mut moves = self.moves(now);
+                moves.retain(|_, t| *t != Affine::IDENTITY);
+                moves
+            },
         }
     }
 
@@ -1125,6 +1190,54 @@ impl Live {
         }
     }
 
+    /// Quem tem camada própria e a transformação dela em `now`, que as
+    /// caixas de [`Live::anchors`] não contam. O que está fora da tela vale
+    /// igual, mesmo sem ter sido pintado.
+    pub fn moves(&self, now: f64) -> rush_dom::NodeMap<Affine> {
+        let mut out: rush_dom::NodeMap<Affine> = Default::default();
+        for s in &self.layers {
+            let Some(DisplayItem::PushLayer(l)) = list_of(&self.tree, s.fixed).get(s.index) else {
+                continue;
+            };
+            if part::split(s.node).is_some() {
+                continue;
+            }
+            let base = self.base.get(s.node).is_some_and(|b| b.has_transform());
+            if !base && !self.state.contains_key(&s.node) {
+                continue;
+            }
+            // Só a opacidade anima: não sai do lugar.
+            let turns = base || self.track_props(s.node).any(turns);
+            let t = turns
+                .then(|| self.own_transform(s.node, &l.bounds, now))
+                .flatten();
+            out.insert(s.node, t.unwrap_or(Affine::IDENTITY));
+        }
+        // Sem nada pintado, mas com caixa: o script mede e acha pelo ponto.
+        for &n in self.blank_layers.iter() {
+            let Some(a) = self.anchors.get(&n) else {
+                continue;
+            };
+            if let Some(t) = self.own_transform(n, &a.rect, now) {
+                out.insert(n, t);
+            }
+        }
+        out
+    }
+
+    /// A transformação de `n` com o que as animações mostram em `now`, sem
+    /// o deslocamento do `position: sticky` (ver [`Live::stuck`]).
+    fn own_transform(&self, n: NodeId, bounds: &Rect, now: f64) -> Option<Affine> {
+        let shown = self.shown(n, now)?;
+        shown.has_transform().then(|| {
+            let a = self.laid(n).map_or(*bounds, |a| a.rect);
+            let m = shown.transform_matrix(a.w, a.h);
+            Affine::translate(a.x, a.y)
+                .then(&m)
+                .then(&Affine::translate(-a.x, -a.y))
+        })
+    }
+
     /// Todas as caixas registradas no último layout, no lugar delas no fluxo.
     pub fn anchors(&self) -> &rush_dom::NodeMap<Anchor> {
         &self.anchors
@@ -1140,19 +1253,18 @@ impl Live {
         now: f64,
     ) -> Option<Update> {
         let mut set: Vec<NodeId> = match point {
-            None => Vec::new(),
-            Some((doc, view)) => self
-                .sensitive
-                .iter()
-                .copied()
-                .filter(|n| {
-                    self.anchor(*n).is_some_and(|a| {
+            Some((doc, view)) if !self.sensitive.is_empty() => {
+                let seen = self.seen(&page.doc, now);
+                let under = |n: &NodeId| {
+                    self.anchors.get(n).is_some_and(|a| {
                         let at = if a.fixed { view } else { doc };
-                        self.part_at(*n, at)
+                        seen.part_at(*n, at)
                             .is_some_and(|a| a.rect.contains(at.0, at.1))
                     })
-                })
-                .collect(),
+                };
+                self.sensitive.iter().copied().filter(under).collect()
+            }
+            _ => Vec::new(),
         };
         set.sort_unstable();
         if set == self.hover {
@@ -1198,7 +1310,7 @@ impl Live {
         let c = ctx(self.width, self.height);
         let (doc, sheets) = (&page.doc, &page.sheets);
         // Elementos que mudaram, com o estilo antigo (em ordem de documento).
-        let changed: Vec<(NodeId, Arc<ComputedStyle>)> = match what {
+        let mut changed: Vec<(NodeId, Arc<ComputedStyle>)> = match what {
             Restyle::Full => {
                 let (new, memo) = with_animated(&self.vars, || {
                     anim::compute_styles_hover_memo(doc, sheets, &c, &self.hover)
@@ -1239,7 +1351,20 @@ impl Live {
         self.stats.style_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats.style_total_ms += self.stats.style_ms as f64;
         self.stats.restyles += 1;
-        let mut relayout = force_layout || self.stale;
+        self.start_transitions(&changed, now);
+        // Quem a página adiantou: o que está na tela é o estilo de antes.
+        let mut ahead = std::mem::take(&mut self.ahead);
+        let known = ahead.len();
+        ahead.retain(|n, _| part::split(*n).is_none());
+        let generated = ahead.len() != known;
+        for (n, old) in &mut changed {
+            if let Some(first) = ahead.remove(n) {
+                *old = first;
+            }
+        }
+        changed.extend(ahead);
+        // Os itens de um pseudo-elemento só o layout separa.
+        let mut relayout = force_layout || self.stale || generated;
         let mut dirty: Vec<NodeId> = Vec::new();
         for (n, old) in &changed {
             let n = *n;
@@ -1257,15 +1382,6 @@ impl Live {
             }
             if !relayout && doc.in_shadow_tree(n) {
                 relayout = true;
-            }
-            if old.transition.is_some() || cur.transition.is_some() {
-                let bx = self.box_size(n);
-                let st = self.state.entry(n).or_default();
-                let snapshot = st.clone();
-                let current = |p: Prop| {
-                    current_value(&snapshot, old, p, now, bx).unwrap_or_else(|| anim::read(p, old))
-                };
-                anim::update_transitions(&mut st.trans, old, cur, now, &current, bx);
             }
             let was_hot = self.hot.get(&n).is_some_and(|h| h & HOT_LAYER != 0);
             mark_hot(&mut self.hot, page, n, old, cur);
@@ -1309,6 +1425,13 @@ impl Live {
         if !relayout {
             relayout = started.iter().any(|n| !self.prepared_for_tracks(*n));
         }
+        // O mesmo nos pseudo-elementos de quem mudou.
+        if !relayout && self.state.keys().any(|n| part::split(*n).is_some()) {
+            let mut parts = changed
+                .iter()
+                .flat_map(|(n, _)| part::ALL.map(|w| part::of(*n, w)));
+            relayout = parts.any(|n| self.state.contains_key(&n) && !self.prepared_for_tracks(n));
+        }
         // Transição nova numa propriedade de camada sem camada preparada.
         if !relayout {
             relayout = dirty.iter().any(|n| !self.prepared_for_tracks(*n));
@@ -1317,7 +1440,7 @@ impl Live {
                     let props: Vec<Prop> = self
                         .state
                         .get(n)
-                        .map(|s| s.trans.iter().map(|t| t.prop).collect())
+                        .map(|s| s.tracks.trans.iter().map(|t| t.prop).collect())
                         .unwrap_or_default();
                     eprintln!(
                         "[live] layout por transição sem preparo em <{}>: {props:?}",
@@ -1477,28 +1600,41 @@ impl Live {
 
     /// As faixas ativas de `n` têm onde ser aplicadas sem layout?
     fn prepared_for_tracks(&self, n: NodeId) -> bool {
-        let Some(st) = self.state.get(&n) else {
-            return true;
-        };
-        let style = self.base.get(n);
-        let mut props: Vec<Prop> = st.trans.iter().map(|t| t.prop).collect();
-        if let Some(a) = style.and_then(|s| s.animation.as_ref()) {
-            for (_, _, set) in a.specs() {
-                props.extend(set.props.iter().map(|p| p.prop));
-            }
+        self.track_props(n)
+            .all(|p| p.is_patchable() && self.prepared(n, p))
+    }
+
+    /// `p` de `n` tem onde ser remendada na lista de pintura?
+    fn prepared(&self, n: NodeId, p: Prop) -> bool {
+        if matches!(p, Prop::Var(_)) {
+            // Entra pela cascata (`tick_vars`).
+            true
+        } else if p.is_layer() {
+            self.layer_nodes.contains(&n) || self.blank_layers.contains(&n)
+        } else {
+            self.color_nodes.contains(&(n, p))
         }
-        props.iter().all(|&p| {
-            if matches!(p, Prop::Var(_)) {
-                // Entra pela cascata (`tick_vars`).
-                true
-            } else if p.is_layer() {
-                self.layer_nodes.contains(&n) || self.blank_layers.contains(&n)
-            } else if p.is_patchable() {
-                self.color_nodes.contains(&(n, p))
-            } else {
-                false
-            }
-        })
+    }
+
+    /// O `<svg>` de `n`, se ele é redesenhado sem layout.
+    fn drawing_of(&self, n: NodeId) -> Option<NodeId> {
+        let mut all = self.drawings.iter();
+        all.find(|(_, l)| l.contains(&n)).map(|(r, _)| *r)
+    }
+
+    /// As propriedades com alguma animação ou transição em `n`.
+    fn track_props(&self, n: NodeId) -> impl Iterator<Item = Prop> + '_ {
+        self.state
+            .get(&n)
+            .into_iter()
+            .flat_map(|s| s.tracks.props())
+    }
+
+    /// Os valores de `n` em `now` que só o layout aplica.
+    fn layout_values(&self, n: NodeId, now: f64) -> Vec<(Prop, AnimValue)> {
+        let mut vals = self.sampled(n, now);
+        vals.retain(|(p, _)| !p.is_patchable());
+        vals
     }
 
     /// Começa, mantém ou encerra as animações conforme `animation-name`.
@@ -1513,122 +1649,216 @@ impl Live {
             if let Some(c) = connected.get_mut(n.index()) {
                 *c = true;
             }
-            let specs = self
-                .base
-                .get(n)
-                .filter(|s| s.display != rush_style::Display::None)
-                .and_then(|s| s.animation.as_ref())
-                .map(|a| a.specs())
-                .unwrap_or_default();
-            if specs.is_empty() {
-                if let Some(st) = self.state.get_mut(&n) {
-                    st.anims.clear();
-                }
+            let Some(style) = self.base.get(n) else {
+                continue;
+            };
+            // Quase todos: nada que anime, nem antes nem agora. Esta volta
+            // passa pelo documento inteiro a cada mudança de estilo.
+            let entering = |s: &ComputedStyle| s.ext.as_ref().is_some_and(|e| e.starting.is_some());
+            if style.animation.is_none()
+                && style.pseudo.is_none()
+                && !entering(style)
+                && (self.state.is_empty() || !self.state.contains_key(&n))
+            {
                 continue;
             }
-            let st = self.state.entry(n).or_default();
-            let mut next = Vec::with_capacity(specs.len());
-            for (index, spec, _) in &specs {
-                let old = st
-                    .anims
-                    .iter()
-                    .position(|r| r.index == *index && r.name == spec.name)
-                    .map(|i| st.anims.remove(i));
-                let mut r = old.unwrap_or_else(|| {
-                    started.push(n);
-                    Running {
-                        id: anim::next_id(),
-                        cancelled: false,
-                        scripted: false,
-                        index: *index,
-                        name: spec.name.clone(),
-                        start: now,
-                        paused_at: None,
+            for (n, style) in std::iter::once((n, style)).chain(part::list(n, style)) {
+                if style.animation.is_none() && style.ext().starting.is_none() {
+                    if let Some(st) = self.state.get_mut(&n) {
+                        st.tracks.anims.clear();
                     }
-                });
-                match (spec.paused, r.paused_at) {
-                    _ if r.scripted => {}
-                    (true, None) => r.paused_at = Some(now),
-                    (false, Some(p)) => {
-                        r.start += now - p;
-                        r.paused_at = None;
-                    }
-                    _ => {}
+                    continue;
                 }
-                next.push(r);
+                if self.concealed(page, n, now) {
+                    self.entered.remove(&n);
+                    if let Some(st) = self.state.get_mut(&n) {
+                        st.tracks.anims.clear();
+                    }
+                    continue;
+                }
+                if style.ext().starting.is_some() && self.entered.insert(n) {
+                    let bx = self.box_size(n);
+                    let st = self.state.entry(n).or_default();
+                    if st.tracks.enter(style, now, Clock::at(now), bx) {
+                        started.push(n);
+                    }
+                }
+                if style.animation.is_none() {
+                    if let Some(st) = self.state.get_mut(&n) {
+                        st.tracks.anims.clear();
+                    }
+                    continue;
+                }
+                let st = self.state.entry(n).or_default();
+                if st.tracks.sync_css(style, now, Clock::at(now)) {
+                    started.push(n);
+                }
             }
-            st.anims = next;
         }
-        let alive = |n: &NodeId| connected.get(n.index()).copied().unwrap_or(false);
+        let base = &self.base;
+        let alive = |n: &NodeId| match part::split(*n) {
+            Some((host, _)) => connected.get(host.index()) == Some(&true) && base.get(*n).is_some(),
+            None => connected.get(n.index()).copied().unwrap_or(false),
+        };
         self.state
-            .retain(|n, s| alive(n) && (!s.anims.is_empty() || !s.trans.is_empty()));
+            .retain(|n, s| alive(n) && (s.dirty || !s.tracks.is_empty()));
+        self.version += 1;
+        self.entered.retain(alive);
         self.hot.retain(|n, _| alive(n));
         self.promoted.retain(|n| alive(n));
-        started.dedup();
         started
+    }
+
+    /// A caixa de `n`, elemento ou pseudo-elemento, no lugar dela no fluxo.
+    fn laid(&self, n: NodeId) -> Option<&Anchor> {
+        self.anchors.get(&n).or_else(|| self.generated.get(&n))
+    }
+
+    /// `n`, ou alguém em volta, está com `display: none` e sem a transição
+    /// que ainda o mostraria? (Quem tem essa transição guarda o estilo dos
+    /// filhos: [`ComputedStyle::skips_children`].)
+    fn concealed(&self, page: &Page, n: NodeId, now: f64) -> bool {
+        let mut cur = Some(part::owner(n));
+        while let Some(p) = cur {
+            let none = |s: &ComputedStyle| s.display == rush_style::Display::None;
+            if self.base.get(p).is_some_and(none)
+                && !self.state.get(&p).is_some_and(|s| s.tracks.leaving(now))
+            {
+                return true;
+            }
+            cur = page.doc.flat_parent(p);
+        }
+        false
+    }
+
+    /// Quem já entrou em cena, para a cópia da página.
+    pub fn entered(&self) -> &rush_dom::NodeSet {
+        &self.entered
     }
 
     /// Largura e altura da border box (para porcentagens em transformações).
     fn box_size(&self, n: NodeId) -> (f32, f32) {
-        self.anchors
-            .get(&n)
-            .map_or((0.0, 0.0), |a| (a.rect.w, a.rect.h))
+        self.laid(n).map_or((0.0, 0.0), |a| (a.rect.w, a.rect.h))
     }
 
-    /// O que as animações e transições mostram em `now`, para o
-    /// `getComputedStyle` da página.
-    pub fn animated(&self, now: f64) -> rush_dom::NodeMap<rush_style::anim::Shown> {
-        let mut out = rush_dom::NodeMap::default();
-        for &n in self.state.keys() {
-            let vals = self.sampled(n, now);
-            let Some(base) = self.base.get(n).filter(|_| !vals.is_empty()) else {
+    /// Todas as faixas em curso, para a cópia da página.
+    pub fn tracks(&self) -> rush_dom::NodeMap<Tracks> {
+        let all = self.state.iter().filter(|(_, s)| !s.tracks.is_empty());
+        all.map(|(&n, s)| (n, s.tracks.clone())).collect()
+    }
+
+    /// Mudou desde a última vez? As faixas também terão mudado.
+    pub fn tracks_version(&self) -> (u64, u64) {
+        (self.serial, self.version)
+    }
+
+    /// Este motor substitui outro, que tinha as faixas `old`: elas seguem de
+    /// onde estavam (as do script só existem nele).
+    /// `entered`: quem já tinha entrado em cena.
+    pub fn resume_tracks(&mut self, old: &rush_dom::NodeMap<Tracks>, entered: &rush_dom::NodeSet) {
+        for &n in entered {
+            if let Some(st) = self.state.get_mut(&n) {
+                st.tracks.trans.clear();
+            }
+            self.entered.insert(n);
+        }
+        for (&n, t) in old {
+            if self.base.get(n).is_none() {
+                continue;
+            }
+            let st = self.state.entry(n).or_default();
+            st.tracks.resume(t);
+            st.dirty = true;
+            self.version += 1;
+        }
+    }
+
+    /// Alguma camada anda sem layout em `now`? (O `IntersectionObserver` tem
+    /// o que olhar.)
+    pub fn drifting(&self, now: f64) -> bool {
+        self.state.values().any(|s| {
+            let on = |(a, b): (f64, f64)| a <= now && now <= b + 100.0;
+            s.tracks.props().any(turns) && s.tracks.window().is_some_and(on)
+        })
+    }
+
+    /// Quem mudou de estilo desde a última chamada, entre os que têm
+    /// transições ou animações, com o estilo que ficou.
+    pub fn take_restyled(&mut self) -> Vec<(NodeId, Arc<ComputedStyle>)> {
+        std::mem::take(&mut self.restyled)
+    }
+
+    /// Fica com as faixas em que a página mexeu. O que ela começou conta a
+    /// partir de `now`.
+    pub fn adopt(&mut self, touched: Vec<Touched>, now: f64) {
+        for t in touched {
+            if let (Some((old, new)), Some(cur)) = (&t.seen, self.base.shared(t.node)) {
+                let mut next = (*cur).clone();
+                tracks::carry(&mut next, new, old, new);
+                next.transition = new.transition.clone();
+                if next != *cur {
+                    self.ahead.entry(t.node).or_insert(cur);
+                    if let Some(s) = self.base.get_mut(t.node) {
+                        *s = next;
+                    }
+                }
+            }
+            if t.entered {
+                self.entered.insert(t.node);
+            }
+            let st = self.state.entry(t.node).or_default();
+            st.tracks = t.tracks;
+            st.tracks.begin(now);
+            st.dirty = true;
+            self.version += 1;
+        }
+    }
+
+    /// As transições de quem mudou de estilo, e dos pseudo-elementos dele.
+    fn start_transitions(&mut self, changed: &[(NodeId, Arc<ComputedStyle>)], now: f64) {
+        for (n, old) in changed {
+            let Some(cur) = self.base.shared(*n) else {
                 continue;
             };
-            let shown = anim::Shown {
-                animation: base.animation.clone(),
-                values: vals
-                    .into_iter()
-                    .map(|(p, v)| (p, anim::read(p, base), v))
-                    .collect(),
-            };
-            out.insert(n, shown);
-        }
-        out
-    }
-
-    /// Valores animados de `n` em `now` (animações, depois transições).
-    fn sampled(&self, n: NodeId, now: f64) -> Vec<(Prop, AnimValue)> {
-        let Some(st) = self.state.get(&n) else {
-            return Vec::new();
-        };
-        let bx = self.box_size(n);
-        let mut out = Vec::new();
-        if let Some(a) = self.base.get(n).and_then(|s| s.animation.as_ref()) {
-            let specs = a.specs();
-            for r in st.anims.iter().filter(|r| !r.cancelled) {
-                let Some((_, spec, set)) = specs
-                    .iter()
-                    .find(|(i, s, _)| *i == r.index && s.name == r.name)
-                else {
-                    continue;
-                };
-                let t = r.paused_at.unwrap_or(now) - r.start;
-                if let Some(p) = spec.progress(t as f32) {
-                    set.sample(p, &spec.timing, bx, &mut out);
+            self.start_transition(*n, old, &cur, now);
+            for (n, new) in part::list(*n, &cur) {
+                let which = part::split(n).map_or(0, |p| p.1);
+                let old = old.pseudo.as_deref().and_then(|p| p.part(which));
+                if let Some(old) = old.filter(|o| *o != new) {
+                    self.start_transition(n, old, new, now);
                 }
             }
         }
-        for t in &st.trans {
-            // Uma animação na mesma propriedade ganha da transição... exceto
-            // que, pela cascata, transições ficam por cima: vale a ordem.
-            out.retain(|(p, _)| *p != t.prop);
-            out.push((t.prop, t.sample(now, bx)));
-        }
-        out
     }
 
-    /// Estilo exibido agora: base + valores animados.
-    fn shown(&self, n: NodeId, now: f64) -> Option<Arc<ComputedStyle>> {
+    fn start_transition(&mut self, n: NodeId, old: &ComputedStyle, cur: &ComputedStyle, now: f64) {
+        let old_or_new = |f: fn(&ComputedStyle) -> bool| f(old) || f(cur);
+        let leaving = |s: &NodeState| s.tracks.leaving(now);
+        if old.display == rush_style::Display::None && !self.state.get(&n).is_some_and(leaving) {
+            self.entered.remove(&n);
+        }
+        if old_or_new(|s| s.transition.is_some()) {
+            let bx = self.box_size(n);
+            let st = self.state.entry(n).or_default();
+            st.tracks.transitions(old, cur, now, Clock::at(now), bx);
+        } else if !old_or_new(|s| s.animation.is_some()) {
+            return;
+        }
+        self.restyled.push((n, Arc::new(cur.clone())));
+    }
+
+    /// Valores animados de `n` em `now`.
+    fn sampled(&self, n: NodeId, now: f64) -> Vec<(Prop, AnimValue)> {
+        match (self.state.get(&n), self.base.get(n)) {
+            (Some(st), Some(base)) if !st.tracks.is_empty() => {
+                st.tracks.sampled(base, now, self.box_size(n))
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Estilo exibido em `now`: base + valores animados.
+    pub fn shown(&self, n: NodeId, now: f64) -> Option<Arc<ComputedStyle>> {
         let mut s = self.base.shared(n)?;
         for (p, v) in self.sampled(n, now) {
             anim::write(p, Arc::make_mut(&mut s), &v);
@@ -1638,55 +1868,54 @@ impl Live {
 
     /// Intervalo em que as faixas de `n` mudam de valor: (início, fim).
     fn change_window(&self, n: NodeId) -> Option<(f64, f64)> {
-        let st = self.state.get(&n)?;
-        let mut win: Option<(f64, f64)> = None;
-        let mut add = |a: f64, b: f64| {
-            win = Some(win.map_or((a, b), |(x, y)| (x.min(a), y.max(b))));
-        };
-        if let Some(a) = self.base.get(n).and_then(|s| s.animation.as_ref()) {
-            let specs = a.specs();
-            for r in &st.anims {
-                if r.paused_at.is_some() || r.cancelled {
-                    continue;
-                }
-                let Some((_, spec, set)) = specs
-                    .iter()
-                    .find(|(i, s, _)| *i == r.index && s.name == r.name)
-                else {
-                    continue;
-                };
-                // Animações só de propriedades que não sabemos animar não
-                // pedem quadros (os eventos delas saem do mesmo jeito).
-                if set.props.is_empty() {
-                    continue;
-                }
-                let begin = r.start + spec.delay.max(0.0) as f64;
-                let end = spec
-                    .end_time()
-                    .map_or(f64::INFINITY, |e| r.start + e.max(0.0) as f64);
-                add(begin, end.max(begin));
-            }
-        }
-        for t in st.trans.iter().filter(|t| t.paused_at.is_none()) {
-            add(t.start + t.delay.max(0.0) as f64, t.end_time());
-        }
-        win
+        self.state.get(&n)?.tracks.window()
     }
 
-    /// As faixas de `n` pedem layout a cada quadro (caminho lento)?
-    fn slow(&self, n: NodeId) -> bool {
+    /// Mostrar os valores de `n` em `now` pede um layout (caminho lento)?
+    /// Uma propriedade de layout que não mudou desde o último não pede: a
+    /// `visibility` de um menu troca uma vez só, e o resto do tempo a
+    /// opacidade dele é remendada.
+    fn slow(&self, n: NodeId, now: f64) -> bool {
         let Some(st) = self.state.get(&n) else {
             return false;
         };
-        if st.trans.iter().any(|t| !t.prop.is_patchable()) {
-            return true;
+        if self.drawing_of(n).is_some() {
+            return false;
         }
-        !self.prepared_for_tracks(n)
+        self.unready(n) && self.changing(n, now)
+            || self.track_props(n).any(|p| !p.is_patchable())
+                && self.layout_values(n, now) != st.laid
+    }
+
+    /// Alguma faixa de `n` que daria para remendar ficou sem preparo?
+    fn unready(&self, n: NodeId) -> bool {
+        self.track_props(n)
+            .any(|p| p.is_patchable() && !self.prepared(n, p))
+    }
+
+    /// Os valores de `n` mudaram desde a última vez que foram aplicados?
+    fn changing(&self, n: NodeId, now: f64) -> bool {
+        let Some(st) = self.state.get(&n) else {
+            return false;
+        };
+        st.dirty
+            || self
+                .change_window(n)
+                .is_some_and(|(a, b)| a <= now && b > st.patched)
+    }
+
+    /// Fora da tela uma animação não custa layouts, mas o valor final dela
+    /// vale para o resto da página.
+    fn settled(&self, n: NodeId, now: f64) -> bool {
+        self.change_window(n).map_or(true, |(_, b)| b <= now)
     }
 
     /// Área do elemento na tela da última vez (para não animar fora dela).
     fn extent(&self, n: NodeId) -> Option<(Rect, bool)> {
-        let mut r: Option<(Rect, bool)> = self.anchor(n).map(|a| (a.rect, a.fixed));
+        let mut r: Option<(Rect, bool)> = self.laid(n).map(|a| {
+            let [dx, dy] = self.stuck.shift(part::owner(n), a.fixed);
+            (a.rect.translate(dx, dy), a.fixed)
+        });
         for s in self.layers.iter().filter(|s| s.node == n) {
             r = Some(match r {
                 Some((x, f)) => (x.union(&s.last), f),
@@ -1759,28 +1988,21 @@ impl Live {
         }
         let nodes: Vec<NodeId> = self.state.keys().copied().collect();
         // Caminho lento: alguma faixa visível que só o layout aplica.
-        let slow = nodes.iter().any(|&n| {
-            self.slow(n)
-                && self.visible(n, view)
-                && self.change_window(n).is_some_and(|(a, b)| {
-                    a <= now && b > self.state.get(&n).map_or(0.0, |s| s.patched)
-                })
-        });
+        let needs =
+            |n: NodeId| self.slow(n, now) && (self.visible(n, view) || self.settled(n, now));
+        let slow = nodes.iter().any(|&n| needs(n));
         if slow && now >= self.slow_at {
             if damage_debug() {
-                for &n in nodes
-                    .iter()
-                    .filter(|&&n| self.slow(n) && self.visible(n, view))
-                {
+                for &n in nodes.iter().filter(|&&n| needs(n)) {
                     let class = page
                         .doc
-                        .element(n)
+                        .element(part::owner(n))
                         .and_then(|e| e.attr("class"))
                         .unwrap_or("");
                     let props: Vec<Prop> = self.sampled(n, now).iter().map(|v| v.0).collect();
                     eprintln!(
                         "[live] layout: animação lenta em <{} class=\"{}\"> {props:?}",
-                        page.doc.tag(n).unwrap_or("?"),
+                        page.doc.tag(part::owner(n)).unwrap_or("?"),
                         &class[..class.len().min(80)]
                     );
                 }
@@ -1799,15 +2021,22 @@ impl Live {
         let t_anim = std::time::Instant::now();
         let mut patched = 0;
         for n in nodes {
-            let Some((a, b)) = self.change_window(n) else {
+            if !self.changing(n, now) || self.unready(n) || self.drawing_of(n).is_some() {
                 continue;
-            };
-            let last = self.state.get(&n).map_or(0.0, |s| s.patched);
-            if a > now || b <= last || self.slow(n) || !self.visible(n, view) {
+            }
+            if !self.visible(n, view) {
                 continue;
             }
             patched += 1;
             up.merge(self.patch_node(&page.doc, n, m, now));
+        }
+        let drawings: Vec<NodeId> = self.drawings.keys().copied().collect();
+        for svg in drawings {
+            if self.drawings[&svg].iter().any(|&n| self.changing(n, now)) && self.visible(svg, view)
+            {
+                patched += 1;
+                self.redraw(&page.doc, svg, m, now, &mut up);
+            }
         }
         let t_sticky = std::time::Instant::now();
         if view != self.last_view || !self.tree.sticky.is_empty() {
@@ -1839,8 +2068,16 @@ impl Live {
         view: Rect,
         m: &dyn TextMeasurer,
     ) -> Option<Update> {
+        let own = |p: Prop| matches!(p, Prop::Var(_));
+        let mut found = self.state.iter();
+        if self.vars.is_empty() && !found.any(|(_, s)| s.tracks.props().any(own)) {
+            return None;
+        }
         let mut next = Animated::default();
-        for &n in self.state.keys() {
+        for (&n, st) in &self.state {
+            if !st.tracks.props().any(own) {
+                continue;
+            }
             let old = self.vars.get(&n);
             // Fora da tela, fica no valor em que parou.
             if let Some(old) = old.filter(|_| !self.visible(n, view)) {
@@ -1860,6 +2097,7 @@ impl Live {
             }
         }
         let mut forced = changed(&self.vars, &next);
+        forced.iter_mut().for_each(|n| *n = part::owner(*n));
         forced.retain(|n| page.doc.is_connected(*n));
         self.vars = Arc::new(next);
         (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
@@ -2067,13 +2305,23 @@ impl Live {
 
     /// Remove transições terminadas (o valor final já é o da base).
     fn drop_finished(&mut self, now: f64) {
-        for st in self.state.values_mut() {
+        let inside: rush_dom::NodeSet = self.drawings.values().flatten().copied().collect();
+        for (n, st) in self.state.iter_mut() {
             // Um layout pode já ter mostrado o fim num quadro anterior.
             let shown = st.patched.min(now);
-            st.trans.retain(|t| !t.finished(shown));
+            let laid = &st.laid;
+            let before = st.tracks.trans.len();
+            st.tracks.trans.retain(|t| {
+                // O fim de uma propriedade de layout só saiu se um layout a
+                // usou: os quadros entre um e outro só remendam.
+                let out = t.prop.is_patchable()
+                    || inside.contains(n)
+                    || laid.iter().any(|(p, v)| *p == t.prop && *v == t.to);
+                !(t.finished(shown) && out)
+            });
+            self.version += u64::from(st.tracks.trans.len() != before);
         }
-        self.state
-            .retain(|_, s| !s.anims.is_empty() || !s.trans.is_empty());
+        self.state.retain(|_, s| s.dirty || !s.tracks.is_empty());
     }
 
     /// Quando o próximo quadro é necessário (ms da linha do tempo), ou
@@ -2085,20 +2333,27 @@ impl Live {
         let mut best: Option<f64> = self.snap.map(|w| w.due.unwrap_or(now));
         let mut want = |t: f64| best = Some(best.map_or(t, |b: f64| b.min(t)));
         for (&n, st) in &self.state {
-            let Some((a, b)) = self.change_window(n) else {
-                continue;
+            let (a, b) = match self.change_window(n) {
+                _ if st.dirty => (now, now),
+                Some(w) => w,
+                None => continue,
             };
-            if !self.visible(n, view) {
+            let drawing = self.drawing_of(n);
+            if !self.visible(drawing.unwrap_or(n), view) {
+                // Só o valor final, que muda o resto da página.
+                let boxes = drawing.is_none() && self.track_props(n).any(|p| !p.is_patchable());
+                if boxes && b.is_finite() && (b > now || self.slow(n, now)) {
+                    want(b.max(self.slow_at).max(now));
+                }
                 continue;
             }
             if a > now {
                 want(a);
-            } else if b > st.patched {
-                if self.slow(n) {
-                    want(self.slow_at.max(now));
-                } else {
-                    want(now);
-                }
+            } else if self.slow(n, now) || b > st.patched || b > now {
+                // Só valores de layout: nada muda antes do próximo.
+                let paints = drawing.is_some()
+                    || !self.unready(n) && self.track_props(n).any(Prop::is_patchable);
+                want(if paints { now } else { self.slow_at.max(now) });
             }
         }
         best
@@ -2205,6 +2460,19 @@ impl Live {
         } else {
             rush_dom::NodeSet::default()
         };
+        let mut drawings: rush_dom::NodeMap<Vec<NodeId>> = Default::default();
+        let mut parts = Vec::new();
+        for &n in self.state.keys() {
+            if part::split(n).is_some() {
+                parts.push(n);
+            } else if let Some(svg) = svg_root(doc, n).filter(|_| !self.settled(n, now)) {
+                drawings.entry(svg).or_default().push(n);
+            }
+        }
+        self.drawings = drawings;
+        // Valores animados que os filhos herdam: (propriedade, valor sem
+        // animação, valor mostrado). Um filho com o mesmo valor segue o pai.
+        let mut handed: rush_dom::NodeMap<Vec<(Prop, AnimValue, AnimValue)>> = Default::default();
         let mut requested: Vec<NodeId> = Vec::new();
         let mut wrote: rush_dom::NodeSet = rush_dom::NodeSet::default();
         // Dono da cor do texto de cada elemento (índice + 1, 0 = nenhum): quem
@@ -2219,8 +2487,16 @@ impl Live {
             let Some(base) = self.base.get(n) else {
                 continue;
             };
+            // Quem sai com uma transição de `display` ainda aparece. Um
+            // `<dialog>` ou `popover` fechado já deixou a camada de cima, e
+            // apareceria em outro lugar.
             if base.display == rush_style::Display::None {
-                continue;
+                let left = |s: &NodeState| s.tracks.leaving(now);
+                let popup =
+                    tag == "dialog" || doc.element(n).is_some_and(|e| e.attr("popover").is_some());
+                if popup || !self.state.get(&n).is_some_and(left) {
+                    continue;
+                }
             }
             let heir_of = parent.map_or(0, |p| {
                 let o = color_owner[p.index()];
@@ -2241,7 +2517,35 @@ impl Live {
             }
             let canvas = matches!(tag, "html" | "body");
             let live = self.change_window(n).is_some_and(|(_, b)| b > now);
-            let vals = self.sampled(n, now);
+            let mut vals = self.sampled(n, now);
+            let mut from_parent = Vec::new();
+            if !handed.is_empty() || vals.iter().any(|v| inherits(v.0)) {
+                let list = parent.and_then(|p| handed.get(&p)).into_iter().flatten();
+                from_parent.extend(
+                    list.filter(|(p, b, _)| {
+                        anim::read(*p, base) == *b && !vals.iter().any(|v| v.0 == *p)
+                    })
+                    .cloned(),
+                );
+                let own = vals.iter().filter(|v| inherits(v.0));
+                let own = own.map(|(p, v)| (*p, anim::read(*p, base), v.clone()));
+                let down: Vec<_> = from_parent.iter().cloned().chain(own).collect();
+                if !down.is_empty() {
+                    handed.insert(n, down);
+                }
+            }
+            // Dentro de um SVG não há camadas nem itens: os valores entram
+            // no desenho, e o `<svg>` é marcado para ser redesenhado.
+            if inside_svg && !(vals.is_empty() && from_parent.is_empty()) {
+                if let Some(s) = ls.get_mut(n) {
+                    for (p, _, v) in &from_parent {
+                        anim::write(*p, s, v);
+                    }
+                    vals.drain(..).for_each(|(p, v)| anim::write(p, s, &v));
+                }
+                wrote.insert(n);
+                continue;
+            }
             let mut props: Vec<Prop> = vals.iter().map(|v| v.0).collect();
             if let Some(a) = base.animation.as_ref() {
                 for (_, _, set) in a.specs() {
@@ -2250,9 +2554,10 @@ impl Live {
             }
             let hot = self.hot.get(&n).copied().unwrap_or(0);
             let wants_layer = !canvas
+                && !inside_svg
                 && ((live && props.iter().any(|p| p.is_layer()))
                     || hot & HOT_LAYER != 0
-                    || (hover_layers.contains(&n) && !inside_svg));
+                    || hover_layers.contains(&n));
             // Cores: quem anima cor, quem tem `:hover` e quem transiciona cor.
             let color_trans = base
                 .transition
@@ -2261,6 +2566,7 @@ impl Live {
             let wants_colors = !canvas
                 && ((live && props.iter().any(|p| p.is_color()))
                     || hot & HOT_COLOR != 0
+                    || self.drawings.contains_key(&n)
                     || sensitive.contains(&n)
                     || hover_colors.contains(&n)
                     || color_trans);
@@ -2282,7 +2588,11 @@ impl Live {
                 || color_trans
                 || containers.contains(&n)
                 || base.ext().scroll.snap_align != [Snap::None; 2];
-            let plain = !needs_anchor && !wants_colors && !wants_shadow && vals.is_empty();
+            let plain = !needs_anchor
+                && !wants_colors
+                && !wants_shadow
+                && vals.is_empty()
+                && from_parent.is_empty();
             if plain && heir_of == 0 {
                 continue;
             }
@@ -2299,12 +2609,19 @@ impl Live {
             // Valores que só o layout aplica (ou animações já paradas):
             // entram direto no estilo. A página não tem itens próprios para
             // remendar, só os ladrilhos do fundo.
-            let mut wrote_layout_prop = false;
+            let mut wrote_layout_prop = !from_parent.is_empty();
+            for (p, b, v) in &from_parent {
+                hand_down(s, *p, b, v);
+            }
             for (p, v) in &vals {
                 let patched =
                     p.is_patchable() && (!canvas || moves_bg && *p == Prop::BackgroundPosition);
                 if !live || !patched {
-                    anim::write(*p, s, v);
+                    if inherits(*p) {
+                        hand_down(s, *p, &anim::read(*p, base), v);
+                    } else {
+                        anim::write(*p, s, v);
+                    }
                     wrote_layout_prop = true;
                 }
             }
@@ -2316,16 +2633,9 @@ impl Live {
                 requested.push(n);
             }
             if wants_layer {
-                // Camada própria; opacidade e matriz entram no remendo.
-                s.will_animate = true;
-                s.anim_contains = s.contains_fixed()
-                    || (live && props.iter().any(|p| p.is_layer() && *p != Prop::Opacity));
-                s.anim_stacks = faded_or_moved(s) || base.animation.as_ref().is_some_and(stays);
-                s.opacity = 1.0;
-                s.transform = None;
-                s.translate = [rush_style::Len::Px(0.0); 2];
-                s.scale = [1.0; 2];
-                s.rotate = 0.0;
+                let turns = live && props.iter().any(|p| p.is_layer() && *p != Prop::Opacity);
+                let held = self.state.get(&n).is_some_and(|st| stays(&st.tracks));
+                ready_layer(s, turns, held);
                 self.layer_nodes.insert(n);
             }
             // Fundo que anda (`background-position`, ex. "shimmer"): os
@@ -2339,16 +2649,7 @@ impl Live {
                 s.tag_node = n.0 + 1;
                 s.paint_tag |= rush_style::TAG_BOX;
                 self.color_nodes.insert((n, Prop::BoxShadow));
-                if s.box_shadow.is_none() {
-                    s.box_shadow = Some(Arc::from([rush_gfx::Shadow {
-                        x: 0.0,
-                        y: 0.0,
-                        blur: 0.0,
-                        spread: 0.0,
-                        color: Color::TRANSPARENT,
-                        inset: false,
-                    }]));
-                }
+                ready_shadow(s);
             }
             if wants_colors {
                 let owner = n.0 + 1;
@@ -2369,9 +2670,15 @@ impl Live {
                 }
             }
         }
+        for &n in &parts {
+            if self.ready_part(n, now, &mut ls) {
+                requested.push(n);
+                wrote.insert(part::owner(n));
+            }
+        }
         let mut asks =
             rush_dom::NodeMap::with_capacity_and_hasher(self.asks.len(), Default::default());
-        for &n in &nodes {
+        for &n in nodes.iter().chain(&parts) {
             let Some(s) = ls.get(n) else { continue };
             let flags = s.will_animate as u8
                 | (s.anim_contains as u8) << 1
@@ -2388,6 +2695,7 @@ impl Live {
             .collect();
         other.extend(self.asks.keys().filter(|n| !asks.contains_key(n)));
         other.extend(wrote.iter().chain(&self.wrote));
+        other.iter_mut().for_each(|n| *n = part::owner(*n));
         self.layout_cache.invalidate_nodes(doc, &other);
         self.asks = asks;
         self.wrote = wrote;
@@ -2424,9 +2732,18 @@ impl Live {
         // Caixas pedidas (anchors) saem da lista de links.
         self.anchors.clear();
         self.parts.clear();
+        self.generated.clear();
         let mut links = Vec::with_capacity(tree.links.len());
         for l in std::mem::take(&mut tree.links) {
             match l.node {
+                Some(n) if part::split(n).is_some() => {
+                    let fixed = is_fixed(page, &self.base, n);
+                    let a = self.generated.entry(n).or_insert(Anchor {
+                        rect: l.rect,
+                        fixed,
+                    });
+                    a.rect = a.rect.union(&l.rect);
+                }
                 Some(n) => match self.anchors.get_mut(&n) {
                     // Elemento inline: um retângulo por fragmento de linha.
                     Some(a) => {
@@ -2454,7 +2771,7 @@ impl Live {
         tree.links = links;
         self.boxless = requested
             .into_iter()
-            .filter(|n| !self.anchors.contains_key(n))
+            .filter(|n| self.laid(*n).is_none())
             .collect();
 
         // Acha as camadas (pelo dono) e os itens marcados na display list.
@@ -2566,8 +2883,14 @@ impl Live {
             self.patch_node(doc, n, m, now);
         }
         // Quem não tem camada nem marca teve os valores postos pelo layout.
-        for st in self.state.values_mut() {
-            st.patched = now;
+        let nodes: Vec<NodeId> = self.state.keys().copied().collect();
+        for n in nodes {
+            let laid = self.layout_values(n, now);
+            if let Some(st) = self.state.get_mut(&n) {
+                st.patched = now;
+                st.dirty = false;
+                st.laid = laid;
+            }
         }
         let cost = t0.elapsed().as_secs_f32() * 1000.0;
         if damage_debug() {
@@ -2589,7 +2912,123 @@ impl Live {
         self.slow_at = now + (2.0 * cost as f64).max(16.0);
     }
 
+    /// Prepara em `ls` o pseudo-elemento `n`, que anima: camada e marcas para
+    /// remendar o que der, e o resto direto no estilo.
+    fn ready_part(&mut self, n: NodeId, now: f64, ls: &mut Styles) -> bool {
+        let Some(base) = self.base.get(n) else {
+            return false;
+        };
+        let live = self.change_window(n).is_some_and(|(_, b)| b > now);
+        let vals = self.sampled(n, now);
+        let mut props: Vec<Prop> = vals.iter().map(|v| v.0).collect();
+        for (_, _, set) in base.animation.iter().flat_map(|a| a.specs()) {
+            props.extend(set.props.iter().map(|p| p.prop));
+        }
+        let held = self.state.get(&n).is_some_and(|st| stays(&st.tracks));
+        let Some(s) = ls.get_mut(n) else {
+            return false;
+        };
+        for (p, v) in &vals {
+            if !live || !p.is_patchable() {
+                anim::write(*p, s, v);
+            }
+        }
+        s.anchor = true;
+        if !live {
+            return true;
+        }
+        if props.iter().any(|p| p.is_layer()) {
+            let turns = props.iter().any(|p| p.is_layer() && *p != Prop::Opacity);
+            ready_layer(s, turns, held);
+            self.layer_nodes.insert(n);
+        }
+        if props.contains(&Prop::BoxShadow) {
+            s.paint_tag |= rush_style::TAG_BOX;
+            ready_shadow(s);
+            self.color_nodes.insert((n, Prop::BoxShadow));
+        }
+        if props.contains(&Prop::BackgroundPosition) {
+            s.paint_tag |= rush_style::TAG_BG;
+            self.color_nodes.insert((n, Prop::BackgroundPosition));
+        }
+        if props.iter().any(|p| p.is_color()) {
+            s.paint_tag |= rush_style::TAG_BOX | rush_style::TAG_TEXT;
+            for p in [Prop::Color, Prop::BackgroundColor, Prop::BorderColor] {
+                self.color_nodes.insert((n, p));
+            }
+        }
+        if s.paint_tag != 0 {
+            s.tag_node = n.0 + 1;
+        }
+        true
+    }
+
     // ----------------------------------------------------------- remendos
+
+    /// Os estilos com os valores de `now` em quem anima dentro de `svg`.
+    fn drawing_styles(&self, svg: NodeId, now: f64) -> Styles {
+        let mut out = self.base.clone();
+        for &n in self.drawings.get(&svg).into_iter().flatten() {
+            if let (Some(s), Some(v)) = (out.get_mut(n), self.shown(n, now)) {
+                *s = (*v).clone();
+            }
+        }
+        out
+    }
+
+    /// Desenha de novo o `<svg>` com algo animado dentro.
+    fn redraw(
+        &mut self,
+        doc: &Document,
+        svg: NodeId,
+        m: &dyn TextMeasurer,
+        now: f64,
+        up: &mut Update,
+    ) {
+        for n in self.drawings.get(&svg).cloned().unwrap_or_default() {
+            if let Some(st) = self.state.get_mut(&n) {
+                st.patched = now;
+                st.dirty = false;
+            }
+        }
+        let styles = self.drawing_styles(svg, now);
+        self.stats.patches += 1;
+        let slots: Vec<ColorSlot> = self
+            .colors
+            .iter()
+            .filter(|s| s.svg.is_some_and(|(e, _)| e == svg))
+            .cloned()
+            .collect();
+        for slot in slots {
+            let list = if slot.fixed {
+                &mut self.tree.fixed
+            } else {
+                &mut self.tree.items
+            };
+            let color = slot.svg.map_or(Color::BLACK, |s| s.1);
+            let Some(DisplayItem::Image { image, rect, .. }) = list.get_mut(slot.index) else {
+                continue;
+            };
+            let (w, h) = (image.width, image.height);
+            *image = Arc::new(rush_layout::raster_svg(
+                doc,
+                &styles,
+                svg,
+                w,
+                h,
+                Some((rect.w, rect.h)),
+                color,
+                Some(m),
+            ));
+            let b = map_chain(list, &slot.chain, list[slot.index].bounds());
+            let out = if slot.fixed {
+                &mut up.fixed
+            } else {
+                &mut up.page
+            };
+            out.push(b);
+        }
+    }
 
     /// Aplica os valores de `now` de `n` na display list e devolve as áreas
     /// mudadas.
@@ -2597,13 +3036,13 @@ impl Live {
         let mut up = Update::default();
         if let Some(st) = self.state.get_mut(&n) {
             st.patched = now;
+            st.dirty = false;
         }
         let shown = self.shown(n, now);
         let Some(shown) = shown else {
             return up;
         };
         self.stats.patches += 1;
-        let anchor = self.anchors.get(&n).copied();
         // Ainda vai mudar: a pintura pode guardar o conteúdo da camada.
         // Camadas que o JS anima (framer-motion...) também: o próximo
         // quadro do script não tem hora marcada, mas costuma vir.
@@ -2613,6 +3052,20 @@ impl Live {
         // Camadas.
         for si in layers {
             let slot = self.layers[si].clone();
+            let bounds = match list_of(&self.tree, slot.fixed).get(slot.index) {
+                Some(DisplayItem::PushLayer(l)) => l.bounds,
+                _ => Rect::default(),
+            };
+            let own = self.own_transform(n, &bounds, now);
+            let held = |b: &rush_layout::StickyBox| b.node == n && b.fixed == slot.fixed;
+            let offset = self.sticky_offsets.get(&n).copied();
+            let transform = match offset.filter(|_| self.tree.sticky.iter().any(held)) {
+                Some((x, y)) if x != 0.0 || y != 0.0 => {
+                    let t = Affine::translate(x, y);
+                    Some(own.map_or(t, |m| t.then(&m)))
+                }
+                _ => own,
+            };
             let list = if slot.fixed {
                 &mut self.tree.fixed
             } else {
@@ -2631,29 +3084,6 @@ impl Live {
                     .as_deref()
                     .map(<[_]>::to_vec)
                     .unwrap_or_default();
-                let base_transform = if shown.has_transform() {
-                    let a = anchor.map_or(l.bounds, |a| a.rect);
-                    let m = shown.transform_matrix(a.w, a.h);
-                    Some(
-                        Affine::translate(a.x, a.y)
-                            .then(&m)
-                            .then(&Affine::translate(-a.x, -a.y)),
-                    )
-                } else {
-                    None
-                };
-                let held = |b: &rush_layout::StickyBox| b.node == n && b.fixed == slot.fixed;
-                let offset = self.sticky_offsets.get(&n).copied();
-                let transform = match offset.filter(|_| self.tree.sticky.iter().any(held)) {
-                    Some((sx, sy)) if sx != 0.0 || sy != 0.0 => {
-                        let t = Affine::translate(sx, sy);
-                        Some(match base_transform {
-                            Some(m) => t.then(&m),
-                            None => t,
-                        })
-                    }
-                    _ => base_transform,
-                };
                 // Mudança invisível (menos de meio nível de alfa e de um
                 // terço de px nos cantos): não repinta. Animações lentas
                 // (ex. Ken Burns de 14 s) pintam só quando algo se move.
@@ -2684,10 +3114,11 @@ impl Live {
                 &mut up.page
             };
             if damage_debug() {
-                let class = doc.element(n).and_then(|e| e.attr("class")).unwrap_or("");
+                let el = part::owner(n);
+                let class = doc.element(el).and_then(|e| e.attr("class")).unwrap_or("");
                 eprintln!(
                     "[live] remendo <{} class=\"{}\"> filtros {} {:?}",
-                    doc.tag(n).unwrap_or("?"),
+                    doc.tag(el).unwrap_or("?"),
                     &class[..class.len().min(80)],
                     slot_filters_len(list_of(&self.tree, slot.fixed), slot.index),
                     before.union(&after)
@@ -2705,6 +3136,10 @@ impl Live {
                 Prop::BackgroundColor => fade(shown.background),
                 _ => sides[0],
             };
+            let styled = slot
+                .svg
+                .filter(|(e, _)| self.drawings.contains_key(e))
+                .map(|(e, _)| self.drawing_styles(e, now));
             let list = if slot.fixed {
                 &mut self.tree.fixed
             } else {
@@ -2757,7 +3192,7 @@ impl Live {
                     let zoom = self.base.get(svg).map_or(1.0, |s| s.zoom());
                     *image = Arc::new(rush_layout::raster_svg(
                         doc,
-                        &self.base,
+                        styled.as_ref().unwrap_or(&self.base),
                         svg,
                         image.width,
                         image.height,
@@ -2962,44 +3397,6 @@ fn style_diff(a: &ComputedStyle, b: &ComputedStyle) -> String {
     out.join(" · ")
 }
 
-fn current_value(
-    st: &NodeState,
-    base: &ComputedStyle,
-    p: Prop,
-    now: f64,
-    bx: (f32, f32),
-) -> Option<AnimValue> {
-    if let Some(t) = st.trans.iter().find(|t| t.prop == p) {
-        return Some(t.sample(now, bx));
-    }
-    let a = base.animation.as_ref()?;
-    let specs = a.specs();
-    let mut out = Vec::new();
-    for r in st.anims.iter().filter(|r| !r.cancelled) {
-        let Some((_, spec, set)) = specs
-            .iter()
-            .find(|(i, s, _)| *i == r.index && s.name == r.name)
-        else {
-            continue;
-        };
-        let t = r.paused_at.unwrap_or(now) - r.start;
-        if let Some(pr) = spec.progress(t as f32) {
-            set_sample(set, pr, spec, bx, &mut out);
-        }
-    }
-    out.into_iter().rev().find(|(q, _)| *q == p).map(|(_, v)| v)
-}
-
-fn set_sample(
-    set: &KeyframeSet,
-    p: f32,
-    spec: &anim::AnimationSpec,
-    bx: (f32, f32),
-    out: &mut Vec<(Prop, AnimValue)>,
-) {
-    set.sample(p, &spec.timing, bx, out);
-}
-
 /// Quanto os cantos de `r` andam (px CSS) trocando a transformação `a` por `b`.
 fn moved(a: &Option<Affine>, b: &Option<Affine>, r: &Rect) -> f32 {
     let id = Affine::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
@@ -3019,13 +3416,44 @@ fn moved(a: &Option<Affine>, b: &Option<Affine>, r: &Rect) -> f32 {
     .fold(0.0, f32::max)
 }
 
+/// Camada própria para `s`; opacidade e matriz entram no remendo. `turns`:
+/// algo a move agora; `held`: por tempo indeterminado.
+fn ready_layer(s: &mut ComputedStyle, turns: bool, held: bool) {
+    s.will_animate = true;
+    s.anim_contains = s.contains_fixed() || turns;
+    s.anim_stacks = faded_or_moved(s) || held;
+    s.opacity = 1.0;
+    s.transform = None;
+    s.translate = [rush_style::Len::Px(0.0); 2];
+    s.scale = [1.0; 2];
+    s.rotate = 0.0;
+}
+
+/// Uma sombra para remendar, se `s` não tem.
+fn ready_shadow(s: &mut ComputedStyle) {
+    if s.box_shadow.is_none() {
+        s.box_shadow = Some(Arc::from([rush_gfx::Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: Color::TRANSPARENT,
+            inset: false,
+        }]));
+    }
+}
+
 /// A animação tem opacidade, transformação ou filtro em vigor sem hora para
 /// acabar (as passageiras não valem outro layout só para a volta)?
-fn stays(a: &Arc<anim::Animations>) -> bool {
-    a.specs().iter().any(|(_, spec, set)| {
-        (spec.end_time().is_none() || matches!(spec.fill, FillMode::Forwards | FillMode::Both))
-            && set.props.iter().any(|p| p.prop.is_layer())
-    })
+fn stays(t: &Tracks) -> bool {
+    let held = |s: &AnimationSpec| {
+        s.end().is_infinite() || matches!(s.fill, FillMode::Forwards | FillMode::Both)
+    };
+    let css = t.anims.iter().filter(|r| !r.cancelled && held(&r.spec));
+    let scripts = t.scripts.iter().filter(|s| held(&s.spec));
+    css.flat_map(|r| r.set.props.iter().map(|p| p.prop))
+        .chain(scripts.flat_map(|s| s.props.iter().map(|p| p.0)))
+        .any(Prop::is_layer)
 }
 
 /// Opacidade, transformação ou filtro em vigor: contexto de empilhamento.
@@ -3095,6 +3523,14 @@ fn paint_only_change(old: &ComputedStyle, cur: &ComputedStyle) -> u8 {
         bits |= HOT_SHADOW;
     }
     bits
+}
+
+/// `p` leva a caixa para outro lugar sem layout?
+fn turns(p: Prop) -> bool {
+    matches!(
+        p,
+        Prop::Transform | Prop::Translate | Prop::Scale | Prop::Rotate
+    )
 }
 
 /// A troca de `old` por `cur` pode mudar a caixa de alguém? Cores, sombras
@@ -3181,6 +3617,29 @@ fn inside_svg(page: &Page, n: NodeId) -> bool {
     svg_root(&page.doc, n).is_some()
 }
 
+/// Põe em `s` e nos pseudo-elementos que herdam dele o valor animado de `p`,
+/// que sem a animação vale `base`.
+fn hand_down(s: &mut ComputedStyle, p: Prop, base: &AnimValue, v: &AnimValue) {
+    anim::write(p, s, v);
+    let follows = |q: &Option<ComputedStyle>| q.as_ref().is_some_and(|q| anim::read(p, q) == *base);
+    let Some(ps) = s.pseudo.as_mut() else { return };
+    if !(follows(&ps.before) || follows(&ps.after) || follows(&ps.marker)) {
+        return;
+    }
+    let ps = Arc::make_mut(ps);
+    for q in [&mut ps.before, &mut ps.after, &mut ps.marker] {
+        if let Some(q) = q.as_mut().filter(|q| anim::read(p, q) == *base) {
+            anim::write(p, q, v);
+        }
+    }
+}
+
+/// Os filhos seguem o valor animado de `p` só com um layout? (A cor tem
+/// remendo próprio: `color_heirs`.)
+fn inherits(p: Prop) -> bool {
+    p != Prop::Color && anim::inherits(p)
+}
+
 /// O `<svg>` mais externo que contém `n` (sem contar o próprio `n`).
 fn svg_root(doc: &Document, n: NodeId) -> Option<NodeId> {
     let mut found = None;
@@ -3196,8 +3655,8 @@ fn svg_root(doc: &Document, n: NodeId) -> Option<NodeId> {
 
 /// O elemento fica preso à janela (`fixed` sem ancestral transformado)?
 fn is_fixed(page: &Page, st: &Styles, n: NodeId) -> bool {
-    let mut cur = Some(n);
-    let mut fixed = false;
+    let mut cur = Some(part::owner(n));
+    let mut fixed = cur != Some(n) && st.get(n).is_some_and(|s| s.position == Position::Fixed);
     while let Some(c) = cur {
         if let Some(s) = st.get(c) {
             if fixed && s.contains_fixed() {
@@ -3561,6 +4020,27 @@ mod tests {
     }
 
     #[test]
+    fn the_pointer_finds_what_slid() {
+        let p = page(
+            "<style>body { margin: 0 } #m { width: 100px; height: 20px; overflow: hidden;\
+             animation: s 1s linear both } #a { display: block; height: 20px }\
+             #a:hover { color: red } @keyframes s { to { transform: translateX(200px) } }</style>\
+             <div id=m><a id=a>menu</a></div>",
+        );
+        let a = el(&p, "a");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        l.frame(&p, 0.0, Rect::new(0.0, 0.0, 400.0, 300.0), &Mono);
+        let x = |l: &Live, now| l.seen(&p.doc, now).anchor(a).unwrap().rect.x;
+        assert_eq!(x(&l, 0.0), 0.0);
+        assert!((x(&l, 500.0) - 100.0).abs() < 1e-3, "no meio do caminho");
+        assert_eq!(x(&l, 1500.0), 200.0);
+        // Onde ele estava não há mais nada; o `:hover` é de onde ele parou.
+        let (was, is) = ((50.0, 10.0), (250.0, 10.0));
+        assert!(l.hover_at(&p, Some((was, was)), &Mono, 1500.0).is_none());
+        assert!(l.hover_at(&p, Some((is, is)), &Mono, 1500.0).is_some());
+    }
+
+    #[test]
     fn hover_shows_a_faded_pseudo_element() {
         let p = page(
             "<style>#a{height:50px} #a::after{content:'';display:block;height:9px;
@@ -3610,11 +4090,28 @@ mod tests {
         );
         let all = l.effects();
         let (o, k) = (&all[0], &all[2]);
-        assert_eq!((o.start, o.end()), (10.0, 250.0));
+        assert_eq!((o.clock.start, o.end()), (Some(10.0), 250.0));
+        let touch = |l: &Live, n: NodeId, f: &dyn Fn(&mut Tracks)| {
+            let mut tracks = l.tracks().remove(&n).unwrap();
+            f(&mut tracks);
+            let seen = None;
+            vec![Touched {
+                entered: false,
+                node: n,
+                tracks,
+                seen,
+            }]
+        };
         // Parada, não anda nem pede quadros; solta, segue de onde estava.
-        l.control(t, o.id, Control::Pause, 110.0);
-        l.control(t, all[1].id, Control::Cancel, 110.0);
-        l.control(k.node, k.id, Control::Finish, 110.0);
+        let stop = touch(&l, t, &|x| {
+            x.clock_mut(o.id).unwrap().pause(110.0);
+            x.cancel(all[1].id);
+        });
+        l.adopt(stop, 110.0);
+        let end = touch(&l, k.node, &|x| {
+            x.clock_mut(k.id).unwrap().hold = Some(k.end())
+        });
+        l.adopt(end, 110.0);
         l.frame(&p, 5000.0, view, &Mono);
         let now = l.effects();
         assert_eq!(now[0].time(5000.0), 100.0);
@@ -3624,7 +4121,8 @@ mod tests {
             .find(|e| e.id == k.id)
             .map_or(true, |e| e.time(5000.0) >= e.end()));
         assert_eq!(l.next_frame(5100.0, view), None, "ocioso");
-        l.control(t, o.id, Control::Play, 6000.0);
+        let go = touch(&l, t, &|x| x.clock_mut(o.id).unwrap().resume(6000.0));
+        l.adopt(go, 6000.0);
         assert_eq!(l.effects()[0].time(6050.0), 150.0);
         l.frame(&p, 6300.0, view, &Mono);
         l.frame(&p, 6400.0, view, &Mono);
@@ -4492,7 +4990,7 @@ mod tests {
         p.doc.set_adopted_css(root, Some(css.into()));
         let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
         assert!(l.anchor(b).is_some(), "a caixa de dentro é conhecida");
-        assert!(l.state.get(&b).is_some_and(|s| !s.anims.is_empty()));
+        assert!(l.state.get(&b).is_some_and(|s| !s.tracks.is_empty()));
         let at = Some(((5.0, 5.0), (5.0, 5.0)));
         l.hover_at(&p, at, &Mono, 10.0).expect("hover");
         assert_eq!(l.styles().get(b).unwrap().color, Color::rgb(0, 0xaa, 0));

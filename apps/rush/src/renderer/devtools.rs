@@ -288,7 +288,7 @@ impl Renderer {
                     num(params, "x").unwrap_or(-1.0) as f32,
                     num(params, "y").unwrap_or(-1.0) as f32,
                 );
-                let hit = self.page.as_ref().and_then(|p| element_at(p, x, y));
+                let hit = self.node_at(x, y);
                 self.devtools.selected = hit;
                 self.devtools_highlight(hit);
                 if let (Some(n), Some(p)) = (hit, self.page.as_ref()) {
@@ -510,7 +510,7 @@ impl Renderer {
         if !self.devtools.inspecting {
             return false;
         }
-        let hit = self.page.as_ref().and_then(|p| element_at(p, x, y));
+        let hit = self.node_at(x, y);
         self.devtools_highlight(hit);
         if click {
             self.devtools.inspecting = false;
@@ -704,11 +704,19 @@ pub(super) fn box_model(p: &PageState, n: NodeId) -> Option<BoxModel> {
     })
 }
 
-/// O elemento pintado por cima no ponto (px CSS da janela), como o
-/// `document.elementFromPoint` da página.
-pub(super) fn element_at(p: &PageState, x: f32, y: f32) -> Option<NodeId> {
+impl Renderer {
+    /// O elemento pintado por cima no ponto (px CSS da janela), como o
+    /// `document.elementFromPoint` da página.
+    pub(super) fn node_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        element_at(self.page.as_ref()?, self.now(), x, y)
+    }
+}
+
+/// Ver [`Renderer::node_at`]; `now` diz onde as animações estão.
+pub(super) fn element_at(p: &PageState, now: f64, x: f32, y: f32) -> Option<NodeId> {
     use rush_style::hit::{hits_at, HitBox};
     let live = p.live.as_ref()?;
+    let seen = live.seen(&p.page.doc, now);
     let to_box = |a: &rush_engine::Anchor| HitBox {
         rect: a.rect,
         fixed: a.fixed,
@@ -718,9 +726,9 @@ pub(super) fn element_at(p: &PageState, x: f32, y: f32) -> Option<NodeId> {
         Some(live.styles()),
         &mut live.anchors().iter().filter_map(|(&n, a)| {
             let at = if a.fixed { (x, y) } else { p.on_page((x, y)) };
-            Some((n, to_box(&live.part_at(n, at)?)))
+            Some((n, to_box(&seen.part_at(n, at)?)))
         }),
-        &|n| live.anchor(n).map(|a| to_box(&a)),
+        &|n| seen.anchor(n).map(|a| to_box(&a)),
         (x, y),
         (p.scroll_x, p.scroll_y),
     )
@@ -730,15 +738,20 @@ pub(super) fn element_at(p: &PageState, x: f32, y: f32) -> Option<NodeId> {
 
 /// O que está desenhado no ponto já saiu do documento: a página trocou o
 /// conteúdo e o layout ainda não acompanhou.
-pub(super) fn stale_at(p: &PageState, x: f32, y: f32) -> bool {
+pub(super) fn stale_at(p: &PageState, now: f64, x: f32, y: f32) -> bool {
     let Some(live) = p.live.as_ref() else {
         return false;
     };
     let doc = &p.page.doc;
-    live.anchors().iter().any(|(&n, a)| {
+    let gone = |n: NodeId| n.index() >= doc.len() || !doc.is_connected(n);
+    let mut gone = live.anchors().iter().filter(|(&n, _)| gone(n)).peekable();
+    if gone.peek().is_none() {
+        return false;
+    }
+    let seen = live.seen(doc, now);
+    gone.any(|(&n, a)| {
         let at = if a.fixed { (x, y) } else { p.on_page((x, y)) };
-        live.anchor(n).is_some_and(|a| a.rect.contains(at.0, at.1))
-            && (n.index() >= doc.len() || !doc.is_connected(n))
+        seen.anchor(n).is_some_and(|a| a.rect.contains(at.0, at.1))
     })
 }
 

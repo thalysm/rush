@@ -1548,7 +1548,7 @@ impl<'a> Lay<'a> {
                 });
             }
             if self.wants_box(b.node, b.s) {
-                out.push(LinkArea::of(b.node, rect));
+                out.push(LinkArea::of(self.public(b.node), rect));
             }
         }
         self.links.extend(out.into_iter().rev());
@@ -2159,7 +2159,7 @@ impl<'a> Lay<'a> {
                 push(h.clone(), *t);
             }
             if boxed {
-                self.links.push(LinkArea::of(b.node, rect));
+                self.links.push(LinkArea::of(self.public(b.node), rect));
             }
         }
         let decorated = !s.background.is_transparent()
