@@ -25,6 +25,7 @@ mod anim_text;
 mod anims;
 mod autofill;
 mod autofocus;
+mod backlog;
 mod canvas;
 mod cng;
 mod compose;
@@ -202,6 +203,8 @@ pub struct MemoryReport {
     pub wrappers: usize,
     /// Scripts em cache (texto).
     pub script_cache: usize,
+    /// Pixels dos canvas, na árvore ou não.
+    pub canvas: usize,
     /// Contagens do heap JS: objetos, strings, ambientes, formas.
     pub js_counts: (usize, usize, usize, usize),
 }
@@ -2254,6 +2257,7 @@ impl WebRuntime {
                     _ => 0,
                 })
                 .sum(),
+            canvas: canvas::bytes(s),
             js_counts: {
                 let h = self.rt.heap_stats();
                 (h.objects, h.strings, h.envs, h.shapes)
@@ -2820,18 +2824,27 @@ const DETACHED_GC_NODES: usize = 2000;
 
 /// Coleta os nós destacados quando muitos foram removidos (páginas como o
 /// YouTube trocam milhares de nós por minuto; os objetos deles têm raiz e o
-/// coletor comum nunca os solta). O intervalo mínimo é 5 s ou 20× a última
-/// pausa, para a coleta não pesar mais de ~5% do tempo.
+/// coletor comum nunca os solta) ou quando os canvas soltos pesam. O intervalo
+/// mínimo é 20× a última pausa, para a coleta não pesar mais de ~5% do tempo,
+/// e, para os nós, 5 s.
 fn maybe_collect_detached(rt: &mut Runtime) {
     let now = std::time::Instant::now();
-    let due = with(|s| s.removed_since_gc >= DETACHED_GC_NODES && now >= s.next_detached_gc);
+    let due = with(|s| {
+        let (rest, pause) = match s.detached_gc {
+            Some((end, pause)) => (now.saturating_duration_since(end), pause),
+            None => (Duration::MAX, Duration::ZERO),
+        };
+        let nodes = s.removed_since_gc >= DETACHED_GC_NODES && rest >= Duration::from_secs(5);
+        // Pixels soltos enchem a memória em segundos: não esperam os 5 s.
+        let pixels = &s.loose_bitmaps;
+        pixels.urgent() || (nodes || pixels.grown()) && rest >= pause * 20
+    });
     if !due {
         return;
     }
     collect_detached(rt);
-    let pause = now.elapsed();
-    let wait = (pause * 20).max(Duration::from_secs(5));
-    with(|s| s.next_detached_gc = std::time::Instant::now() + wait);
+    let end = std::time::Instant::now();
+    with(|s| s.detached_gc = Some((end, end - now)));
 }
 
 /// Libera nós destacados sem objeto JS vivo. Os objetos de nós destacados
@@ -2941,20 +2954,21 @@ fn collect_detached(rt: &mut Runtime) {
                 s.link_loads.remove(id);
                 s.started_scripts.remove(id);
                 s.async_unforced.remove(id);
-                s.canvases.remove(id);
                 s.img_blobs.remove(id);
                 s.imgs.forget(*id);
                 s.carets.remove(id);
                 s.field_scroll.remove(id);
                 s.pointer.forget(*id);
                 s.drag.forget(*id);
-                webgl::forget(s, *id);
+                canvas::forget(s, *id);
                 s.wheel.forget(*id);
             }
             freed += ids.len();
             s.doc.free_subtree(root);
         }
         s.removed_since_gc = 0;
+        let left = canvas::loose_left(s);
+        s.loose_bitmaps.collected(left);
         s.detached_wrapped = 0;
         if freed > 0 {
             s.log(&format!("[js] coleta: {freed} nós destacados liberados"));

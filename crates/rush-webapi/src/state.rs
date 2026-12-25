@@ -687,9 +687,9 @@ pub(crate) struct State {
     pub started_scripts: rush_dom::NodeSet,
     /// Nós removidos desde a última coleta de nós destacados.
     pub removed_since_gc: usize,
-    /// Quando a próxima coleta de nós destacados pode rodar sozinha (com a
-    /// página em uso): depois de uma, espera um múltiplo da pausa dela.
-    pub(crate) next_detached_gc: Instant,
+    /// Fim e duração da última coleta de nós destacados com a página em uso:
+    /// a próxima espera um múltiplo da pausa dela.
+    pub(crate) detached_gc: Option<(Instant, std::time::Duration)>,
     pub tasks: VecDeque<Task>,
     /// Até que hora (do `performance`) a fila já foi atendida.
     pub(crate) served: Served,
@@ -929,6 +929,7 @@ pub(crate) struct State {
     pub canvas_paths: HashMap<u32, rush_canvas::Path>,
     pub canvas_gradients: HashMap<u32, rush_canvas::Gradient>,
     pub canvas_patterns: HashMap<u32, rush_canvas::Pattern>,
+    pub loose_bitmaps: crate::canvas::LooseBitmaps,
     pub next_canvas_obj: u32,
     pub canvas_dirty: bool,
     /// Um `<link rel="icon">` entrou ou mudou.
@@ -1031,7 +1032,7 @@ impl State {
             dataset_objs: rush_dom::NodeMap::default(),
             started_scripts: rush_dom::NodeSet::default(),
             removed_since_gc: 0,
-            next_detached_gc: Instant::now(),
+            detached_gc: None,
             tasks: VecDeque::new(),
             served: Served::default(),
             timers: Timers::default(),
@@ -1166,6 +1167,7 @@ impl State {
             canvas_paths: HashMap::new(),
             canvas_gradients: HashMap::new(),
             canvas_patterns: HashMap::new(),
+            loose_bitmaps: Default::default(),
             next_canvas_obj: 1,
             canvas_dirty: false,
             icon_changed: false,

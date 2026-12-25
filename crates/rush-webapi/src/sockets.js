@@ -119,7 +119,7 @@
         def(es, '_rs', 1);
         esFire(es, netEvent(Event, 'open'));
       } else if (kind === 'data') {
-        feed(dec.decode(bytes(N.chunkBytes(a)), { stream: true }));
+        feed(dec.decode(N.chunkBytes(a), { stream: true }));
       } else if (kind === 'raw') {
         feed(dec.decode(bytes(a), { stream: true }));
       } else if (kind === 'end' || kind === 'error') {
@@ -201,8 +201,7 @@
       if (ws._rs !== 1) return;
       var data = a;
       if (kind === 'binary') {
-        var u = bytes(a);
-        data = ws._bt === 'arraybuffer' ? (u.buffer || u) : new Blob([u]);
+        data = ws._bt === 'arraybuffer' ? a.buffer : new Blob([a]);
       }
       wsFire(ws, netEvent(G.MessageEvent, 'message', { data: data, origin: originOf(ws._url) }));
     } else if (kind === 'error') {

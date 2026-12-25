@@ -110,7 +110,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 14`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION`); versão diferente
   encerra o processo.
 - Tags reservadas por frente (cada mensagem nova pega a próxima livre e sobe
   `VERSION`): `ToRenderer` 26 `Cdm` (EME), 27 `PlatformReply`, 28
@@ -124,7 +124,8 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   `Dialog`, `UnloadGuard`, `BeforeUnload` (diálogos e aviso ao sair) nos dois
   sentidos; `ToBrowser` 155
   `Form` (o que foi preenchido, que volta na `Entry` ao navegar no histórico;
-  senhas e `autocomplete="off"` não saem do renderer). Dentro de
+  senhas e `autocomplete="off"` não saem do renderer), 215 `StreamAck` (bytes de
+  um corpo em fluxo que a página já consumiu). Dentro de
   `MediaCommand`, 14–21 são o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
 - Ferramentas de desenvolvedor: o painel é a página interna privilegiada
   `about:devtools`, num segundo renderer encaixado no cartão da aba. Ela fala

@@ -339,6 +339,7 @@ impl H2Conn {
             let n = body.map_or(0, |b| b.len());
             fields.push(("content-length".into(), n.to_string()));
         }
+        let _watch = self.watch();
         // Espera vaga (MAX_CONCURRENT_STREAMS) e aloca o id já com o
         // codificador tomado: o id e o bloco saem em ordem.
         let mut enc = lock(&sh.enc);
@@ -353,6 +354,9 @@ impl H2Conn {
                 }
                 if (st.streams.len() as u32) < st.peer_max_streams {
                     break;
+                }
+                if crate::cancel::canceled() {
+                    return Err(refused(crate::cancel::CANCELED.into()));
                 }
                 let wait = clock.wait().map_err(|e| RecvErr {
                     err: e,
@@ -458,6 +462,12 @@ impl H2Conn {
                         nothing,
                     });
                 }
+                if crate::cancel::canceled() {
+                    return Err(RecvErr {
+                        err: crate::cancel::error(),
+                        nothing: false,
+                    });
+                }
                 if clock.remaining().is_err() {
                     let got = st.streams.get(&id).is_some_and(|s| s.got_any);
                     return Err(RecvErr {
@@ -510,6 +520,15 @@ impl H2Conn {
                 finished: false,
             },
         ))
+    }
+
+    /// Quem cancelar o pedido acorda a espera por esta conexão.
+    fn watch(&self) -> Option<crate::cancel::Watch> {
+        let sh = self.sh.clone();
+        crate::cancel::watch(move || {
+            drop(lock(&sh.st));
+            sh.cv.notify_all();
+        })
     }
 
     fn send_body(&self, id: u32, mut b: &[u8], clock: &Clock) -> io::Result<()> {
@@ -618,6 +637,7 @@ impl Read for H2Body {
             return Ok(0);
         }
         let sh = &self.conn.sh;
+        let _watch = self.conn.watch();
         let (chunk, update) = {
             let mut st = lock(&sh.st);
             let t0 = Instant::now();
@@ -649,6 +669,9 @@ impl Read for H2Body {
                         io::ErrorKind::ConnectionAborted,
                         format!("conexão HTTP/2 caiu: {d}"),
                     ));
+                }
+                if crate::cancel::canceled() {
+                    return Err(crate::cancel::error());
                 }
                 self.clock.remaining()?;
                 let waited = t0.elapsed();

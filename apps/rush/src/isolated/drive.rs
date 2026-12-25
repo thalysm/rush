@@ -60,6 +60,18 @@ enum Heard {
     Go(Option<String>),
 }
 
+/// O endereço para onde a página pediu para ir, no lugar dela. Um envio
+/// feito durante a carga vem como `Replace` (redireciona).
+fn opens_here(m: &ToBrowser) -> Option<String> {
+    match m {
+        ToBrowser::Open {
+            url,
+            disposition: Disposition::Current | Disposition::Replace,
+        } if crate::app::navigable(url) => Some(url.clone()),
+        _ => None,
+    }
+}
+
 impl Drive {
     fn run(&mut self, ms: u64) -> Result<(), String> {
         self.until(Duration::from_millis(ms), |_| false)
@@ -80,10 +92,7 @@ impl Drive {
                 ToBrowser::Title(t) | ToBrowser::Committed { title: t, .. } => {
                     Some(Heard::Title(t.clone()))
                 }
-                ToBrowser::Open {
-                    url,
-                    disposition: Disposition::Current,
-                } if crate::app::navigable(url) => Some(Heard::Go(Some(url.clone()))),
+                m if opens_here(m).is_some() => Some(Heard::Go(opens_here(m))),
                 ToBrowser::Reload => Some(Heard::Go(None)),
                 ToBrowser::Copy(t) => Some(Heard::Copy(t.clone())),
                 m => {
@@ -365,10 +374,18 @@ impl Drive {
                     .with("method", "Runtime.evaluate")
                     .with("params", crate::json::Json::obj().with("expr", rest));
                 self.s.host.send(&ToRenderer::Devtools(cmd.to_compact()));
+                // A página pode navegar enquanto a resposta não vem.
+                let mut left = None;
                 let r = self.s.wait(Duration::from_secs(30), |_, m| match m {
                     ToBrowser::Devtools(t) if t.contains("\"id\":1") => Some(t.clone()),
-                    _ => None,
+                    m => {
+                        left = opens_here(m).or(left.take());
+                        None
+                    }
                 })?;
+                if let Some(url) = left {
+                    self.go(&url);
+                }
                 self.told_dialogs();
                 self.out.push_str(&format!("js: {r}\n"));
             }

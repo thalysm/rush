@@ -1421,7 +1421,7 @@
       _allBytes: function () {
         if (this._nobody) return resolved(bytes([]));
         if (this._stream) return readAll(this._stream);
-        if (this._net) return this._net.take(function (ids) { return bytes(N.chunksBytes(ids)); });
+        if (this._net) return this._net.take(N.chunksBytes);
         return resolved(bytes(this._bytes()));
       },
       text: function () {
@@ -1694,7 +1694,7 @@
             res = new Response(null, { status: a, statusText: b, headers: parseHeaders(d) });
             var nobody = ri.method === 'HEAD' || NULL_BODY[a] === 1;
             def(res, '_nobody', nobody);
-            if (!nobody) { body = new NetBody(id); def(res, '_net', body); }
+            if (!nobody) { body = new Inbox(id); def(res, '_net', new NetBody(body)); }
             res._v.url = c;
             res._v.type = f;
             res._v.redirected = !!e;
@@ -1916,7 +1916,7 @@
         xhrState(x, 3);
         var rt = x.responseType;
         if (rt === 'arraybuffer' || rt === 'blob') {
-          var u = bytes(raw || N.bodyBytes(bid));
+          var u = raw ? bytes(raw) : N.bodyBytes(bid);
           x._v.response = rt === 'blob' ? new Blob([u], { type: ct }) : (u.buffer || u);
         } else {
           // Texto em `x-user-defined` é o jeito antigo de ler binário. JSON é

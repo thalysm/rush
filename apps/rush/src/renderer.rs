@@ -109,6 +109,8 @@ enum StreamEv {
 }
 
 type WsCb = Box<dyn FnMut(SocketEvent) + Send>;
+/// Respostas em partes por vir: id → (navegação, quem espera).
+type StreamMap = HashMap<u32, (u64, mpsc::Sender<StreamEv>)>;
 
 struct IpcSocketHandle {
     id: u32,
@@ -163,7 +165,7 @@ pub struct IpcLoader {
     next: AtomicU32,
     nav: AtomicU64,
     waiting: Mutex<HashMap<u32, (u64, mpsc::Sender<Reply>)>>,
-    streams: Mutex<HashMap<u32, (u64, mpsc::Sender<StreamEv>)>>,
+    streams: Arc<Mutex<StreamMap>>,
     sockets: Mutex<HashMap<u32, WsCb>>,
     /// Documento da navegação em curso, entregue pelo navegador.
     doc: Mutex<Option<Resource>>,
@@ -171,6 +173,9 @@ pub struct IpcLoader {
     timings: Mutex<Vec<FetchTiming>>,
     closed: AtomicBool,
 }
+
+/// O navegador sabe do que a página já recebeu de um corpo a cada tantos bytes.
+const ACK_EVERY: usize = 256 << 10;
 
 /// Teto de [`IpcLoader::timings`] à espera da página.
 const MAX_TIMINGS: usize = 1000;
@@ -182,7 +187,7 @@ impl IpcLoader {
             next: AtomicU32::new(1),
             nav: AtomicU64::new(0),
             waiting: Mutex::new(HashMap::new()),
-            streams: Mutex::new(HashMap::new()),
+            streams: Arc::default(),
             sockets: Mutex::new(HashMap::new()),
             doc: Mutex::new(None),
             timings: Mutex::default(),
@@ -395,10 +400,20 @@ impl ResourceLoader for IpcLoader {
             }
             return Err("sem conexão com o navegador".into());
         }
+        let (streams, out) = (self.streams.clone(), self.out.clone());
+        sink.on_cancel(Box::new(move || {
+            // Sem quem mande, a espera abaixo acaba.
+            let gone = streams.lock().ok().and_then(|mut s| s.remove(&id));
+            if gone.is_some() {
+                let _ = out.send(&ToBrowser::StreamCancel(id));
+            }
+        }));
         let start = Instant::now();
         let mut timing = None;
-        let mut res = Ok(());
+        // Acabar sem o `End` é um corpo pela metade, nunca um fim normal.
+        let mut res = Err("a resposta foi interrompida".to_string());
         let mut aborted = false;
+        let mut taken = 0;
         while let Ok(ev) = rx.recv() {
             match ev {
                 StreamEv::Head(r) => {
@@ -419,11 +434,15 @@ impl ResourceLoader for IpcLoader {
                         let _ = self.out.send(&ToBrowser::StreamCancel(id));
                         break;
                     }
+                    taken += c.len();
+                    if taken >= ACK_EVERY {
+                        let bytes = std::mem::take(&mut taken) as u32;
+                        let _ = self.out.send(&ToBrowser::StreamAck { id, bytes });
+                    }
                 }
                 StreamEv::End(err) => {
-                    if let Some(e) = err {
-                        res = Err(e);
-                    } else if let Some(mut t) = timing.take() {
+                    res = err.map_or(Ok(()), Err);
+                    if let (Ok(()), Some(mut t)) = (&res, timing.take()) {
                         t.end = Instant::now();
                         if t.encoded == 0 {
                             t.encoded = t.decoded;
@@ -435,6 +454,7 @@ impl ResourceLoader for IpcLoader {
             }
         }
         if aborted {
+            res = Ok(());
             if let Ok(mut s) = self.streams.lock() {
                 s.remove(&id);
             }

@@ -901,40 +901,73 @@
 
   // ------------------------------------------------- corpo vindo da rede
   // Os pedaços ficam no lado Rust (ids) até alguém pedir: `text()` junta e
-  // decodifica tudo lá de uma vez; `body.getReader()` materializa cada
-  // pedaço como Uint8Array à medida que chega.
-  function NetBody(reqId) {
+  // decodifica tudo lá de uma vez; `body.getReader()` materializa um pedaço
+  // como Uint8Array a cada leitura. O que ninguém lê segura a rede (ver
+  // backlog.rs).
+  //
+  // Quem recebe da rede só guarda o `Inbox`: sem ninguém com o NetBody, os
+  // pedaços já não servem e são soltos.
+  function Inbox(reqId) {
     this.req = reqId;
     this.ids = [];
     this.done = false;
     this.err = null;
     this.ctrl = null;
+    // Uma leitura espera o próximo pedaço.
+    this.want = false;
     this.waiters = [];
-    this.canceled = false;
+    this.dropped = false;
   }
-  methods(NetBody.prototype, {
+  methods(Inbox.prototype, {
     push: function (chunkId) {
-      if (this.canceled) { N.chunksFree([chunkId]); return; }
-      if (this.ctrl) { try { this.ctrl.enqueue(bytes(N.chunkBytes(chunkId))); } catch (e) { N.chunksFree([chunkId]); } }
-      else this.ids.push(chunkId);
+      if (this.dropped || this.done) N.chunksFree([chunkId]);
+      else {
+        this.ids.push(chunkId);
+        if (this.want) this.give();
+      }
     },
     end: function (err) {
       if (this.done) return;
       this.done = true;
       this.err = err || null;
-      if (this.ctrl) { try { if (err) this.ctrl.error(err); else this.ctrl.close(); } catch (e) { /* cancelado */ } }
+      if (err) this.free();
+      if (this.ctrl && !this.ids.length) this.finish();
       this.waiters.splice(0).forEach(function (w) { w(); });
     },
-    whenDone: function () {
-      var self = this;
-      return self.done ? resolved(undefined) : new Promise(function (res) { self.waiters.push(res); });
+    finish: function () {
+      try { if (this.err) this.ctrl.error(this.err); else this.ctrl.close(); } catch (e) { /* cancelado */ }
     },
+    // Entrega um pedaço à leitura que espera.
+    give: function () {
+      this.want = !this.ids.length;
+      if (this.want) return;
+      this.ctrl.enqueue(N.chunkBytes(this.ids.shift()));
+      if (this.done && !this.ids.length) this.finish();
+    },
+    free: function () {
+      N.chunksFree(this.ids);
+      this.ids = [];
+    },
+    drop: function () {
+      this.dropped = true;
+      this.free();
+    }
+  });
+  var lostBodies = new G.FinalizationRegistry(function (inbox) { inbox.drop(); });
+  function NetBody(inbox) {
+    this.inbox = inbox;
+    lostBodies.register(this, inbox);
+  }
+  methods(NetBody.prototype, {
     take: function (native) {
       var self = this;
-      return self.whenDone().then(function () {
-        if (self.err) { N.chunksFree(self.ids); self.ids = []; throw self.err; }
-        var ids = self.ids;
-        self.ids = [];
+      var b = self.inbox;
+      if (!b.done) N.bodyAll(b.req);
+      return (b.done ? resolved(undefined) : new Promise(function (res) { b.waiters.push(res); })).then(function () {
+        // `self` vive até aqui: enquanto se espera, o corpo tem dono.
+        if (self.inbox.err) throw self.inbox.err;
+        var ids = b.ids;
+        b.ids = [];
         return native(ids);
       });
     },
@@ -942,17 +975,13 @@
       var self = this;
       return new ReadableStream({
         start: function (c) {
-          self.ctrl = c;
-          var ids = self.ids;
-          self.ids = [];
-          ids.forEach(function (i) { c.enqueue(bytes(N.chunkBytes(i))); });
-          if (self.done) { if (self.err) c.error(self.err); else c.close(); }
+          self.inbox.ctrl = c;
+          if (self.inbox.done && !self.inbox.ids.length) self.inbox.finish();
         },
+        pull: function () { self.inbox.give(); },
         cancel: function () {
-          self.canceled = true;
-          N.chunksFree(self.ids);
-          self.ids = [];
-          if (!self.done) N.fetchAbort(self.req);
+          self.inbox.drop();
+          if (!self.inbox.done) N.fetchAbort(self.inbox.req);
         }
       }, { highWaterMark: 0 });
     }

@@ -105,6 +105,26 @@ macro_rules! title_log {
     };
 }
 
+/// Um formulário enviado por script ainda durante a carga (o pedido vem como
+/// troca, não como visita nova) leva a página, com ou sem roteiro no meio.
+#[test]
+fn a_form_sent_while_loading_navigates() {
+    let (host, _) = serve(&[(
+        "/",
+        "",
+        "<!doctype html><title>x</title><script>
+        const n = +new URLSearchParams(location.search).get('n');
+        document.title = 'n' + n + '.';
+        document.addEventListener('DOMContentLoaded', async () => {
+          await 0; if (n >= 25) return;
+          document.forms[0].n.value = n + 1; document.forms[0].requestSubmit() })
+        </script><form hidden><input name=n></form>",
+    )]);
+    let script = format!("{}until n25.\ntitle\n", "js 1\n".repeat(12));
+    let out = drive("envio", &format!("http://{host}/"), &script);
+    has(&out, &["n25."]);
+}
+
 #[test]
 fn wheel_and_side_buttons_ask_the_page_first() {
     let (host, _) = serve(&[

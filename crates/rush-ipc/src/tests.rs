@@ -905,6 +905,10 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             binary: false,
             data: b"hi".to_vec(),
         },
+        ToBrowser::StreamAck {
+            id: 9,
+            bytes: 1 << 20,
+        },
         ToBrowser::WsClose {
             id: 3,
             code: 1000,

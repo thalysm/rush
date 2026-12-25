@@ -828,9 +828,55 @@ fn this_ta(rt: &mut Runtime, this: Value, name: &str) -> Result<ObjRef, Value> {
     )))
 }
 
+/// Bytes por vez nas cópias entre buffers.
+const BLOCK: usize = 64 << 10;
+
+/// Copia os bytes de `n` elementos, cada lado a partir do seu índice, se o
+/// valor tem os mesmos bytes nos dois tipos. `false`: precisa converter (nada
+/// foi copiado). Elemento a elemento, um corpo de 60 MB levava segundos.
+fn copy_bytes(rt: &mut Runtime, src: (ObjRef, usize), dst: (ObjRef, usize), n: usize) -> bool {
+    let (Some(s), Some(d)) = (view_parts(rt, src.0), view_parts(rt, dst.0)) else {
+        return false;
+    };
+    let ((from, sk, soff, slen), (to, dk, doff, dlen)) = (s, d);
+    let float = |k| matches!(k, TaKind::Float16 | TaKind::Float32 | TaKind::Float64);
+    // Inteiros do mesmo tamanho dão a volta; o "clamped" corta os negativos.
+    let same = sk == dk
+        || (sk.size() == dk.size()
+            && sk.is_big() == dk.is_big()
+            && !float(sk)
+            && !float(dk)
+            && (sk, dk) != (TaKind::Int8, TaKind::Uint8Clamped));
+    if !same {
+        return false;
+    }
+    let size = sk.size();
+    let n = n
+        .min(slen.saturating_sub(src.1))
+        .min(dlen.saturating_sub(dst.1))
+        * size;
+    // No mesmo buffer as faixas podem se cruzar: lê tudo antes.
+    let mut block = vec![0u8; if from == to { n } else { n.min(BLOCK) }];
+    let mut at = 0;
+    while at < n {
+        let part = (n - at).min(block.len());
+        if let ObjKind::ArrayBuffer(b) = &rt.heap.obj(from).kind {
+            b.read(soff + src.1 * size + at, &mut block[..part]);
+        }
+        if let ObjKind::ArrayBuffer(b) = &mut rt.heap.obj_mut(to).kind {
+            b.write(doff + dst.1 * size + at, &block[..part]);
+        }
+        at += part;
+    }
+    true
+}
+
 /// Copia `n` elementos de `src` para `dst` (mesmo tipo: bytes; senão
 /// converte valor a valor).
 fn copy_elements(rt: &mut Runtime, src: ObjRef, dst: ObjRef, n: usize) {
+    if copy_bytes(rt, (src, 0), (dst, 0), n) {
+        return;
+    }
     for i in 0..n {
         let v = ta_get_index(rt, src, i);
         let k = ta_kind(rt, dst).expect("typed array");
@@ -1095,6 +1141,9 @@ fn ta_set(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
             if n + off > len {
                 return Err(rt.range_error("offset is out of bounds"));
             }
+            if copy_bytes(rt, (so, 0), (t, off), n) {
+                return Ok(Value::Undefined);
+            }
             // Lê tudo antes (fonte e destino podem dividir o buffer).
             let vals: Vec<Value> = (0..n).map(|i| ta_get_index(rt, so, i)).collect();
             for (i, v) in vals.into_iter().enumerate() {
@@ -1158,6 +1207,9 @@ fn ta_slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let b = relative_index(rt, arg(args, 1), len, len)?;
     let n = b.saturating_sub(a);
     let r = species_create(rt, t, n)?;
+    if ta_kind(rt, r) == ta_kind(rt, t) && copy_bytes(rt, (t, a), (r, 0), n) {
+        return Ok(Value::Object(r));
+    }
     let vals: Vec<Value> = (a..a + n).map(|i| ta_get_index(rt, t, i)).collect();
     for (i, v) in vals.into_iter().enumerate() {
         rt.set_prop(Value::Object(r), Key::Index(i as u32), v, true)?;
@@ -1204,8 +1256,20 @@ fn ta_fill(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let len = rt.typed_array_len(t);
     let a = relative_index(rt, arg(args, 1), len, 0)?;
     let b = relative_index(rt, arg(args, 2), len, len)?;
-    for i in a..b {
-        ta_put(rt, t, i, &e);
+    let Some((buf, _, off, len)) = view_parts(rt, t) else {
+        return Ok(this);
+    };
+    let size = kind.size();
+    let mut one = [0u8; 8];
+    encode(kind, &e, &mut one);
+    let (mut at, end) = (off + a * size, off + b.min(len) * size);
+    let block = one[..size].repeat(end.saturating_sub(at).min(BLOCK) / size);
+    if let ObjKind::ArrayBuffer(d) = &mut rt.heap.obj_mut(buf).kind {
+        while at < end {
+            let part = (end - at).min(block.len());
+            d.write(at, &block[..part]);
+            at += part;
+        }
     }
     Ok(this)
 }
@@ -1557,15 +1621,23 @@ pub(crate) fn view_bytes(rt: &Runtime, v: Value) -> Option<Vec<u8>> {
 }
 
 /// `Uint8Array` novo com uma cópia de `bytes`.
-pub(crate) fn new_uint8_array(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, Value> {
+pub(crate) fn uint8_array_from(rt: &mut Runtime, bytes: Vec<u8>) -> Result<Value, Value> {
     let bp = rt.realm.array_buffer_proto;
-    let b = alloc_buffer(rt, bp, 0, None, false)?;
-    if bytes.len() > MAX_BUFFER {
+    let len = bytes.len();
+    if len > MAX_BUFFER {
         return Err(rt.range_error("Array buffer allocation failed"));
     }
-    if let ObjKind::ArrayBuffer(d) = &mut rt.heap.obj_mut(b).kind {
-        d.data = bytes.to_vec();
-    }
+    // Nasce com os bytes: o coletor conta o tamanho ao alocar.
+    let b = rt.alloc_obj(Object::new(
+        bp,
+        ObjKind::ArrayBuffer(Box::new(BufData {
+            data: bytes,
+            detached: false,
+            shared: false,
+            max_len: None,
+            ext: None,
+        })),
+    ));
     let i = NAMES.iter().position(|n| *n == "Uint8Array").unwrap_or(1);
     let proto = rt.realm.typed_array_protos[i];
     Ok(Value::Object(new_typed(
@@ -1574,7 +1646,7 @@ pub(crate) fn new_uint8_array(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, V
         TaKind::Uint8,
         b,
         0,
-        bytes.len(),
+        len,
         false,
     )))
 }

@@ -247,7 +247,12 @@ pub fn buffer_bytes(rt: &Runtime, v: Value) -> Option<Vec<u8>> {
 
 /// Cria um `Uint8Array` com uma cópia de `bytes`.
 pub fn new_uint8_array(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, Value> {
-    crate::builtins::typed::new_uint8_array(rt, bytes)
+    uint8_array_from(rt, bytes.to_vec())
+}
+
+/// [`new_uint8_array`] que fica com os bytes, sem copiar.
+pub fn uint8_array_from(rt: &mut Runtime, bytes: Vec<u8>) -> Result<Value, Value> {
+    crate::builtins::typed::uint8_array_from(rt, bytes)
 }
 
 // ------------------------------------------------- WebAssembly

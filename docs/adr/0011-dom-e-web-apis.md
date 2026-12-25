@@ -67,8 +67,8 @@ interface (o carregamento continua na thread de navegação; o JS começa quando
   trava a si mesma — e o ADR 0005 já prevê o processo de conteúdo por site, que é
   onde o `WebRuntime` vai morar (a interface passa a só compor).
 
-A rede de `fetch`/XHR/scripts usa um grupo de até 8 threads com fila por prioridade
-(`net.rs`; ver ADR 0012) que chama a
+A rede de `fetch`/XHR/scripts usa threads divididas entre as origens, com fila por
+prioridade (`net.rs`; ver ADR 0012) que chama a
 porta `ResourceLoader` do motor e devolve por canal; um *waker* acorda o laço da
 janela (`EventLoopProxy`). Timers não usam threads: o embutidor pergunta
 `next_wake_time()` e dorme com `ControlFlow::WaitUntil`.

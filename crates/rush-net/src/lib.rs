@@ -29,6 +29,7 @@
 
 mod auth;
 mod cache;
+mod cancel;
 pub mod certs;
 mod conn;
 mod cookies;
@@ -65,6 +66,7 @@ use url::Url;
 
 pub use auth::Challenge;
 pub use cache::CacheStats;
+pub use cancel::{Cancel, CANCELED};
 pub use certs::CertInfo;
 pub use doh::{parse_url as parse_doh_url, Doh};
 pub use prefs::NetPrefs;
@@ -199,6 +201,26 @@ fn referrer_value(referrer: Option<&str>, policy: csp::Referrer, target: &Url) -
 struct Pending {
     done: Mutex<Option<Result<Response, String>>>,
     cv: Condvar,
+}
+
+impl Pending {
+    fn wait(self: &Arc<Self>) -> Result<Response, String> {
+        let me = self.clone();
+        let _watch = cancel::watch(move || {
+            drop(me.done.lock());
+            me.cv.notify_all();
+        });
+        let mut g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(r) = &*g {
+                return r.clone();
+            }
+            if cancel::canceled() {
+                return Err(CANCELED.into());
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// Opções do carregador.
@@ -1547,10 +1569,10 @@ impl Inner {
         // recebe em fluxo não entra (nem espera nem é esperado).
         let coalesce = !streaming && cur.headers.is_empty() && stale.is_none();
         if coalesce {
-            let waiting = {
+            let waiting = loop {
                 let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-                match m.get(&key) {
-                    Some(p) => Some(p.clone()),
+                let p = match m.get(&key) {
+                    Some(p) => p.clone(),
                     None => {
                         m.insert(
                             key.clone(),
@@ -1559,19 +1581,18 @@ impl Inner {
                                 cv: Condvar::new(),
                             }),
                         );
-                        None
+                        break None;
                     }
+                };
+                drop(m);
+                match p.wait() {
+                    // Só quem ia buscar desistiu (outra aba, por exemplo).
+                    Err(e) if e == CANCELED && !cancel::canceled() => {}
+                    r => break Some(r),
                 }
             };
-            if let Some(p) = waiting {
-                let mut g = p.done.lock().unwrap_or_else(|e| e.into_inner());
-                while g.is_none() {
-                    g = p.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                }
-                return g
-                    .clone()
-                    .unwrap_or_else(|| Err("pedido perdido".into()))
-                    .map(Fetched::ready);
+            if let Some(r) = waiting {
+                return r.map(Fetched::ready);
             }
         }
         let r = self.network(cur, &url, &wire, Some(&key), stale);

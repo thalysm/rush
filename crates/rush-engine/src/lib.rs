@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub mod blob;
+pub mod crew;
 pub mod css;
 pub mod fetch;
 mod guard;
@@ -167,10 +168,9 @@ pub struct ImageRequest {
     pub initiator: &'static str,
 }
 
-/// Buscas de imagens simultâneas. O adaptador limita as conexões por host
-/// (6, como o Chrome); com mais buscas que isso, um host lento não segura
-/// as imagens dos outros.
-const IMAGE_FETCHERS: usize = 16;
+/// Buscas de imagens simultâneas. Divididas entre as origens
+/// ([`crew::Share`]): um servidor preso não segura as imagens dos outros.
+const IMAGE_FETCHERS: usize = 32;
 /// Decodificações simultâneas (cada uma pode ocupar dezenas de MB).
 const IMAGE_DECODERS: usize = 4;
 
@@ -244,7 +244,6 @@ pub fn fetch_images_in_parts(
     decoder: Option<&dyn ImageDecoder>,
     emit: &mut dyn FnMut(Vec<FetchedImage>, Vec<String>),
 ) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, RecvTimeoutError};
     use std::time::{Duration, Instant};
     if reqs.is_empty() {
@@ -280,18 +279,21 @@ pub fn fetch_images_in_parts(
             picture: pic,
         })
     };
-    let next = AtomicUsize::new(0);
+    let share = crew::Share::new(IMAGE_FETCHERS, reqs.iter().map(|r| origin_part(&r.url)));
     std::thread::scope(|scope| {
         let (tx, rx) = channel::<Result<FetchedImage, String>>();
         for _ in 0..reqs.len().min(IMAGE_FETCHERS) {
             let tx = tx.clone();
-            let (next, fetch_one) = (&next, &fetch_one);
-            scope.spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(r) = reqs.get(i) else { break };
-                // Uma imagem que derruba o decodificador é só uma falha.
-                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch_one(r)));
-                let _ = tx.send(got.ok().flatten().ok_or_else(|| r.key.clone()));
+            let (share, fetch_one) = (&share, &fetch_one);
+            scope.spawn(move || {
+                while let Some((i, origin)) = share.take() {
+                    let r = &reqs[i];
+                    // Uma imagem que derruba o decodificador é só uma falha.
+                    let got =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch_one(r)));
+                    share.done(origin);
+                    let _ = tx.send(got.ok().flatten().ok_or_else(|| r.key.clone()));
+                }
             });
         }
         drop(tx);
@@ -316,6 +318,17 @@ pub fn fetch_images_in_parts(
             emit(ready, failed);
         }
     });
+}
+
+/// `esquema://servidor` de uma URL absoluta (vazio nas outras, como `data:`).
+fn origin_part(url: &str) -> &str {
+    let Some(at) = url.find("://").map(|i| i + 3) else {
+        return "";
+    };
+    let end = url[at..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| at + i);
+    &url[..end]
 }
 
 /// Porta de decodificação de imagens raster (PNG, JPEG, WebP...),
@@ -372,6 +385,8 @@ pub struct LoadStats {
 
 /// Teto de faces `@font-face` buscadas por página e de bytes decodificados.
 const MAX_FONTS: usize = 32;
+/// Buscas de fontes simultâneas, divididas como as de imagens.
+const FONT_FETCHERS: usize = 16;
 const FONT_BUDGET: usize = 48 << 20;
 
 /// De onde vem uma face `@font-face`.
@@ -552,7 +567,7 @@ fn best_source(src: &[FontSrc]) -> Option<FontSource> {
     (!local.is_empty()).then_some(FontSource::Local(local))
 }
 
-/// Busca e decodifica fontes em paralelo (até 8 conexões), chamando
+/// Busca e decodifica fontes em paralelo (até 16 buscas), chamando
 /// `on_font` à medida que cada uma fica pronta. Pode rodar fora da thread
 /// que tem a [`Page`].
 pub fn fetch_fonts_each(
@@ -564,7 +579,13 @@ pub fn fetch_fonts_each(
     if reqs.is_empty() {
         return;
     }
-    let next = AtomicUsize::new(0);
+    let share = crew::Share::new(
+        FONT_FETCHERS,
+        reqs.iter().map(|r| match &r.source {
+            FontSource::Url(u) => origin_part(u),
+            FontSource::Local(_) => "",
+        }),
+    );
     let used = AtomicUsize::new(0);
     let fetch_one = |r: &FontRequest| -> Option<WebFont> {
         let url = match &r.source {
@@ -612,12 +633,13 @@ pub fn fetch_fonts_each(
         })
     };
     std::thread::scope(|scope| {
-        for _ in 0..reqs.len().min(8) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(r) = reqs.get(i) else { break };
-                if let Some(f) = fetch_one(r) {
-                    on_font(f);
+        for _ in 0..reqs.len().min(FONT_FETCHERS) {
+            scope.spawn(|| {
+                while let Some((i, origin)) = share.take() {
+                    if let Some(f) = fetch_one(&reqs[i]) {
+                        on_font(f);
+                    }
+                    share.done(origin);
                 }
             });
         }
@@ -2453,6 +2475,57 @@ mod tests {
             parts,
             [vec!["http://x/a", "http://x/b"], vec!["http://x/lenta"]]
         );
+    }
+
+    #[test]
+    fn images_of_a_stuck_server_do_not_hold_the_others() {
+        use std::sync::{Condvar, Mutex};
+        // O servidor preso só responde depois que a do outro chegou.
+        struct L(Mutex<bool>, Condvar);
+        impl ResourceLoader for L {
+            fn fetch(&self, url: &str) -> Result<Resource, String> {
+                let mut free = self.0.lock().unwrap();
+                if url.starts_with("http://preso/") {
+                    while !*free {
+                        let long = std::time::Duration::from_secs(20);
+                        let (g, r) = self.1.wait_timeout(free, long).unwrap();
+                        if r.timed_out() {
+                            return Err("ninguém soltou".into());
+                        }
+                        free = g;
+                    }
+                } else {
+                    *free = true;
+                    self.1.notify_all();
+                }
+                Ok(Resource {
+                    url: url.into(),
+                    status: 200,
+                    content_type: "image/svg+xml".into(),
+                    body: b"<svg width=4 height=4></svg>".to_vec(),
+                })
+            }
+            fn resolve(&self, _: &str, h: &str) -> Option<String> {
+                Some(h.into())
+            }
+        }
+        let mut urls: Vec<String> = (0..60).map(|i| format!("http://preso/{i}")).collect();
+        urls.push("http://outro/a".into());
+        let reqs: Vec<_> = urls
+            .iter()
+            .map(|u| ImageRequest {
+                key: u.clone(),
+                url: u.clone(),
+                referrer: None,
+                target_px: None,
+                lazy: false,
+                initiator: "img",
+            })
+            .collect();
+        let l = L(Mutex::new(false), Condvar::new());
+        assert_eq!(fetch_images_store(&reqs, &l, None).len(), 61);
+        assert_eq!(origin_part("https://a.b:8?x"), "https://a.b:8");
+        assert_eq!(origin_part("data:image/png,"), "");
     }
 
     #[test]

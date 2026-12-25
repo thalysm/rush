@@ -20,7 +20,7 @@ use crate::spell::{SpellAsk, SpellReply};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -890,7 +890,14 @@ pub enum ToBrowser {
         id: u32,
         req: FetchRequest,
     },
+    /// Desiste de um pedido (em partes ou não).
     StreamCancel(u32),
+    /// A página recebeu mais `bytes` do corpo em partes `id`. O navegador só
+    /// manda o que falta depois disto.
+    StreamAck {
+        id: u32,
+        bytes: u32,
+    },
     WsOpen {
         id: u32,
         url: String,
@@ -2283,6 +2290,12 @@ impl ToBrowser {
                 e.u32(*id);
                 e.finish()
             }
+            ToBrowser::StreamAck { id, bytes } => {
+                let mut e = Enc::new(215);
+                e.u32(*id);
+                e.u32(*bytes);
+                e.finish()
+            }
             ToBrowser::WsOpen { id, url, protocols } => {
                 let mut e = Enc::new(19);
                 e.u32(*id);
@@ -2866,6 +2879,10 @@ impl ToBrowser {
                 req: get_req(&mut d)?,
             },
             18 => ToBrowser::StreamCancel(d.u32()?),
+            215 => ToBrowser::StreamAck {
+                id: d.u32()?,
+                bytes: d.u32()?,
+            },
             19 => {
                 let id = d.u32()?;
                 let url = d.str(MAX_URL)?;

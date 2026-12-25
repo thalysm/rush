@@ -446,3 +446,20 @@ fn laco_curto_devolve_o_que_nao_e_comum() {
         ("let r; for (let i = 0; i < 40; i++) r = [2147483647 + 1, -2147483648 - 1, 65536 * 65536, 1 << 31, 1 >>> 0, -1 >>> 0, 5 % 0, -4 % 2, 1e10 | 0].map(v => Object.is(v, -0) ? '-0' : v).join(); return r", "2147483648,-2147483649,4294967296,-2147483648,1,4294967295,NaN,-0,1410065408"),
     ]);
 }
+
+/// Cópias entre arrays tipados vão em bloco quando os bytes são os mesmos, e
+/// convertem quando não são.
+#[test]
+fn arrays_tipados_copiam_em_bloco() {
+    check(&[
+        ("const a = new Uint8Array(200000).map((_, i) => i % 251), b = new Uint8Array(a), c = new Uint8Array(200010); c.set(a, 7); const s = a.slice(5, -5); return [b.every((v, i) => v === i % 251), c[6], c[7 + 199999], s.length, s[0], s[199989], b.buffer !== a.buffer].join()", "true,0,203,199990,5,198,true"),
+        // Faixas que se cruzam no mesmo buffer.
+        ("const a = Uint8Array.of(1, 2, 3, 4, 5), b = Uint8Array.of(1, 2, 3, 4, 5); a.set(a.subarray(0, 4), 1); b.set(b.subarray(1), 0); return a + ' ' + b", "1,1,2,3,4 2,3,4,5,5"),
+        // Sinal, corte e tipos de tamanhos diferentes.
+        ("const n = Int8Array.of(-1, 127, -128); return [new Uint8Array(n), new Uint8ClampedArray(n), new Int16Array(n), new Uint16Array(Int16Array.of(-2)), new Float32Array(Int32Array.of(-3)), new Int32Array(Float32Array.of(2.9, NaN))].join(' ')", "255,127,128 0,127,0 -1,127,-128 65534 -3 2,0"),
+        ("return new BigInt64Array(BigUint64Array.of(2n ** 64n - 1n)) + ' ' + Float64Array.of(1.5, -0).slice(1).at(0)", "-1 0"),
+        ("const a = new Uint16Array(70000).fill(0x1234, 1, -1), b = new Float64Array(5).fill(2.5, 1, 3); return [a[0], a[1], a[69998], a[69999], b, new Uint8Array(3).fill(-1), new Uint8Array(0).fill(9).length].join(' ')", "0 4660 4660 0 0,2.5,2.5,0,0 255,255,255 0"),
+        // `species` que devolve menos, e uma visão deslocada.
+        ("class T extends Uint8Array { static get [Symbol.species]() { return function (n) { return new Uint8Array(n + 2) } } } return [new T([1, 2, 3]).slice(1), new Uint8Array(Uint8Array.of(9, 8, 7, 6).buffer, 1, 2).slice()].join(' ')", "2,3,0,0 8,7"),
+    ]);
+}
