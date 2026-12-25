@@ -62,6 +62,8 @@ pub(crate) struct Nodes {
     lists: HashMap<u64, CachedList>,
     /// Objeto JS de cada coleção viva (referência fraca).
     list_objs: HashMap<u64, u32>,
+    /// Tamanho de `list_objs` que pede a próxima faxina (ver `keep_list`).
+    list_limit: usize,
     params: Vec<String>,
     param_ids: HashMap<String, u32>,
     pub list_proto: Option<Root>,
@@ -830,7 +832,7 @@ pub(crate) fn list_nodes(s: &mut State, id: u64) -> Rc<Vec<NodeId>> {
     }
     let param = s.nodes.params.get(p as usize).cloned().unwrap_or_default();
     let v = Rc::new(compute(s, root, kind, &param));
-    if s.nodes.lists.len() >= 512 {
+    if s.nodes.lists.len() >= 4096 {
         s.nodes.lists.clear();
     }
     s.nodes.lists.insert(id, (now, v.clone()));
@@ -905,6 +907,41 @@ fn list_names(_: &mut Runtime, id: u64) -> Vec<String> {
         }
         out
     })
+}
+
+/// Marca, na chave de `list_objs`, o `NamedNodeMap` de um elemento.
+const ATTRS_KEY: u64 = 1 << 63;
+
+/// Guarda em `list_objs` o objeto de uma coleção. A faxina dos que o JS já
+/// largou só volta quando o mapa dobra: numa página com milhares de coleções
+/// vivas, varrer tudo a cada uma nova custaria o quadrado delas.
+fn keep_list(rt: &mut Runtime, id: u64, v: Value) {
+    let i = E::object_index(v).unwrap_or(0);
+    let old: Vec<(u64, u32)> = with(|s| {
+        let n = &mut s.nodes;
+        n.list_objs.insert(id, i);
+        if n.list_objs.len() <= n.list_limit.max(4096) {
+            return Vec::new();
+        }
+        n.list_objs.drain().collect()
+    });
+    if old.is_empty() {
+        return;
+    }
+    let mut alive = HashMap::with_capacity(old.len());
+    for (k, o) in old {
+        let data = match k & ATTRS_KEY {
+            0 => (TAG_LIST, k),
+            _ => (TAG_ATTRS, k & !ATTRS_KEY),
+        };
+        if E::object_from_index(rt, o).is_some_and(|v| rt.host_data(v) == Some(data)) {
+            alive.insert(k, o);
+        }
+    }
+    with(|s| {
+        s.nodes.list_limit = alive.len() * 2;
+        s.nodes.list_objs = alive;
+    });
 }
 
 /// Objeto JS da coleção viva (o mesmo enquanto o JS guardar o anterior).
@@ -997,22 +1034,7 @@ pub(crate) fn live_list(rt: &mut Runtime, root: NodeId, kind: List, param: &str)
     let owner = wrap(rt, root);
     E::define_value(rt, target, "__root", owner, false);
     let v = rt.new_exotic_object(TAG_LIST, id, target);
-    let i = E::object_index(v).unwrap_or(0);
-    let old: Vec<(u64, u32)> = with(|s| {
-        if s.nodes.list_objs.len() >= 4096 {
-            s.nodes.list_objs.drain().collect()
-        } else {
-            Vec::new()
-        }
-    });
-    for (k, o) in old {
-        let alive =
-            E::object_from_index(rt, o).is_some_and(|v| rt.host_data(v) == Some((TAG_LIST, k)));
-        if alive {
-            with(|s| s.nodes.list_objs.insert(k, o));
-        }
-    }
-    with(|s| s.nodes.list_objs.insert(id, i));
+    keep_list(rt, id, v);
     v
 }
 
@@ -1103,7 +1125,7 @@ fn attrs_names(_: &mut Runtime, id: u64) -> Vec<String> {
 /// `Element.attributes`.
 pub(crate) fn get_attributes(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let key = 1u64 << 63 | id.0 as u64;
+    let key = ATTRS_KEY | id.0 as u64;
     if let Some(i) = with(|s| s.nodes.list_objs.get(&key).copied()) {
         if let Some(v) = E::object_from_index(rt, i) {
             if rt.host_data(v) == Some((TAG_ATTRS, id.0 as u64)) {
@@ -1115,13 +1137,7 @@ pub(crate) fn get_attributes(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let target = E::new_object_with_proto(rt, proto);
     E::define_value(rt, target, "__root", this, false);
     let v = rt.new_exotic_object(TAG_ATTRS, id.0 as u64, target);
-    let i = E::object_index(v).unwrap_or(0);
-    with(|s| {
-        if s.nodes.list_objs.len() >= 8192 {
-            s.nodes.list_objs.clear();
-        }
-        s.nodes.list_objs.insert(key, i);
-    });
+    keep_list(rt, key, v);
     Ok(v)
 }
 

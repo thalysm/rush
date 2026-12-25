@@ -52,6 +52,9 @@ pub(crate) struct Arena<T> {
     /// aos poucos, quando a lista de livres acaba. Destruir é a parte cara
     /// da varredura (um `free` por caixa), e assim ela sai da pausa.
     pending: Vec<u32>,
+    /// Um bit por célula de `pending`: a pergunta de [`Arena::is_pending`]
+    /// vem a cada acesso a uma coleção do DOM, e a lista pode ser enorme.
+    dead: Vec<u64>,
     pub(crate) marks: Vec<u64>,
     pub(crate) live: usize,
     /// Modo de teste: não reaproveita índices, para que uma alça pendurada
@@ -65,6 +68,7 @@ impl<T> Default for Arena<T> {
             items: Vec::new(),
             free: Vec::new(),
             pending: Vec::new(),
+            dead: Vec::new(),
             marks: Vec::new(),
             live: 0,
             no_reuse: false,
@@ -138,7 +142,7 @@ impl<T> Arena<T> {
             }
             freed += 1;
             if lazy {
-                self.pending.push(i);
+                self.put_off(i);
             } else if let Some(v) = self.items[i as usize].take() {
                 f(i, &v);
                 if !self.no_reuse {
@@ -159,6 +163,7 @@ impl<T> Arena<T> {
     fn release_pending(&mut self, n: usize) {
         for _ in 0..n {
             let Some(i) = self.pending.pop() else { break };
+            self.dead[i as usize / 64] &= !(1 << (i % 64));
             self.items[i as usize] = None;
             if !self.no_reuse {
                 self.free.push(i);
@@ -168,7 +173,18 @@ impl<T> Arena<T> {
 
     /// A célula morreu e espera a varredura preguiçosa.
     pub(crate) fn is_pending(&self, i: u32) -> bool {
-        !self.pending.is_empty() && self.pending.contains(&i)
+        is_set(&self.dead, i)
+    }
+
+    /// Deixa a célula morta para a varredura preguiçosa.
+    fn put_off(&mut self, i: u32) {
+        let w = i as usize / 64;
+        if self.dead.len() <= w {
+            self.dead
+                .resize(self.items.len().div_ceil(64).max(w + 1), 0);
+        }
+        self.dead[w] |= 1 << (i % 64);
+        self.pending.push(i);
     }
 
     /// Termina a varredura preguiçosa (antes de uma coleta).
@@ -186,7 +202,7 @@ impl<T> Arena<T> {
         for i in 0..self.items.len() {
             if self.items[i].is_some() && !is_set(&self.marks, i as u32) {
                 if lazy {
-                    self.pending.push(i as u32);
+                    self.put_off(i as u32);
                 } else if let Some(v) = self.items[i].take() {
                     f(i as u32, &v);
                 }

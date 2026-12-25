@@ -154,10 +154,38 @@ impl JsString {
         if n > h {
             return None;
         }
-        if let (JsString::Latin1(a), JsString::Latin1(b)) = (self, needle) {
-            return (from..=h - n).find(|&i| a[i..i + n] == **b);
+        // Procura a primeira unidade e só então compara o resto.
+        fn seek<T: Copy + PartialEq>(
+            hay: &[T],
+            from: usize,
+            last: usize,
+            first: T,
+            rest: impl Fn(usize) -> bool,
+        ) -> Option<usize> {
+            let mut i = from;
+            while i <= last {
+                i += hay[i..=last].iter().position(|&x| x == first)?;
+                if rest(i + 1) {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            None
         }
-        (from..=h - n).find(|&i| (0..n).all(|j| self.at(i + j) == needle.at(j)))
+        let last = h - n;
+        match (self, needle) {
+            (JsString::Latin1(a), JsString::Latin1(b)) => {
+                seek(a, from, last, b[0], |i| a[i..i + n - 1] == b[1..])
+            }
+            (JsString::Utf16(a), JsString::Utf16(b)) => {
+                seek(a, from, last, b[0], |i| a[i..i + n - 1] == b[1..])
+            }
+            (JsString::Utf16(a), JsString::Latin1(b)) => seek(a, from, last, b[0] as u16, |i| {
+                (1..n).all(|j| a[i + j - 1] == b[j] as u16)
+            }),
+            // Uma string Latin-1 não contém o que só cabe em UTF-16.
+            (JsString::Latin1(_), JsString::Utf16(_)) => None,
+        }
     }
 
     pub fn last_index_of(&self, needle: &JsString, from: usize) -> Option<usize> {

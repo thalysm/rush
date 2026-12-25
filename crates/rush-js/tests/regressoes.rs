@@ -463,3 +463,24 @@ fn arrays_tipados_copiam_em_bloco() {
         ("class T extends Uint8Array { static get [Symbol.species]() { return function (n) { return new Uint8Array(n + 2) } } } return [new T([1, 2, 3]).slice(1), new Uint8Array(Uint8Array.of(9, 8, 7, 6).buffer, 1, 2).slice()].join(' ')", "2,3,0,0 8,7"),
     ]);
 }
+
+/// `Array.from`/`Array.of` seguem o construtor de quem chama e fecham o
+/// iterador quando a função falha: é o que as bibliotecas de compatibilidade
+/// conferem antes de trocar as nativas por versões lentas.
+#[test]
+fn as_nativas_passam_no_teste_das_bibliotecas() {
+    check(&[
+        ("let fim = 0; const it = { next: () => ({ value: 1, done: false }), return() { fim++; return {} }, [Symbol.iterator]() { return this } }; try { Array.from(it, () => { throw 2 }) } catch (e) { return e + ' ' + fim }", "2 1"),
+        ("function F(n) { this.n = n } const a = Array.of.call(F, 7, 8), b = Array.from.call(F, [5]), c = Array.from.call(F, { length: 1, 0: 'x' }); return [a instanceof F, a.n, a.length, a[1], b instanceof F, b.n, b[0], c.n, c[0]].join()", "true,2,2,8,true,,5,1,x"),
+        ("class A extends Array {} return [A.from('ab', (x, i) => x + i) instanceof A, A.of(3).length, A.from('ab', (x, i) => x + i).join(), Array.from({ length: 3 }, (_, i) => i * 2).join()].join('|')", "true|1|a0,b1|0,2,4"),
+        // Item a item: a função roda antes de o próximo ser pedido.
+        ("const s = []; function* g() { s.push('g1'); yield 1; s.push('g2'); yield 2 } Array.from(g(), x => s.push('f' + x)); return s.join()", "g1,f1,g2,f2"),
+        ("const r = []; for (const m of ['push', 'unshift', 'pop', 'shift']) try { Object.defineProperty([], 'length', { writable: false })[m](); r.push('não') } catch (e) { r.push(e.name) } return r.join()", "TypeError,TypeError,TypeError,TypeError"),
+        ("const a = Object.defineProperty([1], 'length', { writable: false }); return [Reflect.defineProperty(a, 'length', { value: 1 }), Reflect.defineProperty(a, 'length', { value: 0 }), Reflect.defineProperty(a, 'length', { writable: true }), Reflect.set(a, 'length', 1), a.length].join()", "true,false,false,false,1"),
+        ("return [''.trimLeft === ''.trimStart, ''.trimRight.name, ' a '.trimLeft() + '|'].join()", "true,trimEnd,a |"),
+        ("try { Reflect.construct(function () {}) } catch (e) { return e.name }", "TypeError"),
+        // Busca de texto em cada par de codificações, com começos falsos.
+        ("return ['aaab'.indexOf('ab'), 'aab'.indexOf('ab', 2), 'ab'.indexOf('ab', 9), 'x😀aab'.indexOf('ab'), 'x😀😀!'.indexOf('😀!'), 'çé'.indexOf('é'), 'abc'.indexOf('😀'), 'abc'.indexOf('', 7), 'aa'.indexOf('aaa')].join()", "2,-1,-1,4,3,1,-1,3,-1"),
+        ("return ['a,b,,c'.split(',').join('|'), 'a, b,c'.split(', ').join('|'), '😀,é'.split(',').join('|'), 'a'.split('ab').length, 'a,b'.split(',', 1).join('|'), ','.split(',').length, ''.split(',').length, 'a1b'.split(1).join('|')].join(' ')", "a|b||c a|b,c 😀|é 1 a 2 1 a|b"),
+    ]);
+}

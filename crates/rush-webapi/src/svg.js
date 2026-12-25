@@ -366,7 +366,7 @@
         replaceItem: function (x, i) { var a = at(this, i); x = enter(this, x); a[i] = x; save(this); return x; },
         removeItem: function (i) { var a = at(this, i), x = a[i]; a.splice(i, 1); save(this); return x; }
       });
-      def(C.prototype, Symbol.iterator, function () { return items(this).slice()[Symbol.iterator](); });
+      def(C.prototype, Symbol.iterator, Array.prototype.values);
       return function (get, put) {
         var l = Object.create(C.prototype);
         def(l, '__t', get); def(l, '__put', put); def(l, '__s', { text: null, items: [] });

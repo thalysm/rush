@@ -328,14 +328,10 @@
   });
   if (typeof G.DOMTokenList === 'function') {
     var TLP = G.DOMTokenList.prototype;
-    methods(TLP, {
-      values: function () { return this.__tokens()[Symbol.iterator](); },
-      keys: function () { return this.__tokens().map(function (_, i) { return i; })[Symbol.iterator](); },
-      entries: function () { return this.__tokens().map(function (v, i) { return [i, v]; })[Symbol.iterator](); },
-      forEach: function (fn, thisArg) {
-        var list = this.__tokens();
-        for (var i = 0; i < list.length; i++) fn.call(thisArg, list[i], i, this);
-      }
+    // As de `Array`, as mesmas funções (Web IDL § 3.7.9): bibliotecas
+    // comparam, e trocam as do navegador se forem outras.
+    ['values', 'keys', 'entries', 'forEach'].forEach(function (k) {
+      Object.defineProperty(TLP, k, { value: Array.prototype[k], writable: true, enumerable: true, configurable: true });
     });
     def(TLP, Symbol.iterator, TLP.values);
   }

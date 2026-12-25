@@ -284,11 +284,38 @@ fn is_array(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     Ok(Value::Bool(rt.is_array_r(arg(args, 0))?))
 }
 
-fn of(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    Ok(Value::Object(new_array(rt, args.to_vec())))
+/// O construtor que `Array.of` e `Array.from` usam: `this`, se é um. `None`:
+/// o `Array` deste realm.
+fn maker(rt: &Runtime, this: Value) -> Option<Value> {
+    let plain = matches!(this, Value::Object(o) if Some(o) == rt.realm.array_ctor);
+    (!plain && rt.is_constructor(this)).then_some(this)
 }
 
-fn from(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+/// Um resultado novo para `put` e `put_len`, enraizado até o chamador soltar.
+fn made(rt: &mut Runtime, ctor: Option<Value>, len: Option<usize>) -> Result<Value, Value> {
+    let a = match ctor {
+        Some(c) => {
+            let n = len.map(|n| Value::Number(n as f64));
+            rt.construct_with(c, n.as_slice(), c)?
+        }
+        None => Value::Object(new_array(rt, Vec::new())),
+    };
+    Ok(rt.temp_root(a))
+}
+
+fn of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let Some(c) = maker(rt, this) else {
+        return Ok(Value::Object(new_array(rt, args.to_vec())));
+    };
+    let a = made(rt, Some(c), Some(args.len()))?;
+    for (i, &v) in args.iter().enumerate() {
+        put(rt, a, i, v)?;
+    }
+    put_len(rt, a, args.len())?;
+    Ok(a)
+}
+
+fn from(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let src = arg(args, 0);
     let mapf = arg(args, 1);
     let this_arg = arg(args, 2);
@@ -299,31 +326,48 @@ fn from(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         let d = super::console::inspect(rt, src);
         return Err(rt.type_error(&format!("{d} is not iterable")));
     }
+    let ctor = maker(rt, this);
     let ik = Key::Sym(rt.syms.iterator);
     let iter_fn = rt.get_prop(src, ik)?;
-    let items = if !iter_fn.is_nullish() {
-        rt.iterate_to_vec(src)?
-    } else {
-        let n = length_of(rt, src)?;
-        check_len(rt, n)?;
-        let mut v = Vec::with_capacity(n);
-        for i in 0..n {
-            let x = get_index(rt, src, i)?;
-            rt.temp_root(x);
-            v.push(x);
-        }
-        v
-    };
-    let a = new_array(rt, items);
-    if !mapf.is_undefined() {
-        let n = rt.heap.obj(a).elements().len();
-        for i in 0..n {
-            let x = rt.heap.obj(a).elements().at(i);
-            let r = rt.call_function(mapf, this_arg, &[x, Value::Number(i as f64)])?;
-            rt.heap.obj_mut(a).elements_mut().set(i, r);
-        }
+    let listed = !iter_fn.is_nullish();
+    // O caso comum: um Array deste realm, sem função.
+    if listed && mapf.is_undefined() && ctor.is_none() {
+        let items = rt.iterate_to_vec(src)?;
+        return Ok(Value::Object(new_array(rt, items)));
     }
-    Ok(Value::Object(a))
+    let mut i = 0;
+    let mut add = |rt: &mut Runtime, a: Value, x: Value| -> Result<(), Value> {
+        let x = if mapf.is_undefined() {
+            x
+        } else {
+            let r = rt.call_function(mapf, this_arg, &[x, Value::Number(i as f64)])?;
+            rt.temp_root(r)
+        };
+        put(rt, a, i, x)?;
+        i += 1;
+        Ok(())
+    };
+    if listed {
+        let a = made(rt, ctor, None)?;
+        // Um erro no meio fecha o iterador.
+        rt.for_each_item(src, |rt, x| add(rt, a, x))?;
+        put_len(rt, a, i)?;
+        return Ok(a);
+    }
+    let n = length_of(rt, src)?;
+    if ctor.is_none() {
+        check_len(rt, n)?;
+    }
+    let a = made(rt, ctor, Some(n))?;
+    let mark = rt.temp_roots.len();
+    for k in 0..n {
+        let x = get_index(rt, src, k)?;
+        rt.temp_root(x);
+        add(rt, a, x)?;
+        rt.temp_roots.truncate(mark);
+    }
+    put_len(rt, a, n)?;
+    Ok(a)
 }
 
 // --------------------------------------------------- pilha e fila

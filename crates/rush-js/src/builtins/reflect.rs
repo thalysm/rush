@@ -123,6 +123,9 @@ fn construct(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         let d = super::console::inspect(rt, nt);
         return Err(rt.type_error(&format!("{d} is not a constructor")));
     }
+    if !arg(args, 1).is_object() {
+        return Err(rt.type_error("CreateListFromArrayLike called on non-object"));
+    }
     let list = super::function::list_from_array_like(rt, arg(args, 1))?;
     rt.construct_with(f, &list, nt)
 }

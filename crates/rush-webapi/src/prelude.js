@@ -760,7 +760,8 @@
       def(this, '_l', l.map(function (x) { return x[0]; }));
       this._sync();
     },
-    forEach: function (f, thisArg) { var l = this._l.slice(); for (var i = 0; i < l.length; i++) f.call(thisArg, l[i][1], l[i][0], this); },
+    // A lista é viva: o que a função tira ou põe conta para o resto.
+    forEach: function (f, thisArg) { for (var i = 0; i < this._l.length; i++) f.call(thisArg, this._l[i][1], this._l[i][0], this); },
     keys: function () { return this._l.map(function (p) { return p[0]; })[G.Symbol.iterator](); },
     values: function () { return this._l.map(function (p) { return p[1]; })[G.Symbol.iterator](); },
     entries: function () { return this._l.map(function (p) { return [p[0], p[1]]; })[G.Symbol.iterator](); },
@@ -795,8 +796,9 @@
     toString: function () { return this._p[0]; },
     toJSON: function () { return this._p[0]; }
   });
-  URL.canParse = function (u, b) { return !!N.urlParse(String(u), b === undefined ? undefined : String(b)); };
-  URL.parse = function (u, b) { try { return new URL(u, b); } catch (e) { return null; } };
+  function needUrl(n, name) { if (!n) throw new TypeError("Failed to execute '" + name + "' on 'URL': 1 argument required, but only 0 present."); }
+  URL.canParse = function canParse(u) { needUrl(arguments.length, 'canParse'); var b = arguments[1]; return !!N.urlParse(String(u), b === undefined ? undefined : String(b)); };
+  URL.parse = function parse(u) { needUrl(arguments.length, 'parse'); try { return new URL(u, arguments[1]); } catch (e) { return null; } };
   var blobUrls = {};
   URL.createObjectURL = function (b) { 
     if (!(b instanceof G.Blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
@@ -994,7 +996,7 @@
       item: function (i) { var l = privOf(this, kind).list; i = Number(i) >>> 0; return i < l.length ? l[i] : null; },
       namedItem: function (n) { var l = privOf(this, kind).list; n = String(n); for (var i = 0; i < l.length; i++) if (l[i].name === n || l[i].type === n) return l[i]; return null; }
     });
-    def(P, Symbol.iterator, function () { return privOf(this, kind).list.slice()[Symbol.iterator](); });
+    def(P, Symbol.iterator, Array.prototype.values);
     var o = Object.create(P);
     priv.set(o, { kind: kind, list: [] });
     return o;
@@ -2457,7 +2459,7 @@
       fireSimple(this, 'removesourcebuffer');
     }
   });
-  SourceBufferList.prototype[Symbol.iterator] = function () { return this._a.slice()[Symbol.iterator](); };
+  def(SourceBufferList.prototype, Symbol.iterator, Array.prototype.values);
   G.SourceBufferList = SourceBufferList;
   'addsourcebuffer removesourcebuffer'.split(' ').forEach(function (t) { defineHandler(SourceBufferList.prototype, t); });
 

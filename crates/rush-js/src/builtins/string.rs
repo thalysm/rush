@@ -1,11 +1,11 @@
 //! `String` e `String.prototype` (sobre unidades UTF-16, como o JS).
 
-use crate::heap::{ArrayIter, IterKind, ObjKind, Object, CONFIGURABLE};
+use crate::heap::{ArrayIter, IterKind, NativeFn, ObjKind, Object, CONFIGURABLE, HIDDEN};
 use crate::string::{is_js_whitespace, map_case};
 use crate::value::{Key, StrRef, Value};
 use crate::vm::Runtime;
 
-use super::{arg, constructor, method, relative_index, sym_method, NResult};
+use super::{arg, constructor, key, method, relative_index, sym_method, NResult};
 
 pub(crate) fn init(rt: &mut Runtime) {
     let op = rt.realm.object_proto;
@@ -37,10 +37,15 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, sp, "toLocaleUpperCase", to_upper, 0);
     method(rt, sp, "toLocaleLowerCase", to_lower, 0);
     method(rt, sp, "trim", trim, 0);
-    method(rt, sp, "trimStart", trim_start, 0);
-    method(rt, sp, "trimEnd", trim_end, 0);
-    method(rt, sp, "trimLeft", trim_start, 0);
-    method(rt, sp, "trimRight", trim_end, 0);
+    // Os nomes antigos são a mesma função (ECMA-262 § B.2.2).
+    for (name, old, f) in [
+        ("trimStart", "trimLeft", trim_start as NativeFn),
+        ("trimEnd", "trimRight", trim_end),
+    ] {
+        let fo = method(rt, sp, name, f, 0);
+        let k = key(rt, old);
+        rt.define_data(sp, k, Value::Object(fo), HIDDEN);
+    }
     method(rt, sp, "replace", replace, 2);
     method(rt, sp, "replaceAll", replace_all, 2);
     method(rt, sp, "repeat", repeat, 1);
@@ -416,8 +421,8 @@ fn split(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         rt.heap.obj_mut(a).elements_mut().push(Value::String(s));
         return Ok(Value::Object(a));
     }
-    let h = rt.heap.str(s).to_units();
-    let n = arg_units(rt, sep)?;
+    let sep = rt.to_string(sep)?;
+    let (h, n) = (rt.heap.str(s), rt.heap.str(sep));
     let mut parts: Vec<(usize, usize)> = Vec::new();
     if n.is_empty() {
         for i in 0..h.len().min(limit) {
@@ -425,7 +430,7 @@ fn split(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         }
     } else {
         let mut start = 0;
-        while let Some(i) = find(&h, &n, start) {
+        while let Some(i) = h.index_of(n, start) {
             if parts.len() >= limit {
                 break;
             }

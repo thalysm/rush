@@ -336,3 +336,36 @@ fn cada_modulo_da_pagina_roda() {
     });
     assert_eq!(eval(&mut w, &mut p, "r.join()"), format!("1,{URL},2,2"));
 }
+
+/// Milhares de coleções guardadas ao mesmo tempo: cada uma continua a ser o
+/// mesmo objeto, e pedir mais uma não custa varrer todas as outras.
+#[test]
+fn milhares_de_colecoes_vivas_nao_travam_a_pagina() {
+    let (mut p, mut w) = page("<body></body>");
+    let t = Instant::now();
+    let r = eval(
+        &mut w,
+        &mut p,
+        "(() => { const els = [], kept = []; for (let i = 0; i < 20000; i++) { const e = document.createElement('p'); e.id = 'n' + i; els.push(e); kept.push(e.children, e.attributes); } return els.every((e, i) => e.children === kept[2 * i] && e.attributes === kept[2 * i + 1] && e.attributes[0].value === 'n' + i) + ' ' + kept.length })()",
+    );
+    assert_eq!(r, "true 40000");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+/// `DOMTokenList`, `URLSearchParams` e as listas de fora do DOM usam as
+/// funções de `Array`, que é o que as bibliotecas conferem.
+#[test]
+fn listas_da_web_usam_as_funcoes_de_array() {
+    check(
+        "<body class='a b'></body>",
+        "var u = new URL('https://x.test/?a=1&b=2&c=3'), s = ''; u.searchParams.forEach((v, k) => { u.searchParams.delete('b'); s += k + v })",
+        &[
+            ("['values', 'keys', 'entries', 'forEach', Symbol.iterator].every(k => DOMTokenList.prototype[k] === Array.prototype[k === Symbol.iterator ? 'values' : k])", "true"),
+            ("[...document.body.classList].join() + [...document.body.classList.entries()]", "a,b0,a,1,b"),
+            ("PluginArray.prototype[Symbol.iterator] === [][Symbol.iterator] && [...navigator.plugins].length === navigator.plugins.length", "true"),
+            ("s + ' ' + u.search", "a1c3 ?a=1&c=3"),
+            ("[URL.canParse.length, URL.canParse('x', 'https://a.b'), URL.parse('x')].join()", "1,true,"),
+            ("try { URL.canParse() } catch (e) { e.name }", "TypeError"),
+        ],
+    );
+}

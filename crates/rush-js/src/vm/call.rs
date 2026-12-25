@@ -689,6 +689,32 @@ impl Runtime {
         }
     }
 
+    /// Coleção do embutidor (`HTMLCollection`, `NodeList`...) percorrida pelo
+    /// iterador de `Array` intacto: dá para ler pelos índices, sem criar o
+    /// iterador nem passar por `next`.
+    fn is_plain_list(&mut self, v: Value) -> JsResult<bool> {
+        let Value::Object(o) = v else {
+            return Ok(false);
+        };
+        if !matches!(&self.heap.obj(o).kind, ObjKind::Proxy(p) if p.native.is_some()) {
+            return Ok(false);
+        }
+        let (Some(av), Some(aip), Some(an)) = (
+            self.realm.array_values,
+            self.realm.array_iter_proto,
+            self.realm.array_iter_next,
+        ) else {
+            return Ok(false);
+        };
+        let nk = self.atoms.next;
+        let next = super::props::get_data_quiet(self, aip, nk);
+        if !matches!(next, Some(Value::Object(x)) if x == an) {
+            return Ok(false);
+        }
+        let ik = Key::Sym(self.syms.iterator);
+        Ok(matches!(self.get_prop(v, ik)?, Value::Object(x) if x == av))
+    }
+
     pub(crate) fn new_array_iter(&mut self, target: Value, kind: IterKind) -> Value {
         let proto = self.realm.array_iter_proto;
         Value::Object(self.alloc_obj(Object::new(
@@ -878,6 +904,16 @@ impl Runtime {
                 let els: Vec<Value> = self.heap.obj(o).elements().to_vec_filled();
                 return Ok(els);
             }
+        }
+        if self.is_plain_list(v)? {
+            let n = crate::builtins::length_of(self, v)?;
+            let mut out = Vec::new();
+            for i in 0..n {
+                let x = crate::builtins::get_index(self, v, i)?;
+                self.temp_roots.push(x);
+                out.push(x);
+            }
+            return Ok(out);
         }
         let (it, next) = self.get_iterator(v)?;
         let mark = self.temp_roots.len();

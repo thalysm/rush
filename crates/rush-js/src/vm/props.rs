@@ -631,6 +631,10 @@ impl Runtime {
                 if cur != o || !own {
                     break;
                 }
+                // `length` só de leitura recusa até o valor que já tem.
+                if ob.elems_frozen() {
+                    return Ok(false);
+                }
                 return self.set_array_length(o, v);
             }
             if let ObjKind::String(s) = ob.kind {
@@ -765,7 +769,14 @@ impl Runtime {
         }
         let ob = self.heap.obj(o);
         if matches!(ob.kind, ObjKind::Array) && key == self.atoms.length {
+            let fixed = ob.elems_frozen();
+            if fixed && d.writable == Some(true) {
+                return Ok(false);
+            }
             if let Some(v) = d.value {
+                if fixed {
+                    return Ok(self.to_number(v)? == self.heap.obj(o).elements().len() as f64);
+                }
                 self.set_array_length(o, v)?;
             }
             if d.writable == Some(false) {
