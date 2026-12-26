@@ -7,12 +7,12 @@
 //! de tratamento (não há genéricos em JS).
 
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Nome interno compartilhado (identificadores e chaves de propriedade).
-pub type Atom = Rc<str>;
+pub type Atom = Arc<str>;
 /// Texto de string JS: unidades UTF-16 (pode ter surrogates soltos).
-pub type JsStr = Rc<[u16]>;
+pub type JsStr = Arc<[u16]>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum P {
@@ -179,7 +179,7 @@ impl Interner {
         if let Some(a) = self.set.get(s) {
             return a.clone();
         }
-        let a: Atom = Rc::from(s);
+        let a: Atom = Arc::from(s);
         self.set.insert(a.clone());
         a
     }

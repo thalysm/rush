@@ -408,7 +408,27 @@ struct OwnedIndex {
     parts: Vec<IdxRef>,
 }
 
+thread_local! {
+    /// O último índice das folhas de um documento: a tela e a leitura de
+    /// geometria do JS calculam sobre as mesmas folhas, e cada uma montava o
+    /// seu.
+    static LAST_INDEX: std::cell::RefCell<std::sync::Weak<OwnedIndex>> =
+        std::cell::RefCell::default();
+}
+
 impl OwnedIndex {
+    /// O índice destas folhas: o último montado nesta thread, se é o delas.
+    fn shared(doc: &Document, author: &[Stylesheet], env: &MediaEnv) -> Arc<OwnedIndex> {
+        let key = IndexKey::of(doc, author, env);
+        let last = LAST_INDEX.with(|l| l.borrow().upgrade());
+        if let Some(ix) = last.filter(|ix| ix.key == key) {
+            return ix;
+        }
+        let ix = Arc::new(OwnedIndex::build(doc, author, env));
+        LAST_INDEX.with(|l| *l.borrow_mut() = Arc::downgrade(&ix));
+        ix
+    }
+
     fn build(doc: &Document, author: &[Stylesheet], env: &MediaEnv) -> OwnedIndex {
         let mut ix = OwnedIndex {
             key: IndexKey::of(doc, author, env),
@@ -2067,7 +2087,7 @@ struct Inherit<'s> {
 impl<'a> Cascade<'a> {
     fn new(doc: &'a Document, author: &'a [Stylesheet], ctx: &StyleContext) -> Self {
         let env = media_env(ctx);
-        let owned = Arc::new(OwnedIndex::build(doc, author, &env));
+        let owned = OwnedIndex::shared(doc, author, &env);
         Self::with_index(doc, author, ctx, owned)
     }
 
@@ -3304,7 +3324,7 @@ pub fn restyle(
     let owned = match memo.index.as_ref().filter(|ix| ix.key == key) {
         Some(ix) => ix.clone(),
         None => {
-            let ix = Arc::new(OwnedIndex::build(doc, author, &env));
+            let ix = OwnedIndex::shared(doc, author, &env);
             if debug_style() {
                 eprintln!(
                     "[estilo] índice de regras refeito no recálculo parcial ({:.1} ms)",
@@ -3817,6 +3837,7 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "font-variant-caps" => s.font_variants.caps = src.font_variants.caps,
         "font-kerning" => s.font_variants.kerning = src.font_variants.kerning,
         "font-variation-settings" => s.font_variants.variations = src.font_variants.variations,
+        "font-stretch" | "font-width" => s.font_variants.stretch = src.font_variants.stretch,
         "font-optical-sizing"
         | "font-synthesis"
         | "font-synthesis-weight"

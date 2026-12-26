@@ -7,7 +7,7 @@
 //! sob demanda, e repetem a análise do próprio corpo.
 //!
 //! Os escopos são identificados pelo endereço do nó da AST (estável, pois a
-//! AST é imutável e fica viva num `Rc` enquanto houver código que a use).
+//! AST é imutável e fica viva num `Arc` enquanto houver código que a use).
 
 use std::collections::{HashMap, HashSet};
 
@@ -225,7 +225,7 @@ pub(crate) fn lexical_decls(stmts: &[Stmt], fn_top: bool, out: &mut Vec<(Atom, L
 }
 
 /// Funções declaradas diretamente na lista (para criar na entrada do escopo).
-pub(crate) fn fn_decls(stmts: &[Stmt]) -> Vec<&std::rc::Rc<Function>> {
+pub(crate) fn fn_decls(stmts: &[Stmt]) -> Vec<&std::sync::Arc<Function>> {
     let mut v = Vec::new();
     for s in stmts {
         if let StmtKind::Func(f) = &unwrap_decl(s).kind {
@@ -599,7 +599,7 @@ impl Resolver {
         }
     }
 
-    fn class(&mut self, c: &std::rc::Rc<Class>) {
+    fn class(&mut self, c: &std::sync::Arc<Class>) {
         let mut names = Vec::new();
         if let Some(n) = &c.name {
             names.push(n.clone());

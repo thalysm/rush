@@ -480,6 +480,9 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
     }
 }
 
+/// Trocas de folha até [`Invalidation::replace`] começar de novo.
+const STALE_MAX: u32 = 32;
+
 /// Índice das características que alcançam outros elementos.
 #[derive(Clone, Debug, Default)]
 pub struct Invalidation {
@@ -511,6 +514,8 @@ pub struct Invalidation {
     empty: Gates,
     /// Primeiro seletor que ligou `children_deep`/`any_has` (depuração).
     reason: Option<String>,
+    /// Quantas vezes regras saíram desde que o índice foi montado.
+    stale: u32,
     /// Sujeito do seletor que está entrando no índice.
     subject: Targets,
     /// Classes e ids que ele exige.
@@ -526,6 +531,24 @@ impl Invalidation {
         out.add_rules(&crate::quirks_sheet().rules);
         out.extend(author);
         out
+    }
+
+    /// Regras saíram (e talvez outras entraram). O que as antigas liam fica:
+    /// sobra só faz conferir alguém à toa, e refazer tudo a cada folha que um
+    /// componente troca custava dezenas de milissegundos. De tempos em tempos
+    /// começa de novo. `true`: chame [`Invalidation::learn`].
+    pub fn replace(&mut self, author: &[Stylesheet], added: &[Stylesheet]) -> bool {
+        self.stale += 1;
+        if self.stale < STALE_MAX {
+            return self.extend(added);
+        }
+        *self = Invalidation::new(author);
+        true
+    }
+
+    /// Acabou de ser montado, sem sobra de regras que saíram.
+    pub fn fresh(&self) -> bool {
+        self.stale == 0
     }
 
     /// Acrescenta o que folhas novas leem. `true` se elas trazem um `:has()`

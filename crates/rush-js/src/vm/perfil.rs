@@ -112,7 +112,7 @@ fn print_profile() {
             let mut v: Vec<_> = m.iter().collect();
             v.sort_by(|a, b| b.1.cmp(a.1));
             eprintln!("[perfil] tempo {title} (JS: {all} ms)");
-            for (k, n) in v.iter().take(45) {
+            for (k, n) in v.iter().take(200) {
                 eprintln!("[perfil] {n:6} ms  {k}");
             }
         }

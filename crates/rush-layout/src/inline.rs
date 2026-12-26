@@ -1281,10 +1281,11 @@ impl<'a> Lay<'a> {
             indent += m.map_or(0.0, |m| m.w + m.gap);
         }
         let limit = self.balance(cs, &mut run, y, w, indent);
-        let max_lines = cs
-            .ext()
-            .line_clamp
-            .map_or(usize::MAX, |n| n.max(1) as usize);
+        let max_lines = match (cs.ext().line_clamp, self.clamp) {
+            (Some(n), _) => n.max(1) as usize,
+            (None, (n, of)) if n > 0 && of == container => n as usize,
+            _ => usize::MAX,
+        };
         let ellipsis = cs.overflow[0] && cs.ext().text_overflow_ellipsis;
         let mut lines = 0usize;
         let mut hidden = false;

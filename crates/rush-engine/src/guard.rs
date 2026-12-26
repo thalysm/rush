@@ -122,6 +122,10 @@ impl ResourceLoader for Guarded {
         self.inner.compile_later(key, src)
     }
 
+    fn prepare_code(&self, src: &str) {
+        self.inner.prepare_code(src)
+    }
+
     fn request(&self, req: &Request) -> Result<Response, String> {
         let req = self.before(req)?;
         let resp = self.inner.request(&req)?;

@@ -3,6 +3,7 @@
 //! automáticas.
 
 use super::*;
+use crate::intrinsic::px_len;
 
 /// Medidas de um item flex no eixo principal.
 #[derive(Clone, Copy, Debug)]
@@ -255,7 +256,16 @@ impl<'a> Lay<'a> {
         let min = match s.min_width {
             Len::Auto if s.clips() => bp,
             Len::Auto => {
-                let mc = px_edges(min_c).min(content);
+                // Com `width`, o mínimo ainda é o do conteúdo: uma caixa de
+                // 300 px com uma palavra dentro encolhe até a palavra.
+                let inner = match self.doc.element(it.node) {
+                    Some(e) if spec_w.is_some() => {
+                        let own = self.own_widths(it.node, e, s).0;
+                        px_edges(own + px_len(s.margin[LEFT]) + px_len(s.margin[RIGHT]))
+                    }
+                    _ => px_edges(min_c),
+                };
+                let mc = inner.min(content.max(spec_w.unwrap_or(0.0)));
                 spec_w.map_or(mc, |sw| mc.min(sw)).min(max)
             }
             l => width(l).unwrap_or(0.0),

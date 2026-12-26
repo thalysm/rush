@@ -3157,3 +3157,50 @@ fn ranked_items_sort_like_a_stable_sort() {
         assert_eq!(got, slow, "{len}");
     }
 }
+
+/// `line-clamp` num bloco cujo texto está dentro de outro bloco (os títulos
+/// do YouTube): corta igual, e só quando esse é o único filho.
+#[test]
+fn line_clamp_reaches_the_only_block_inside() {
+    let css = "h3{margin:0;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;\
+               -webkit-box-orient:vertical} a{display:block}";
+    let rows = |html: &str| {
+        let t = lay(html, css, 80.0);
+        let shown = texts(&t);
+        let last = shown.iter().map(|x| x.1).fold(0.0, f32::max);
+        let cut = shown.iter().any(|x| x.2.contains('\u{2026}'));
+        (shown.iter().filter(|x| x.1 == last).count(), last, cut)
+    };
+    let text = "aaaaaaa bbbbbbb ccccccc ddddddd";
+    let plain = rows(&format!("<h3>{text}</h3>"));
+    assert!(plain.2);
+    let inner = rows(&format!("<h3> <a><span>{text}</span></a> </h3>"));
+    assert_eq!(inner, plain);
+    let two = rows(&format!("<h3><a>{text}</a><a>x</a></h3>"));
+    assert!(!two.2);
+}
+
+/// O mínimo automático de um item flex com `width` é o do conteúdo: ele
+/// encolhe abaixo da largura pedida, mas não corta uma palavra.
+#[test]
+fn flex_items_with_a_width_still_shrink() {
+    let xs = |html: &str| {
+        let css = "#f{display:flex;width:100px} #f>*{flex-shrink:1} \
+                   .w{width:80px} .big{width:200px} svg{display:block}";
+        let t = lay(html, css, 400.0);
+        texts(&t).iter().map(|x| x.0).collect::<Vec<_>>()
+    };
+    let start = xs("<div id=f><div>a</div></div>")[0];
+    // 80 + 80 em 100: cada um fica com 50.
+    let v = xs("<div id=f><div class=w>a</div><div class=w>b</div></div>");
+    assert_eq!(v, [start, start + 50.0]);
+    // A palavra de 10 letras (80 px) não cabe em menos.
+    let v = xs("<div id=f><div class=big>aaaaaaaaaa</div><div class=big>b</div></div>");
+    assert_eq!(v, [start, start + 80.0]);
+    // Um desenho em `%` não segura a caixa (os ícones do YouTube).
+    let icon = "<div style='width:24px'><svg width=24 height=24 style='width:100%'></svg></div>";
+    let v = xs(&format!(
+        "<div id=f><div style='display:flex;width:12px;flex:none'>{icon}</div><div>b</div></div>"
+    ));
+    assert_eq!(v, [start + 12.0]);
+}

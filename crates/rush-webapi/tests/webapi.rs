@@ -2244,3 +2244,14 @@ fn intersection_observer_margins_and_thresholds() {
         assert_eq!(got != "SyntaxError", ok, "{margin}: {got}");
     }
 }
+
+#[test]
+fn computed_style_reads_lower_case_webkit_names() {
+    let (mut page, mut web) = page_with(
+        "<style>p{-webkit-line-clamp:2;font-stretch:condensed}</style><p>x",
+        &[],
+    );
+    let js = "var c = getComputedStyle(document.querySelector('p')); \
+              c.webkitLineClamp + ' ' + c.WebkitLineClamp + ' ' + c.fontStretch";
+    assert_eq!(eval(&mut page, &mut web, js), "2 2 75%");
+}

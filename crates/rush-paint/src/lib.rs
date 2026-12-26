@@ -3563,6 +3563,7 @@ fn font_key(f: &FontSpec) -> u64 {
     std::hash::Hash::hash(&f.features.mask, &mut h);
     std::hash::Hash::hash(&f.features.extra, &mut h);
     std::hash::Hash::hash(&f.features.variations, &mut h);
+    std::hash::Hash::hash(&f.features.stretch, &mut h);
     std::hash::Hash::hash(&f.features.flags, &mut h);
     h.finish()
 }

@@ -5,7 +5,7 @@
 
 use super::*;
 
-fn px_len(l: Len) -> f32 {
+pub(crate) fn px_len(l: Len) -> f32 {
     match l {
         Len::Px(v) => v,
         _ => 0.0,
@@ -96,7 +96,12 @@ impl<'a> Lay<'a> {
 
     /// (min-content, max-content) da border box pelo que há dentro dela, sem
     /// olhar `width`, `min-width` e `max-width`.
-    fn own_widths(&self, node: NodeId, e: &ElementData, s: &'a ComputedStyle) -> (f32, f32) {
+    pub(crate) fn own_widths(
+        &self,
+        node: NodeId,
+        e: &ElementData,
+        s: &'a ComputedStyle,
+    ) -> (f32, f32) {
         let bp = px_edges(s);
         let (min, max) = if self.is_replaced(node) {
             let w = self

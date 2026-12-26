@@ -54,6 +54,8 @@ impl Child {
         None
     }
 
+    pub fn set_front(&self, _front: bool) {}
+
     pub fn kill(&self) {
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();

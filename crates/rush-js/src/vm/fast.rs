@@ -42,7 +42,7 @@ impl Runtime {
     /// Chamada de uma função comum já compilada: monta o frame e devolve
     /// `true`. `false` (nada mudou): é do caminho completo (`setup_call`).
     #[inline]
-    fn enter_plain(&mut self, fidx: usize, argc: usize, ret: usize) -> bool {
+    pub(super) fn enter_plain(&mut self, fidx: usize, argc: usize, ret: usize) -> bool {
         let Value::Object(fo) = self.stack[fidx] else {
             return false;
         };
@@ -84,9 +84,8 @@ impl Runtime {
         let base = fidx + 2;
         let have = argc.min(code.n_params as usize);
         self.stack.truncate(base + have);
-        for _ in have..code.n_regs as usize {
-            self.stack.push(Value::Undefined);
-        }
+        self.stack
+            .resize(base + code.n_regs as usize, Value::Undefined);
         if let Some(top) = self.frames.last_mut() {
             top.pc = ret;
         }
@@ -284,7 +283,9 @@ impl Runtime {
                     let [.., Value::Object(o), v] = self.stack[..] else {
                         return ip;
                     };
-                    if !self.ic_set(o, code.sites[s as usize].ic.get(), v) {
+                    let site = &code.sites[s as usize];
+                    let ic = site.ic.get();
+                    if !self.ic_set(o, ic, v) && !self.add_by_ic(o, site.key, ic, v) {
                         return ip;
                     }
                     self.stack.pop();
@@ -452,8 +453,20 @@ impl Runtime {
                     return self.frames[fi - 1].pc;
                 }
                 Op::GetElem => {
-                    let [.., obj, Value::Number(n)] = self.stack[..] else {
-                        return ip;
+                    let (obj, n) = match self.stack[..] {
+                        [.., obj, Value::Number(n)] => (obj, n),
+                        [.., Value::Object(o), Value::String(k)] => {
+                            let Some(v) = self.elem_by_name(o, k) else {
+                                return ip;
+                            };
+                            self.stack.pop();
+                            if let Some(t) = self.stack.last_mut() {
+                                *t = v;
+                            }
+                            ip = next;
+                            continue;
+                        }
+                        _ => return ip,
                     };
                     let i = n as usize;
                     if i as f64 != n {
@@ -478,6 +491,43 @@ impl Runtime {
                             }
                         }
                         _ => return ip,
+                    }
+                }
+                Op::GetElemMethod => {
+                    let [.., Value::Object(o), Value::String(k)] = self.stack[..] else {
+                        return ip;
+                    };
+                    let Some(f) = self.elem_by_name(o, k) else {
+                        return ip;
+                    };
+                    if let [.., a, b] = &mut self.stack[..] {
+                        *a = f;
+                        *b = Value::Object(o);
+                    }
+                }
+                Op::SetElem => {
+                    let [.., Value::Object(o), k, v] = self.stack[..] else {
+                        return ip;
+                    };
+                    let done = match k {
+                        Value::Number(n) => {
+                            let i = n as usize;
+                            let ob = self.heap.obj_mut(o);
+                            i as f64 == n
+                                && ob.elements().has(i)
+                                && !ob.elems_frozen()
+                                && ob.elements_mut().set_existing(i, v)
+                        }
+                        Value::String(k) => self.store_by_name(o, k, v),
+                        _ => false,
+                    };
+                    if !done {
+                        return ip;
+                    }
+                    let l = self.stack.len() - 2;
+                    self.stack.truncate(l);
+                    if let Some(t) = self.stack.last_mut() {
+                        *t = v;
                     }
                 }
                 Op::DefineField(s) => {

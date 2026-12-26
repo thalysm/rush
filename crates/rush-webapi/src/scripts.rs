@@ -139,16 +139,17 @@ fn fetch_script(s: &mut State, idx: usize, url: &str) {
     }
     s.script_cache.insert(url.to_string(), None);
     s.script_waiters.push((url.to_string(), idx));
-    s.request_script(url, asker, crate::net::PRIO_HIGH);
+    let classic = !s.scripts[idx].module;
+    s.request_script(url, asker, crate::net::PRIO_HIGH, classic);
 }
 
 /// `<link rel=modulepreload>` e afins, descrito por `by`: começa a buscar já.
-pub(crate) fn prefetch(s: &mut State, url: &str, by: rush_csp::Asker) {
+pub(crate) fn prefetch(s: &mut State, url: &str, by: rush_csp::Asker, classic: bool) {
     if s.script_cache.contains_key(url) || !s.policy.allows(rush_csp::Kind::Script, url, &by) {
         return;
     }
     s.script_cache.insert(url.to_string(), None);
-    s.request_script(url, by, crate::net::PRIO_PRELOAD);
+    s.request_script(url, by, crate::net::PRIO_PRELOAD, classic);
 }
 
 /// Resposta de um script (ou pré-carga): guarda no cache e acorda quem

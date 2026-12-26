@@ -2,13 +2,13 @@
 //! getters/setters, atributos e propriedades "virtuais" (`length` de array,
 //! índices de string, `prototype` criado sob demanda).
 
-use crate::bytecode::{Ic, PropSite};
+use crate::bytecode::{Ic, PropSite, IC_ADD};
 use crate::heap::{
     Accessor, Chain, ObjKind, Object, PropLoc, ACCESSOR, CONFIGURABLE, DEFAULT_ATTRS, DICT_SHAPE,
     ENUMERABLE, HIDDEN, WRITABLE,
 };
 use crate::string::JsString;
-use crate::value::{Key, ObjRef, Value};
+use crate::value::{Key, ObjRef, StrRef, Value};
 
 use super::{JsResult, Runtime};
 
@@ -580,6 +580,72 @@ impl Runtime {
         }
         ob.set_slot(ic.slot as usize, v);
         true
+    }
+
+    /// Escrita que cria a propriedade (`this.x = v` num construtor), se o
+    /// cache já viu um objeto igual: a chave não pode existir protótipos
+    /// acima (lá pode haver um setter, ou ela só de leitura).
+    #[inline]
+    pub(crate) fn add_by_ic(&mut self, o: ObjRef, key: Key, ic: Ic, v: Value) -> bool {
+        if ic.holder != IC_ADD || ic.epoch != self.heap.epoch {
+            return false;
+        }
+        let ob = self.heap.obj(o);
+        if ob.shape != ic.shape
+            || !ob.extensible()
+            || key == self.atoms.length
+            || ob.kind.answers_alone()
+        {
+            return false;
+        }
+        if let Some(p) = ob.proto() {
+            if !matches!(self.heap.peek_chain(p, key), Some(Chain::Absent)) {
+                return false;
+            }
+        }
+        self.heap.add_prop_transition(o, ic.holder_shape, v);
+        true
+    }
+
+    /// `o[k]` com `k` texto: o mesmo que o caminho completo quando é um valor
+    /// comum. `None`: não resolveu (getter, Proxy, texto não internado...).
+    #[inline]
+    pub(crate) fn elem_by_name(&self, o: ObjRef, k: StrRef) -> Option<Value> {
+        let key = self.heap.plain_key(k)?;
+        let ob = self.heap.obj(o);
+        if key == self.atoms.length || ob.kind.answers_alone() {
+            return None;
+        }
+        let (holder, loc, attrs) = match self.heap.find_own(o, key) {
+            Some((loc, attrs)) => (o, loc, attrs),
+            None => match self.heap.peek_chain(ob.proto()?, key)? {
+                Chain::Found(h, loc, attrs) => (h, loc, attrs),
+                Chain::Absent if super::interp::miss_trace_filter().is_none() => {
+                    return Some(Value::Undefined)
+                }
+                _ => return None,
+            },
+        };
+        let v = self.heap.read_loc(holder, loc);
+        (attrs & ACCESSOR == 0 && !v.is_empty()).then_some(v)
+    }
+
+    /// `o[k] = v` com `k` texto e a propriedade já no objeto, gravável.
+    #[inline]
+    pub(crate) fn store_by_name(&mut self, o: ObjRef, k: StrRef, v: Value) -> bool {
+        let Some(key) = self.heap.plain_key(k) else {
+            return false;
+        };
+        if key == self.atoms.length || self.heap.obj(o).kind.answers_alone() {
+            return false;
+        }
+        match self.heap.find_own(o, key) {
+            Some((loc, a)) if a & ACCESSOR == 0 && a & WRITABLE != 0 => {
+                self.heap.write_loc(o, loc, v);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Entrada de cache para escrita (propriedade própria gravável).

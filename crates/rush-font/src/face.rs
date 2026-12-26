@@ -57,6 +57,8 @@ pub struct FaceDescriptor {
     pub family: u32,
     /// Faixa de pesos (fontes variáveis cobrem uma faixa; estáticas, um só).
     pub weight: (u16, u16),
+    /// Faixa de larguras (`font-stretch`), em décimos de porcento.
+    pub stretch: (u16, u16),
     /// `italic` ou `oblique`.
     pub italic: bool,
     pub ranges: UnicodeRanges,
@@ -74,6 +76,7 @@ impl FaceDescriptor {
         Self {
             family,
             weight: (400, 400),
+            stretch: (1000, 1000),
             italic: false,
             ranges: UnicodeRanges::all(),
             size_adjust: 1.0,
@@ -83,11 +86,23 @@ impl FaceDescriptor {
         }
     }
 
-    /// Chave de ordenação: menor é melhor (estilo, depois peso).
-    pub fn rank(&self, weight: u16, italic: bool) -> (u8, u8, u16) {
+    /// Chave de ordenação: menor é melhor (largura, estilo, depois peso).
+    pub fn rank(&self, weight: u16, stretch: u16, italic: bool) -> ((u8, u16), u8, u8, u16) {
         let (tier, dist) = weight_rank(weight, self.weight.0, self.weight.1);
-        ((self.italic != italic) as u8, tier, dist)
+        let wide = stretch_rank(stretch, self.stretch.0, self.stretch.1);
+        (wide, (self.italic != italic) as u8, tier, dist)
     }
+}
+
+/// Como [`weight_rank`], para a largura: até 100% as mais estreitas vêm
+/// primeiro; acima, as mais largas.
+fn stretch_rank(want: u16, lo: u16, hi: u16) -> (u8, u16) {
+    if lo <= want && want <= hi {
+        return (0, 0);
+    }
+    let narrow = hi < want;
+    let dist = if narrow { want - hi } else { lo - want };
+    (1 + (narrow != (want <= 1000)) as u8, dist)
 }
 
 /// Posição de uma face de pesos `lo..=hi` na ordem de preferência do CSS
@@ -133,19 +148,20 @@ pub fn used_weight(want: u16, lo: u16, hi: u16) -> u16 {
 pub fn select<'a>(
     faces: impl IntoIterator<Item = (usize, &'a FaceDescriptor)> + Clone,
     weight: u16,
+    stretch: u16,
     italic: bool,
 ) -> Vec<usize> {
     let best = faces
         .clone()
         .into_iter()
-        .map(|(_, f)| f.rank(weight, italic))
+        .map(|(_, f)| f.rank(weight, stretch, italic))
         .min();
     let Some(best) = best else {
         return Vec::new();
     };
     faces
         .into_iter()
-        .filter(|(_, f)| f.rank(weight, italic) == best)
+        .filter(|(_, f)| f.rank(weight, stretch, italic) == best)
         .map(|(i, _)| i)
         .collect()
 }
@@ -198,8 +214,8 @@ mod tests {
         let mut italic = FaceDescriptor::new(20);
         italic.italic = true;
         let faces = [normal, italic];
-        assert_eq!(select(faces.iter().enumerate(), 700, true), vec![1]);
-        assert_eq!(select(faces.iter().enumerate(), 400, false), vec![0]);
+        assert_eq!(select(faces.iter().enumerate(), 700, 1000, true), vec![1]);
+        assert_eq!(select(faces.iter().enumerate(), 400, 1000, false), vec![0]);
     }
 
     #[test]

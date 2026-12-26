@@ -13,6 +13,7 @@ pub(crate) mod scope;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::bytecode::*;
@@ -68,7 +69,7 @@ struct CScope {
     names: AtomMap<CBinding>,
     env_slots: Vec<(Atom, u32, BindKind)>,
     has_env: bool,
-    static_cache: Option<Rc<StaticScope>>,
+    static_cache: Option<Arc<StaticScope>>,
     reg_mark: u32,
     /// Escopo de `with` (ambiente de 1 slot com o objeto).
     is_with: bool,
@@ -163,7 +164,7 @@ pub(crate) struct Compiler<'h> {
     next_reg: u32,
     max_reg: u32,
     scopes: Vec<CScope>,
-    outer: Option<Rc<StaticScope>>,
+    outer: Option<Arc<StaticScope>>,
     analysis: Analysis,
     ctl: Vec<Ctl>,
     chain_exits: Vec<Vec<usize>>,
@@ -208,7 +209,7 @@ pub(crate) fn compile_eval(
     heap: &mut Heap,
     prog: &Program,
     script: Rc<ScriptInfo>,
-    outer: Option<Rc<StaticScope>>,
+    outer: Option<Arc<StaticScope>>,
     var_global: bool,
     derived_this: bool,
 ) -> CResult<Rc<Code>> {
@@ -251,9 +252,9 @@ pub(crate) fn compile_function(heap: &mut Heap, info: &FuncInfo) -> CResult<Rc<C
 
 /// Cria a `FuncInfo` de uma função.
 pub(crate) fn make_func_info(
-    f: Rc<Function>,
+    f: Arc<Function>,
     script: Rc<ScriptInfo>,
-    scope: Option<Rc<StaticScope>>,
+    scope: Option<Arc<StaticScope>>,
     name: Atom,
     src_range: (u32, u32),
 ) -> Rc<FuncInfo> {
@@ -351,7 +352,7 @@ impl<'h> Compiler<'h> {
     fn new(
         heap: &'h mut Heap,
         script: Rc<ScriptInfo>,
-        outer: Option<Rc<StaticScope>>,
+        outer: Option<Arc<StaticScope>>,
         analysis: Analysis,
         strict: bool,
         mode: Mode,
@@ -698,7 +699,7 @@ impl<'h> Compiler<'h> {
     }
 
     /// Cadeia estática de ambientes no ponto atual (para funções internas).
-    fn static_chain(&mut self) -> Option<Rc<StaticScope>> {
+    fn static_chain(&mut self) -> Option<Arc<StaticScope>> {
         let mut parent = self.outer.clone();
         for s in self.scopes.iter_mut() {
             if !s.has_env {
@@ -708,7 +709,7 @@ impl<'h> Compiler<'h> {
                 parent = Some(c.clone());
                 continue;
             }
-            let st = Rc::new(StaticScope {
+            let st = Arc::new(StaticScope {
                 names: s
                     .env_slots
                     .iter()
@@ -996,7 +997,7 @@ impl<'h> Compiler<'h> {
 
     // ----------------------------------------------------------- funções
 
-    fn add_func(&mut self, f: &Rc<Function>, name: Option<&Atom>) -> u32 {
+    fn add_func(&mut self, f: &Arc<Function>, name: Option<&Atom>) -> u32 {
         let scope = self.static_chain();
         let name = f
             .name
@@ -1014,7 +1015,7 @@ impl<'h> Compiler<'h> {
         (self.funcs.len() - 1) as u32
     }
 
-    fn closure(&mut self, f: &Rc<Function>, name: Option<&Atom>) {
+    fn closure(&mut self, f: &Arc<Function>, name: Option<&Atom>) {
         let i = self.add_func(f, name);
         self.emit(Op::Closure(i));
     }
@@ -1313,7 +1314,7 @@ impl<'h> Compiler<'h> {
     fn module_program(&mut self, body: &[Stmt]) -> CResult<()> {
         let mut mi = ModuleInfo::default();
         let req = |mi: &mut ModuleInfo, src: &[u16]| -> u32 {
-            let s: Rc<str> = Rc::from(String::from_utf16_lossy(src));
+            let s: Arc<str> = Arc::from(String::from_utf16_lossy(src));
             match mi.requests.iter().position(|r| *r == s) {
                 Some(i) => i as u32,
                 None => {
@@ -2361,7 +2362,7 @@ impl<'h> Compiler<'h> {
 
     // ----------------------------------------------------------- classes
 
-    fn class(&mut self, c: &Rc<Class>, name_hint: Option<&Atom>) -> CResult<()> {
+    fn class(&mut self, c: &Arc<Class>, name_hint: Option<&Atom>) -> CResult<()> {
         let key = scope_key(&**c, TAG_CLASS);
         let mut decls: Vec<(Atom, BindKind)> = Vec::new();
         if let Some(n) = &c.name {
@@ -3084,7 +3085,7 @@ impl<'h> Compiler<'h> {
                 self.emit(Op::RegExp((self.regexps.len() - 1) as u32));
             }
             ExprKind::Template(t) => {
-                let first = t.quasis[0].0.clone().unwrap_or_else(|| Rc::from(&[][..]));
+                let first = t.quasis[0].0.clone().unwrap_or_else(|| Arc::from(&[][..]));
                 let i = self.units_const(&first);
                 self.emit(Op::Str(i));
                 for (k, x) in t.exprs.iter().enumerate() {
@@ -3629,7 +3630,7 @@ impl<'h> Compiler<'h> {
 
 /// Construtor sintético: `constructor(...args) { super(...args) }` em
 /// classes derivadas, ou vazio.
-fn synth_ctor(c: &Class, name: &Atom) -> Rc<Function> {
+fn synth_ctor(c: &Class, name: &Atom) -> Arc<Function> {
     let derived = c.superclass.is_some();
     let args = Atom::from("args");
     let body = if derived {
@@ -3650,7 +3651,7 @@ fn synth_ctor(c: &Class, name: &Atom) -> Rc<Function> {
     } else {
         Vec::new()
     };
-    Rc::new(Function {
+    Arc::new(Function {
         name: Some(name.clone()),
         params: Vec::new(),
         rest: if derived {

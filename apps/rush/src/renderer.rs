@@ -172,6 +172,7 @@ pub struct IpcLoader {
     doc: Mutex<Option<Resource>>,
     /// Pedidos terminados, para o `performance` da página.
     timings: Mutex<Vec<FetchTiming>>,
+    cookies: Cookies,
     code: code::Builder,
     closed: AtomicBool,
 }
@@ -181,6 +182,51 @@ const ACK_EVERY: usize = 256 << 10;
 
 /// Teto de [`IpcLoader::timings`] à espera da página.
 const MAX_TIMINGS: usize = 1000;
+
+/// O último `document.cookie` lido. Há páginas que o leem centenas de vezes
+/// seguidas, e cada leitura é uma ida ao processo do navegador. Só vale até
+/// a página escrever um cookie ou chegar algo do navegador (uma resposta
+/// pode trazer cookies, um aviso de outra aba pode falar de um deles).
+#[derive(Default)]
+struct Cookies {
+    turn: AtomicU64,
+    last: Mutex<Option<SeenCookies>>,
+}
+
+struct SeenCookies {
+    turn: u64,
+    at: Instant,
+    url: String,
+    value: Option<String>,
+}
+
+impl Cookies {
+    /// O que muda sem aviso (outra aba, o prazo de um cookie) aparece em:
+    const FRESH: Duration = Duration::from_millis(50);
+
+    fn forget(&self) {
+        self.turn.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn get(&self, url: &str, ask: impl FnOnce() -> Option<String>) -> Option<String> {
+        let turn = self.turn.load(Ordering::Acquire);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = &*last {
+            if c.turn == turn && c.url == url && c.at.elapsed() < Self::FRESH {
+                return c.value.clone();
+            }
+        }
+        let at = Instant::now();
+        let value = ask();
+        *last = Some(SeenCookies {
+            turn,
+            at,
+            url: url.to_string(),
+            value: value.clone(),
+        });
+        value
+    }
+}
 
 impl IpcLoader {
     fn new(out: Arc<Out>) -> Arc<IpcLoader> {
@@ -193,6 +239,7 @@ impl IpcLoader {
             sockets: Mutex::new(HashMap::new()),
             doc: Mutex::new(None),
             timings: Mutex::default(),
+            cookies: Cookies::default(),
             code: Default::default(),
             closed: AtomicBool::new(false),
         })
@@ -371,14 +418,20 @@ impl ResourceLoader for IpcLoader {
     }
 
     fn document_cookie(&self, url: &str) -> Option<String> {
-        let url = url.to_string();
-        match self.call(|id| ToBrowser::GetCookie { id, url }) {
+        let ask = || match self.call(|id| ToBrowser::GetCookie {
+            id,
+            url: url.to_string(),
+        }) {
             Some(Reply::Cookie(c)) => c,
             _ => None,
-        }
+        };
+        self.cookies.get(url, ask)
     }
 
     fn compiled(&self, key: &str) -> Option<Vec<u8>> {
+        if let Some(c) = self.code.take(self.nav.load(Ordering::Acquire), key) {
+            return Some(c);
+        }
         let key = key.to_string();
         match self.call(|id| ToBrowser::GetCode { id, key }) {
             Some(Reply::Code(c)) => c,
@@ -390,11 +443,23 @@ impl ResourceLoader for IpcLoader {
         self.code.add(&self.out, &self.nav, key, src);
     }
 
+    fn prepare_code(&self, src: &str) {
+        let Some(key) = rush_webapi::store_key(src) else {
+            return;
+        };
+        let nav = self.nav.load(Ordering::Acquire);
+        let known = self.compiled(&key);
+        self.code
+            .prepare(&self.out, &self.nav, (nav, key), src, known);
+    }
+
     fn set_document_cookie(&self, url: &str, cookie: &str) -> bool {
-        self.out.send(&ToBrowser::SetCookie {
+        let sent = self.out.send(&ToBrowser::SetCookie {
             url: url.to_string(),
             cookie: cookie.chars().take(rush_ipc::MAX_TEXT / 4).collect(),
-        })
+        });
+        self.cookies.forget();
+        sent
     }
 
     fn request_streaming(&self, req: &Request, sink: &mut dyn BodySink) -> Result<(), String> {
@@ -1141,7 +1206,16 @@ fn spawn_reader(
         .spawn(move || {
             // Até o navegador fechar o canal (ou morrer).
             while let Ok(Some(b)) = read_message(&mut input) {
-                match ToRenderer::decode(&b) {
+                let msg = ToRenderer::decode(&b);
+                if !matches!(
+                    msg,
+                    Ok(ToRenderer::CookieValue { .. }
+                        | ToRenderer::CodeValue { .. }
+                        | ToRenderer::StreamChunk { .. })
+                ) {
+                    loader.cookies.forget();
+                }
+                match msg {
                     Ok(ToRenderer::FetchDone { id, result }) => {
                         loader.complete(id, Reply::Fetch(result))
                     }
@@ -4979,6 +5053,30 @@ fn apply_page_selection(p: &mut PageState, a: TextPos, b: TextPos, fonts: &Fonts
 mod tests {
     use super::*;
     use rush_engine::TextMeasurer;
+
+    #[test]
+    fn cookies_are_asked_again_after_any_change() {
+        let c = Cookies::default();
+        let asked = std::cell::Cell::new(0);
+        let read = |url: &str| {
+            c.get(url, || {
+                asked.set(asked.get() + 1);
+                Some(format!("n={}", asked.get()))
+            })
+        };
+        // O prazo é curto: a segunda leitura pode cair fora dele.
+        let twice = (0..50).any(|_| read("https://a.test/") == read("https://a.test/"));
+        assert!(twice);
+        let before = asked.get();
+        c.forget();
+        let v = read("https://a.test/");
+        assert_eq!(v, Some(format!("n={}", before + 1)));
+        let other = read("https://b.test/");
+        assert_eq!(other, Some(format!("n={}", before + 2)));
+        std::thread::sleep(Cookies::FRESH);
+        let late = read("https://b.test/");
+        assert_eq!(late, Some(format!("n={}", before + 3)));
+    }
 
     #[test]
     fn coalesce_events_merges_mousemove_and_wheel() {

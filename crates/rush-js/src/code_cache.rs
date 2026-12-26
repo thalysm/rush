@@ -8,12 +8,15 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::ast::FnFlags;
 use crate::bytecode::{
     Blob, Code, FuncInfo, GlobalDecls, Op, PropSite, Ready, RegExpLit, ScriptInfo, WithRef,
 };
 use crate::heap::Heap;
+use crate::lexer::Atom;
 use crate::string::JsString;
 use crate::value::{Key, StrRef};
 
@@ -40,7 +43,15 @@ pub fn build_code(src: &str) -> Vec<u8> {
         let script = Rc::new(ScriptInfo::new("", Rc::from(src)));
         let code = crate::compiler::compile_program(&mut heap, &prog, script).ok()?;
         drop(prog);
-        blob_of(&mut heap, &code)
+        // As funções se repartem entre as threads; o tronco fica nesta.
+        let mut parts = Parts::default();
+        if !split(&mut heap, &code, &mut parts.units) {
+            return None;
+        }
+        if !parts.compile(threads_for(parts.bytes())) {
+            return None;
+        }
+        encode_with(&heap, &code, &parts)
     };
     let mut blob = build().unwrap_or_default();
     if !blob.is_empty() {
@@ -51,7 +62,7 @@ pub fn build_code(src: &str) -> Vec<u8> {
 }
 
 /// A chave de `src` num [`CodeStore`]. `None`: pequeno demais.
-pub(crate) fn store_key(src: &str) -> Option<String> {
+pub fn store_key(src: &str) -> Option<String> {
     if src.len() < MIN_STORED {
         return None;
     }
@@ -99,6 +110,165 @@ fn digest(data: &[u8]) -> (u64, u64) {
         x ^ x >> 33
     };
     (end(a), end(b ^ a))
+}
+
+/// Função maior que isto (bytes de texto) não vai inteira para uma thread:
+/// ela é compilada aqui e as de dentro é que se repartem.
+const TRUNK: usize = 32 << 10;
+/// Cada thread a mais precisa de pelo menos isto de texto para compensar.
+const SHARE: usize = 256 << 10;
+const MAX_THREADS: usize = 6;
+/// Funções aninhadas descem fundo na análise e na compilação.
+const STACK: usize = 32 << 20;
+
+fn threads_for(bytes: usize) -> usize {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // Sobra processador para a página, que segue andando.
+    (bytes / SHARE)
+        .min(n.saturating_sub(2))
+        .clamp(1, MAX_THREADS)
+}
+
+/// Uma função para compilar numa thread qualquer.
+struct Unit {
+    /// O [`FuncInfo`] dela no código de quem repartiu.
+    owner: *const FuncInfo,
+    ast: Arc<crate::ast::Function>,
+    scope: Option<Arc<crate::bytecode::StaticScope>>,
+    name: Atom,
+    range: (u32, u32),
+}
+
+/// O que viaja para a thread: tudo da [`Unit`] menos `owner`, que só serve de
+/// chave para quem repartiu.
+type Work<'a> = (
+    usize,
+    &'a Arc<crate::ast::Function>,
+    &'a Option<Arc<crate::bytecode::StaticScope>>,
+    &'a Atom,
+    (u32, u32),
+);
+
+/// As funções repartidas e o código de cada uma, já no formato final.
+#[derive(Default)]
+struct Parts {
+    units: Vec<Unit>,
+    ready: std::collections::HashMap<*const FuncInfo, Vec<u8>>,
+}
+
+impl Parts {
+    fn bytes(&self) -> usize {
+        let of = |u: &Unit| u.range.1.saturating_sub(u.range.0) as usize;
+        self.units.iter().map(of).sum()
+    }
+
+    /// Compila tudo em `threads` threads. `false`: alguma não se guarda.
+    fn compile(&mut self, threads: usize) -> bool {
+        let work: Vec<Work> = self
+            .units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (i, &u.ast, &u.scope, &u.name, u.range))
+            .collect();
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        // De pouco em pouco: a de um lote difícil não segura as outras.
+        let batch = (work.len() / (threads * 16)).clamp(1, 64);
+        let run = || {
+            let mut heap = Heap::new();
+            let script = Rc::new(ScriptInfo::new("", Rc::from("")));
+            let mut out = Vec::new();
+            while !failed.load(Ordering::Relaxed) {
+                let at = next.fetch_add(batch, Ordering::Relaxed);
+                let Some(some) = work.get(at..).filter(|w| !w.is_empty()) else {
+                    break;
+                };
+                for (i, ast, scope, name, range) in &some[..batch.min(some.len())] {
+                    let info = crate::compiler::make_func_info(
+                        (*ast).clone(),
+                        script.clone(),
+                        (*scope).clone(),
+                        (*name).clone(),
+                        *range,
+                    );
+                    match compile_unit(&mut heap, &info) {
+                        Some(b) => out.push((*i, b)),
+                        None => failed.store(true, Ordering::Relaxed),
+                    }
+                }
+            }
+            out
+        };
+        let mut done = Vec::with_capacity(work.len());
+        std::thread::scope(|s| {
+            let helpers: Vec<_> = (1..threads)
+                .filter_map(|_| {
+                    let t = std::thread::Builder::new()
+                        .name("rush-code".into())
+                        .stack_size(STACK);
+                    t.spawn_scoped(s, run).ok()
+                })
+                .collect();
+            done.extend(run());
+            for h in helpers {
+                match h.join() {
+                    Ok(v) => done.extend(v),
+                    Err(_) => failed.store(true, Ordering::Relaxed),
+                }
+            }
+        });
+        for (i, b) in done {
+            self.ready.insert(self.units[i].owner, b);
+        }
+        !failed.into_inner()
+    }
+}
+
+fn compile_unit(heap: &mut Heap, info: &FuncInfo) -> Option<Vec<u8>> {
+    let code = crate::compiler::compile_function(heap, info).ok()?;
+    *info.ast.borrow_mut() = None;
+    if !compile_all(heap, &code) {
+        return None;
+    }
+    let mut w = Writer { buf: Vec::new() };
+    encode_code(&mut w, heap, &code, &Parts::default())?;
+    Some(w.buf)
+}
+
+/// O código do topo e das funções grandes sai aqui; as outras vão para
+/// `units`. `false`: o script não se guarda.
+fn split(heap: &mut Heap, code: &Code, units: &mut Vec<Unit>) -> bool {
+    if !code.evals.is_empty() || !code.debug.is_empty() || code.module.is_some() {
+        return false;
+    }
+    for fi in &code.funcs {
+        if fi.code.borrow().is_none() {
+            let size = fi.src_range.1.saturating_sub(fi.src_range.0) as usize;
+            if size <= TRUNK {
+                let Some(ast) = fi.ast.borrow_mut().take() else {
+                    return false;
+                };
+                units.push(Unit {
+                    owner: Rc::as_ptr(fi),
+                    ast,
+                    scope: fi.scope.clone(),
+                    name: fi.name.clone(),
+                    range: fi.src_range,
+                });
+                continue;
+            }
+            let Ok(c) = crate::compiler::compile_function(heap, fi) else {
+                return false;
+            };
+            *fi.code.borrow_mut() = Some(c);
+            *fi.ast.borrow_mut() = None;
+        }
+        let code = fi.code.borrow().clone();
+        if !code.is_some_and(|c| split(heap, &c, units)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn compile_all(heap: &mut Heap, code: &Code) -> bool {
@@ -201,12 +371,17 @@ impl Writer {
 }
 
 pub(crate) fn encode_blob(heap: &Heap, code: &Code) -> Option<Vec<u8>> {
+    encode_with(heap, code, &Parts::default())
+}
+
+/// Como [`encode_blob`], com as funções que outra thread já aprontou.
+fn encode_with(heap: &Heap, code: &Code, parts: &Parts) -> Option<Vec<u8>> {
     let mut w = Writer::new();
-    encode_code(&mut w, heap, code)?;
+    encode_code(&mut w, heap, code, parts)?;
     Some(w.buf)
 }
 
-fn encode_code(w: &mut Writer, heap: &Heap, code: &Code) -> Option<()> {
+fn encode_code(w: &mut Writer, heap: &Heap, code: &Code, parts: &Parts) -> Option<()> {
     // ops
     w.u32(code.ops.len() as u32);
     for &op in &code.ops {
@@ -305,12 +480,16 @@ fn encode_code(w: &mut Writer, heap: &Heap, code: &Code) -> Option<()> {
         w.u32(fi.length);
         w.u32(fi.src_range.0);
         w.u32(fi.src_range.1);
+        if let Some(b) = parts.ready.get(&Rc::as_ptr(fi)) {
+            w.bytes(b);
+            continue;
+        }
         let c = fi.code.borrow();
         let sub = c.as_ref()?;
         // O tamanho antes: dá para pular e ler só quando for chamada.
         let at = w.buf.len();
         w.u32(0);
-        encode_code(w, heap, sub)?;
+        encode_code(w, heap, sub, parts)?;
         let len = (w.buf.len() - at - 4) as u32;
         w.buf[at..at + 4].copy_from_slice(&len.to_le_bytes());
     }
@@ -574,12 +753,12 @@ fn decode_code(
     for _ in 0..n_cn {
         call_names.push((r.u32()?, r.u32()?));
     }
-    let name: Rc<str> = Rc::from(r.str_utf8()?);
+    let name: Atom = Atom::from(r.str_utf8()?);
     let n_funcs = r.u32()? as usize;
     let mut funcs = Vec::with_capacity(n_funcs);
     for _ in 0..n_funcs {
         let flags = decode_flags(r.u16()?);
-        let fname: Rc<str> = Rc::from(r.str_utf8()?);
+        let fname: Atom = Atom::from(r.str_utf8()?);
         let length = r.u32()?;
         let s0 = r.u32()?;
         let s1 = r.u32()?;
@@ -1257,6 +1436,45 @@ mod tests {
             }
         }
         assert!(seen.insert(digest(&[0; 8])) && seen.insert(digest(&[0; 9])));
+    }
+
+    #[test]
+    fn splitting_the_work_gives_the_same_code() {
+        // Um pacote: tudo dentro de uma função só, maior que o tronco.
+        let mut src = String::from("(function(_){var shared=1;try{");
+        for i in 0..900 {
+            src.push_str(&format!(
+                "var f{i}=function(a,b){{var c=a+b*{i};return function(d){{\
+                 return [c,d,shared,f{}].concat(`t${{b}}`,/x{i}/g)}}}};",
+                i / 2
+            ));
+        }
+        src.push_str("class K{#p=2;get p(){return this.#p}static make(){return new K}}_.k=K;");
+        src.push_str("_.sum=f7(1,2)(3).length}catch(e){_.e=e}})(this.q={});q.sum+q.k.make().p");
+        assert!(src.len() > 2 * TRUNK);
+        let mut heap = Heap::new();
+        let make = |heap: &mut Heap| {
+            let prog = crate::parser::parse_script(&src).unwrap();
+            let script = Rc::new(ScriptInfo::new("", Rc::from(&*src)));
+            crate::compiler::compile_program(heap, &prog, script).unwrap()
+        };
+        let code = make(&mut heap);
+        let want = blob_of(&mut heap, &code).unwrap();
+        for threads in [1, 4] {
+            let code = make(&mut heap);
+            let mut parts = Parts::default();
+            assert!(split(&mut heap, &code, &mut parts.units));
+            assert!(parts.units.len() > 900);
+            assert!(parts.compile(threads));
+            assert!(encode_with(&heap, &code, &parts).unwrap() == want);
+        }
+        let mut rt = Runtime::new();
+        let script = Rc::new(ScriptInfo::new("", Rc::from(&*src)));
+        let code = decode_stored(build_code(&src), &mut rt.heap, script).unwrap();
+        assert_eq!(rt.run_code(code).unwrap().as_number(), Some(8.0));
+        // `eval` direto depende do escopo vivo: não se guarda.
+        let with_eval = src.replace("var shared=1;", "var shared=1;_.z=function(){eval('1')};");
+        assert!(build_code(&with_eval).is_empty());
     }
 
     #[test]

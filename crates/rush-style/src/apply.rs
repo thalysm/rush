@@ -2027,6 +2027,8 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         | "font-variant-caps"
         | "font-kerning"
         | "font-variation-settings"
+        | "font-stretch"
+        | "font-width"
         | "font-optical-sizing"
         | "font-synthesis"
         | "font-synthesis-weight"
@@ -2632,8 +2634,17 @@ fn apply_font(s: &mut ComputedStyle, vals: &[Value], c: &LenCtx) -> bool {
     let mut i = 0;
     let mut italic = false;
     let mut weight = 400u16;
+    let mut stretch = 0;
     while i < vals.len() {
         let v = &vals[i];
+        // Na abreviação, só as palavras (`75%` seria o tamanho).
+        if let Some(x) = v.ident().and_then(|_| rush_css::font_stretch(v)) {
+            if x != 1000 {
+                stretch = x;
+            }
+            i += 1;
+            continue;
+        }
         match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
             Some("italic") | Some("oblique") => italic = true,
             Some("normal") | Some("small-caps") => {}
@@ -2658,6 +2669,7 @@ fn apply_font(s: &mut ComputedStyle, vals: &[Value], c: &LenCtx) -> bool {
     s.font_size = size;
     s.font_weight = weight;
     s.italic = italic;
+    s.font_variants.stretch = stretch;
     s.line_height = LineHeight::Normal;
     if vals.get(i) == Some(&Value::Slash) {
         let lc = LenCtx {
@@ -2789,6 +2801,16 @@ fn font_variants(fv: &mut FontVariants, name: &str, vals: &[Value]) -> bool {
             fv.variations = font_settings::intern(&axes);
             true
         }
+        "font-stretch" | "font-width" => match vals {
+            [v] => match rush_css::font_stretch(v) {
+                Some(s) => {
+                    fv.stretch = if s == 1000 { 0 } else { s.max(1) };
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        },
         "font-kerning" => {
             fv.kerning = match kw {
                 "auto" => 0,

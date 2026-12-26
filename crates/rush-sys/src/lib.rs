@@ -304,6 +304,12 @@ impl Child {
         self.inner.cpu_time()
     }
 
+    /// O filho é o da aba que a pessoa está vendo: com a máquina ocupada, ele
+    /// passa na frente dos outros programas (como nos outros navegadores).
+    pub fn set_front(&self, front: bool) {
+        self.inner.set_front(front)
+    }
+
     /// Duplica a seção para dentro deste processo; devolve o handle que o
     /// filho deve usar.
     pub fn share(&self, shm: &Shm) -> io::Result<u64> {

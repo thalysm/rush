@@ -114,6 +114,10 @@ impl Runtime {
             let d = crate::builtins::console::inspect(self, fv);
             return Err(self.type_error(&format!("{d} is not a function")));
         };
+        if new_target.is_none() && self.enter_plain(fidx, argc, self.pc) {
+            self.pc = 0;
+            return Ok(Setup::Frame);
+        }
         match &self.heap.obj(fo).kind {
             ObjKind::Function(c) => {
                 let info = c.info.clone();
@@ -436,7 +440,8 @@ impl Runtime {
         length: u32,
         lazy_prototype: bool,
     ) -> ObjRef {
-        let f = self.alloc_obj(Object::new(proto, kind));
+        let n = 2 + lazy_prototype as usize;
+        let f = self.alloc_obj(Object::with_slots(proto, kind, n));
         let lk = self.atoms.length;
         let nk = self.atoms.name;
         self.heap

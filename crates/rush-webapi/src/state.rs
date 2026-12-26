@@ -1329,13 +1329,23 @@ impl State {
     }
 
     /// Pede um script para o elemento descrito por `asker`.
-    pub fn request_script(&mut self, url: &str, asker: rush_csp::Asker, prio: u8) -> u32 {
+    pub fn request_script(
+        &mut self,
+        url: &str,
+        asker: rush_csp::Asker,
+        prio: u8,
+        classic: bool,
+    ) -> u32 {
         let doc = self.url.href();
         let dest = rush_engine::Destination::Script;
         let mut req = rush_engine::Request::subresource(url, dest, Some(&doc));
         req.asker = asker;
-        let purpose = Purpose::Prefetch(url.to_string());
-        self.send(req, prio, purpose)
+        if !classic {
+            return self.send(req, prio, Purpose::Prefetch(url.to_string()));
+        }
+        let id = self.net.start_script(req, prio, self.loader.clone());
+        self.requests.insert(id, Purpose::Prefetch(url.to_string()));
+        id
     }
 
     /// Pede uma folha para o `<link>` `id`.

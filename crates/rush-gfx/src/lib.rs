@@ -823,6 +823,8 @@ pub struct FontFeatures {
     pub extra: u16,
     /// `font-variation-settings`: lista `(eixo, valor)` (0 = `normal`).
     pub variations: u16,
+    /// `font-stretch` em décimos de porcento (0 = `normal`, 100%).
+    pub stretch: u16,
     /// Bits `NO_*` abaixo.
     pub flags: u8,
 }
@@ -839,6 +841,7 @@ impl FontFeatures {
         mask: feature::DEFAULT,
         extra: 0,
         variations: 0,
+        stretch: 0,
         flags: 0,
     };
 

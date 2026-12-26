@@ -4,7 +4,7 @@
 //! pilhas de chamada). Funções guardam o intervalo do código, para
 //! `Function.prototype.toString` e para compilar sob demanda.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub use crate::lexer::{Atom, JsStr};
 
@@ -25,8 +25,8 @@ pub struct Stmt {
 pub enum StmtKind {
     Expr(Box<Expr>),
     Var(VarDecl),
-    Func(Rc<Function>),
-    Class(Rc<Class>),
+    Func(Arc<Function>),
+    Class(Arc<Class>),
     Block(Vec<Stmt>),
     Empty,
     If(Box<Expr>, Box<Stmt>, Option<Box<Stmt>>),
@@ -164,9 +164,9 @@ pub enum ExprKind {
     TaggedTemplate(Box<Expr>, Template),
     Array(Vec<Option<ArrayElem>>),
     Object(Vec<ObjProp>),
-    Function(Rc<Function>),
-    Arrow(Rc<Function>),
-    Class(Rc<Class>),
+    Function(Arc<Function>),
+    Arrow(Arc<Function>),
+    Class(Arc<Class>),
     Unary(UnaryOp, Box<Expr>),
     Update {
         inc: bool,
@@ -263,7 +263,7 @@ pub enum ObjProp {
     Shorthand(Atom, u32),
     /// `{ a = 1 }`: só válido se a expressão virar padrão de desestruturação.
     CoverInit(Atom, Box<Expr>, u32),
-    Method(PropKey, MethodKind, Rc<Function>),
+    Method(PropKey, MethodKind, Arc<Function>),
     Spread(Expr),
 }
 
@@ -392,7 +392,7 @@ pub enum FnBody {
 pub struct Class {
     pub name: Option<Atom>,
     pub superclass: Option<Box<Expr>>,
-    pub constructor: Option<Rc<Function>>,
+    pub constructor: Option<Arc<Function>>,
     pub members: Vec<ClassMember>,
     pub start: u32,
     pub end: u32,
@@ -407,12 +407,12 @@ pub struct ClassMember {
 
 #[derive(Debug)]
 pub enum ClassMemberKind {
-    Method(MethodKind, Rc<Function>),
+    Method(MethodKind, Arc<Function>),
     /// Inicializador do campo, compilado como função sem parâmetros.
-    Field(Option<Rc<Function>>),
+    Field(Option<Arc<Function>>),
     /// `accessor x = 1`
-    Accessor(Option<Rc<Function>>),
-    StaticBlock(Rc<Function>),
+    Accessor(Option<Arc<Function>>),
+    StaticBlock(Arc<Function>),
 }
 
 impl Expr {

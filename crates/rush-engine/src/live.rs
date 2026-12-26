@@ -1104,15 +1104,19 @@ impl Live {
         let doc = &page.doc;
         self.sheet_set = rush_style::SheetSet::of(&page.sheets);
         self.pending.extend(change.forced);
-        if change.removed {
-            self.invalidation = rush_style::Invalidation::new(&page.sheets);
+        let learn = match change.removed {
+            true => self.invalidation.replace(&page.sheets, &change.added),
+            false => self.invalidation.extend(&change.added),
+        };
+        if learn {
             self.learn(doc);
+        }
+        // As regras com `:hover` que saíram ficam no índice até ele começar
+        // de novo com o outro: quem só elas alcançavam é conferido à toa.
+        if change.removed && self.invalidation.fresh() {
             self.hover_index = anim::HoverIndex::new(&page.sheets);
             self.match_all = true;
         } else {
-            if self.invalidation.extend(&change.added) {
-                self.learn(doc);
-            }
             self.hover_index.extend(&change.added);
         }
         let all = self.match_all;
@@ -4883,18 +4887,16 @@ mod tests {
                 rush_style::split_small_documents(None);
                 let full = Live::new(&p, w, h, &Mono, 0.0);
                 rush_style::split_small_documents(grain);
-                let sorted = |v: &[NodeId]| {
-                    let mut v = v.to_vec();
-                    v.sort_unstable();
-                    v
-                };
-                assert_eq!(
-                    sorted(&l.sensitive),
-                    sorted(&full.sensitive),
-                    "{html} {log}"
-                );
-                assert_eq!(l.hover_layers, full.hover_layers, "{html} {log}");
-                assert_eq!(l.hover_colors, full.hover_colors, "{html} {log}");
+                // As regras que saíram podem deixar sobra; faltar, não.
+                for (now, want) in [
+                    (&l.sensitive, &full.sensitive),
+                    (&l.hover_layers, &full.hover_layers),
+                    (&l.hover_colors, &full.hover_colors),
+                ] {
+                    assert!(want.iter().all(|n| now.contains(n)), "{html} {log}");
+                    let exact = l.invalidation.fresh();
+                    assert!(!exact || now.len() == want.len(), "{html} {log}");
+                }
                 for &n in &all {
                     assert_eq!(
                         l.base.get(n),

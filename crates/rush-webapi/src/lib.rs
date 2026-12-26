@@ -108,7 +108,7 @@ pub use rush_ipc::{DialogKind, PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::breathe;
 pub use rush_js::perf as js_perf;
-pub use rush_js::{build_code, set_stack_budget};
+pub use rush_js::{build_code, set_stack_budget, store_key};
 
 /// Nomes das propriedades CSS conhecidas (autocompletar das ferramentas).
 pub fn css_properties() -> &'static [&'static str] {

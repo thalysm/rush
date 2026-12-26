@@ -451,8 +451,13 @@ pub(crate) fn link_changed(s: &mut State, id: NodeId, entered: bool) {
         }
         _ if again => {}
         LinkKind::Script => {
-            let by = s.doc.element(id).map(|e| rush_engine::asker_of(e, false));
-            crate::scripts::prefetch(s, &url, by.unwrap_or_default());
+            let link = s.doc.element(id);
+            let by = link.map(|e| rush_engine::asker_of(e, false));
+            let classic = link.and_then(|e| e.attr("rel")).is_some_and(|r| {
+                let mut rel = r.split_ascii_whitespace();
+                !rel.any(|r| r.eq_ignore_ascii_case("modulepreload"))
+            });
+            crate::scripts::prefetch(s, &url, by.unwrap_or_default(), classic);
             match s.script_cache.get(&url) {
                 Some(Some(r)) => {
                     let ok = r.is_ok();

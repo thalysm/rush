@@ -429,6 +429,8 @@ pub struct FontFace {
     pub src: Vec<FontSrc>,
     /// Faixa de pesos; `None` = `auto` (a faixa da própria fonte).
     pub weight: Option<(u16, u16)>,
+    /// Faixa de larguras (`font-stretch`), em décimos de porcento.
+    pub stretch: (u16, u16),
     /// `italic` ou `oblique`.
     pub italic: bool,
     /// Faixas `unicode-range` (inclusivas); vazia = todos os caracteres.
@@ -1197,6 +1199,7 @@ fn font_face(body: &[Token], media: Option<Arc<Media>>) -> Option<FontFace> {
         family: "".into(),
         src: Vec::new(),
         weight: None,
+        stretch: (1000, 1000),
         italic: false,
         unicode_range: Vec::new(),
         display: FontDisplay::Auto,
@@ -1216,6 +1219,12 @@ fn font_face(body: &[Token], media: Option<Arc<Media>>) -> Option<FontFace> {
             }
             "src" => f.src = font_src(v),
             "font-weight" => f.weight = font_weight_range(v),
+            "font-stretch" | "font-width" => {
+                if let Some(a) = v.first().and_then(font_stretch) {
+                    let b = v.get(1).and_then(font_stretch).unwrap_or(a);
+                    f.stretch = (a.min(b), a.max(b));
+                }
+            }
             "font-style" => {
                 f.italic = v
                     .first()
@@ -1349,6 +1358,26 @@ fn weight_value(v: &Value) -> Option<u16> {
         Value::Ident(s) if s.eq_ignore_ascii_case("bold") => Some(700),
         _ => None,
     }
+}
+
+/// Largura de `font-stretch`, em décimos de porcento (1000 = `normal`).
+pub fn font_stretch(v: &Value) -> Option<u16> {
+    let k = match v {
+        Value::Percent(p) => return (*p >= 0.0).then(|| (p * 10.0).round().min(60000.0) as u16),
+        v => v.ident()?.to_ascii_lowercase(),
+    };
+    Some(match &*k {
+        "normal" => 1000,
+        "ultra-condensed" => 500,
+        "extra-condensed" => 625,
+        "condensed" => 750,
+        "semi-condensed" => 875,
+        "semi-expanded" => 1125,
+        "expanded" => 1250,
+        "extra-expanded" => 1500,
+        "ultra-expanded" => 2000,
+        _ => return None,
+    })
 }
 
 /// `font-weight` do `@font-face`: um valor, uma faixa (`100 900`) ou `auto`.

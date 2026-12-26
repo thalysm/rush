@@ -35,6 +35,8 @@ pub(crate) const DICT_SHAPE: u32 = u32::MAX;
 /// Acima disso o objeto vira dicionário: limita a árvore de transições e o
 /// custo da busca linear na cadeia de shapes.
 pub(crate) const MAX_SHAPE_PROPS: u32 = 32;
+/// Maior primeira caixa de slots (o que sobra sai na coleta).
+const MAX_SLOT_HINT: usize = 8;
 /// Maior índice que ainda cresce o vetor denso de elementos sem cerimônia.
 const MAX_DENSE_GAP: usize = 1024;
 const MAX_ARRAY_DENSE: usize = 1 << 26;
@@ -481,6 +483,9 @@ pub(crate) struct Shape {
     attrs: u8,
     /// Número de propriedades (o slot desta é `len - 1`).
     len: u32,
+    /// Só vale na primeira propriedade (`len == 1`): quantas os objetos que
+    /// começam por ela costumam ter. A caixa de slots já nasce desse tamanho.
+    hint: std::cell::Cell<u8>,
     transitions: Vec<(Key, u8, u32)>,
 }
 
@@ -1699,6 +1704,7 @@ impl Heap {
             key: Key::Index(0),
             attrs: 0,
             len: 0,
+            hint: Default::default(),
             transitions: Vec::new(),
         });
         h
@@ -1990,6 +1996,9 @@ impl Heap {
 
     /// Chave de propriedade para uma string (índice canônico vira `Index`).
     pub(crate) fn key_from_str(&mut self, s: StrRef) -> Key {
+        if let Some(k) = self.plain_key(s) {
+            return k;
+        }
         let js = self.str(s);
         if let Some(i) = crate::value::canonical_index(js.units(), js.len()) {
             return Key::Index(i);
@@ -2098,6 +2107,7 @@ impl Heap {
             key,
             attrs,
             len,
+            hint: Default::default(),
             transitions: Vec::new(),
         });
         let tr = &mut self.shapes.get_mut(shape).transitions;
@@ -2299,9 +2309,9 @@ impl Heap {
         }
         let ns = self.shape_add(shape, key, attrs);
         let n = self.shapes.get(ns).len as usize;
+        self.fit_slots(o, ns, n);
         let ob = self.obj_mut(o);
         ob.shape = ns;
-        ob.grow_slots(n);
         ob.set_slot(n - 1, v);
         self.debt += 8;
     }
@@ -2313,11 +2323,59 @@ impl Heap {
     pub(crate) fn add_prop_transition(&mut self, o: ObjRef, to: u32, v: Value) {
         self.chain_changed(o);
         let n = self.shapes.get(to).len as usize;
+        self.fit_slots(o, to, n);
         let ob = self.obj_mut(o);
         ob.shape = to;
-        ob.grow_slots(n);
         ob.set_slot(n - 1, v);
         self.debt += 8;
+    }
+
+    /// Espaço para `n` propriedades num objeto que vai para a shape `to`. A
+    /// primeira caixa já vem do tamanho que os parecidos com ele acabaram
+    /// tendo: crescer é alocar, copiar e soltar a antiga.
+    #[inline]
+    fn fit_slots(&mut self, o: ObjRef, to: u32, n: usize) {
+        let cap = self.obj(o).slots.len();
+        if cap >= n {
+            return;
+        }
+        let want = if cap == 0 && n == 1 {
+            (self.shapes.get(to).hint.get() as usize).max(2)
+        } else {
+            self.raise_hint(to, n);
+            n
+        };
+        self.obj_mut(o).grow_slots(want);
+    }
+
+    /// Um objeto não coube na primeira caixa: a próxima nasce maior.
+    fn raise_hint(&self, to: u32, n: usize) {
+        let mut s = self.shapes.get(to);
+        while s.len > 1 {
+            s = self.shapes.get(s.parent);
+        }
+        let n = n.min(MAX_SLOT_HINT) as u8;
+        if s.hint.get() < n {
+            s.hint.set(n);
+        }
+    }
+
+    /// Transição que a escrita de `key` fez ao criar a propriedade.
+    pub(crate) fn added_by_set(&self, from: u32, key: Key, to: u32) -> bool {
+        from != to
+            && from != DICT_SHAPE
+            && to != DICT_SHAPE
+            && !matches!(key, Key::Index(_))
+            && self.shape_child(from, key, DEFAULT_ATTRS) == Some(to)
+    }
+
+    /// Chave de uma string já internada que não pode ser índice.
+    #[inline]
+    pub(crate) fn plain_key(&self, s: StrRef) -> Option<Key> {
+        let c = self.strings.get(s.0);
+        let js = self.str(s);
+        let index = js.is_empty() || (js.len() <= 10 && (48..58).contains(&js.at(0)));
+        (c.interned && !index).then_some(Key::Str(s))
     }
 
     /// Shape filha (`from` + chave com atributos), se já existir.

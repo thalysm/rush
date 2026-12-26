@@ -867,6 +867,7 @@ impl Host {
     /// some dos dois lados.
     pub fn hide(&mut self) {
         platform::set_visible(self.id, false);
+        self.set_front(false);
         self.send(&ToRenderer::Visibility(false));
         self.send(&ToRenderer::Resize {
             view: self.view,
@@ -896,9 +897,17 @@ impl Host {
         self.appear();
     }
 
+    /// A aba à vista passa na frente dos outros programas.
+    fn set_front(&self, front: bool) {
+        if let Some(c) = &self.shared.child {
+            c.set_front(front);
+        }
+    }
+
     /// À vista, com ou sem superfície.
     pub fn appear(&self) {
         platform::set_visible(self.id, true);
+        self.set_front(true);
         self.send(&ToRenderer::Visibility(true));
     }
 

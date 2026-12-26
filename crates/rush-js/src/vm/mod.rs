@@ -724,7 +724,7 @@ impl Runtime {
         &mut self,
         src: &str,
         strict: bool,
-        scope: Option<Rc<StaticScope>>,
+        scope: Option<std::sync::Arc<StaticScope>>,
         var_global: bool,
         derived_this: bool,
     ) -> JsResult<Rc<Code>> {

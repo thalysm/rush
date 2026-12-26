@@ -434,6 +434,10 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
         .into(),
         "font-size" => px(st.font_size),
         "font-weight" => st.font_weight.to_string(),
+        "font-stretch" | "font-width" => match st.font_variants.stretch {
+            0 => "100%".into(),
+            s => format!("{}%", s as f32 / 10.0),
+        },
         "font-style" => if st.italic { "italic" } else { "normal" }.into(),
         "line-height" => match st.line_height {
             LineHeight::Normal => "normal".into(),
@@ -949,6 +953,11 @@ pub(crate) fn install(rt: &mut Runtime, proto: Value) {
         let data = Value::Number(i as f64);
         let camel = style_decl::css_to_camel(name);
         rush_js::embed::define_accessor_data(rt, proto, &camel, prop_get, None, data);
+        // `webkitLineClamp`: o mesmo que `WebkitLineClamp`.
+        if let Some(rest) = camel.strip_prefix("Webkit") {
+            let lower = format!("webkit{rest}");
+            rush_js::embed::define_accessor_data(rt, proto, &lower, prop_get, None, data);
+        }
         if name.contains('-') || *name == "float" {
             rush_js::embed::define_accessor_data(rt, proto, name, prop_get, None, data);
         }

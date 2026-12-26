@@ -292,8 +292,9 @@ enum Data {
 /// Plano de moldagem (`GSUB`/`GPOS`), compartilhado por chave.
 type Plan = Rc<shape::Plan>;
 
-/// Chave de instância: (wght, opsz, id de `font-variation-settings`).
-type InstanceKey = (u16, u16, u16);
+/// Chave de instância: (wght, opsz, id de `font-variation-settings`, wdth em
+/// décimos).
+type InstanceKey = (u16, u16, u16, u16);
 
 /// Eixos de uma fonte variável.
 struct VarInfo {
@@ -330,6 +331,8 @@ struct Entry {
     want_italic: bool,
     /// `font-variation-settings` (id de `font_settings`).
     variations: u16,
+    /// Largura a usar (`font-stretch`, em décimos de porcento).
+    stretch: u16,
     /// `FontFeatures::NO_*`.
     flags: u8,
 }
@@ -341,6 +344,7 @@ struct ChainKey {
     italic: bool,
     mono: bool,
     variations: u16,
+    stretch: u16,
     flags: u8,
     /// Dono cujas fontes da web valem ([`ALL_OWNERS`] = todos).
     scope: u64,
@@ -629,7 +633,7 @@ impl Registry {
             .iter()
             .map(|&i| (i as usize, &self.sources[i as usize].desc));
         let away = missing.iter().map(|d| (usize::MAX, *d));
-        let sel = face::select(here.chain(away), key.weight, key.italic);
+        let sel = face::select(here.chain(away), key.weight, key.stretch, key.italic);
         // As registradas por último ganham nas faixas que se sobrepõem.
         for &i in sel.iter().rev().filter(|i| **i != usize::MAX) {
             let d = &self.sources[i].desc;
@@ -640,6 +644,7 @@ impl Registry {
                 want_weight: key.weight,
                 want_italic: key.italic,
                 variations: key.variations,
+                stretch: face::used_weight(key.stretch, d.stretch.0, d.stretch.1),
                 flags: key.flags,
             });
         }
@@ -652,6 +657,10 @@ impl Registry {
             italic: spec.italic,
             mono: spec.mono,
             variations: spec.features.variations,
+            stretch: match spec.features.stretch {
+                0 => 1000,
+                s => s,
+            },
             flags: spec.features.flags,
             scope,
         };
@@ -828,7 +837,8 @@ impl Registry {
     }
 
     /// Face concreta de uma entrada no tamanho `px` (instância, se variável):
-    /// `wght` do peso, `opsz` do tamanho (salvo `font-optical-sizing: none`)
+    /// `wght` do peso, `wdth` da largura (uma fonte pode nascer larga: a do
+    /// YouTube), `opsz` do tamanho (salvo `font-optical-sizing: none`)
     /// e os eixos de `font-variation-settings`, que têm a palavra final.
     fn face_for(&mut self, e: &Entry, px: f32) -> Option<u32> {
         let si = e.source as usize;
@@ -839,10 +849,11 @@ impl Registry {
         let explicit = font_settings::get(e.variations);
         let mut coords: Vec<(Tag, f32)> = Vec::with_capacity(var.axes.len());
         let mut is_default = true;
-        let (mut kw, mut ko) = (0u16, 0u16);
+        let (mut kw, mut ko, mut kd) = (0u16, 0u16, 0u16);
         for a in &var.axes {
             let mut v = match &a.tag {
                 b"wght" => Some(e.weight as f32),
+                b"wdth" => Some(e.stretch as f32 / 10.0),
                 b"opsz" if e.flags & FontFeatures::NO_OPTICAL_SIZING == 0 => {
                     Some(opsz_step(px) as f32)
                 }
@@ -864,6 +875,7 @@ impl Registry {
             match &a.tag {
                 b"wght" => kw = v as u16,
                 b"opsz" => ko = v as u16,
+                b"wdth" => kd = (v * 10.0).round() as u16,
                 _ => {}
             }
             if (v - a.default).abs() > 1e-3 {
@@ -874,7 +886,7 @@ impl Registry {
         if is_default {
             return Some(base);
         }
-        let key: InstanceKey = (kw, ko, e.variations);
+        let key: InstanceKey = (kw, ko, e.variations, kd);
         if let Some(&(_, f)) = var.instances.iter().find(|(k, _)| *k == key) {
             return Some(f);
         }
@@ -883,6 +895,7 @@ impl Registry {
             let near = var.instances.iter().min_by_key(|(k, _)| {
                 (k.0 as i32 - key.0 as i32).abs() * 4
                     + (k.1 as i32 - key.1 as i32).abs()
+                    + (k.3 as i32 - key.3 as i32).abs()
                     + if k.2 == key.2 { 0 } else { 1000 }
             });
             return near.map(|n| n.1).or(Some(base));
@@ -1494,7 +1507,7 @@ pub fn system_face_file(family: &str, bold: bool, italic: bool) -> Option<(Vec<u
         let mut d = FaceDescriptor::new(family::SYSTEM_UI);
         d.weight = (k.weight, k.weight);
         d.italic = k.italic;
-        d.rank(weight, italic && !math)
+        d.rank(weight, 1000, italic && !math)
     });
     faces
         .iter()
@@ -1675,7 +1688,7 @@ impl Fonts {
         let sys = r.known_sources(k);
         let best = sys.iter().copied().min_by_key(|&i| {
             let d = &r.sources[i as usize].desc;
-            d.rank(weight, italic)
+            d.rank(weight, 1000, italic)
         });
         let Some(best) = best else {
             return false;

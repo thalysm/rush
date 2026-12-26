@@ -7,6 +7,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast;
 use crate::lexer::{Atom, FastBuild};
@@ -273,7 +274,7 @@ pub(crate) struct EvalSite {
     pub(crate) argc: u32,
     /// Cadeia estática de ambientes no ponto da chamada: o código avaliado
     /// resolve os nomes do chamador por ela.
-    pub(crate) scope: Option<Rc<StaticScope>>,
+    pub(crate) scope: Option<Arc<StaticScope>>,
     /// `var`/funções do código avaliado vão para o objeto global (código
     /// global não estrito); senão ficam locais ao `eval`.
     pub(crate) var_global: bool,
@@ -373,7 +374,7 @@ pub(crate) enum ImportName {
 #[derive(Default, Debug)]
 pub(crate) struct ModuleInfo {
     /// Especificadores pedidos (sem repetição), na ordem do fonte.
-    pub(crate) requests: Vec<Rc<str>>,
+    pub(crate) requests: Vec<Arc<str>>,
     /// Ligações importadas: (pedido, nome). O índice é o de `GetImport`.
     pub(crate) imports: Vec<(u32, ImportName)>,
     /// (nome exportado, slot no ambiente do módulo).
@@ -571,12 +572,12 @@ pub(crate) struct StaticBinding {
 /// for compilada (sob demanda) depois.
 pub(crate) struct StaticScope {
     pub(crate) names: Vec<StaticBinding>,
-    pub(crate) parent: Option<Rc<StaticScope>>,
+    pub(crate) parent: Option<Arc<StaticScope>>,
     /// Ambiente de `with` (o slot 0 guarda o objeto; nomes são dinâmicos).
     pub(crate) is_with: bool,
     /// Posição de cada nome, montada na primeira busca: um pacote tem
     /// milhares no escopo de fora, e cada função interna procura neles.
-    pub(crate) index: OnceCell<HashMap<Atom, u32, FastBuild>>,
+    pub(crate) index: std::sync::OnceLock<HashMap<Atom, u32, FastBuild>>,
 }
 
 impl StaticScope {
@@ -596,10 +597,10 @@ impl StaticScope {
 /// Função ainda não necessariamente compilada.
 pub(crate) struct FuncInfo {
     /// AST da função; liberada (`None`) assim que compilada para bytecode.
-    pub(crate) ast: RefCell<Option<Rc<ast::Function>>>,
+    pub(crate) ast: RefCell<Option<Arc<ast::Function>>>,
     pub(crate) flags: ast::FnFlags,
     pub(crate) script: Rc<ScriptInfo>,
-    pub(crate) scope: Option<Rc<StaticScope>>,
+    pub(crate) scope: Option<Arc<StaticScope>>,
     pub(crate) name: Atom,
     /// `name` internado e fixo, criado na primeira closure: as closures da
     /// mesma função compartilham a string do `name`.
@@ -677,7 +678,7 @@ mod tests {
                 names: names.collect(),
                 parent: None,
                 is_with: false,
-                index: OnceCell::new(),
+                index: Default::default(),
             };
             for i in 0..n - 1 {
                 assert_eq!(s.find(&name(i)).map(|b| b.slot), Some(i), "{n}");

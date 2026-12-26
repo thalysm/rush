@@ -152,6 +152,12 @@ pub trait ResourceLoader: Send + Sync {
     fn compile_later(&self, key: &str, src: &str) {
         let _ = (key, src);
     }
+    /// Um script acaba de chegar da rede, na thread dela: apronta o código
+    /// antes que a página o receba, para o [`compiled`](Self::compiled)
+    /// responder na hora. O padrão não apronta.
+    fn prepare_code(&self, src: &str) {
+        let _ = src;
+    }
     /// Política de segurança (CSP) do documento que usa esta porta.
     fn policy(&self) -> Option<Arc<rush_csp::Policy>> {
         None
@@ -420,6 +426,14 @@ pub struct FontRequest {
     pub referrer: Option<String>,
 }
 
+/// Largura pedida, em décimos de porcento (0 = `normal`).
+fn wide(stretch: u16) -> u16 {
+    match stretch {
+        0 => 1000,
+        s => s,
+    }
+}
+
 impl FontRequest {
     /// O pedido de um `@font-face`, já com as URLs absolutas. `None`: nenhuma
     /// das origens dele serve aqui.
@@ -427,6 +441,7 @@ impl FontRequest {
         let source = best_source(&ff.src)?;
         let mut desc = FaceDescriptor::new(rush_gfx::family::id(&ff.family));
         desc.weight = ff.weight.unwrap_or((400, 400));
+        desc.stretch = ff.stretch;
         desc.italic = ff.italic;
         desc.ranges = rush_font::UnicodeRanges::new(ff.unicode_range.clone());
         desc.size_adjust = ff.size_adjust.unwrap_or(1.0);
@@ -482,7 +497,12 @@ pub fn matching_faces(
     let mut out = Vec::new();
     for fam in want.families.iter().copied().take_while(|&f| f != 0) {
         let of = faces.iter().enumerate().filter(|(_, f)| f.family == fam);
-        for i in rush_font::face::select(of.map(|(i, f)| (i, *f)), want.weight, want.italic) {
+        for i in rush_font::face::select(
+            of.map(|(i, f)| (i, *f)),
+            want.weight,
+            wide(want.features.stretch),
+            want.italic,
+        ) {
             if chars.any_in(faces[i].ranges.ranges()) && !out.contains(&i) {
                 out.push(i);
             }
@@ -974,7 +994,7 @@ impl Page {
         // Caracteres da página e combinações (famílias, peso, itálico) usadas
         // por elementos visíveis que têm texto.
         let mut chars = CharSet::new();
-        let mut used: HashSet<([u32; 4], u16, bool)> = HashSet::new();
+        let mut used: HashSet<([u32; 4], u16, u16, bool)> = HashSet::new();
         for n in doc.descendants(NodeId::ROOT) {
             let NodeData::Text(t) = doc.data(n) else {
                 continue;
@@ -996,7 +1016,12 @@ impl Page {
                     chars.insert(u);
                 }
             }
-            used.insert((s.families, s.font_weight, s.italic));
+            used.insert((
+                s.families,
+                s.font_weight,
+                wide(s.font_variants.stretch),
+                s.italic,
+            ));
         }
         // Controles de formulário mostram texto de atributos.
         for n in doc.descendants(NodeId::ROOT) {
@@ -1013,17 +1038,22 @@ impl Page {
             for v in [e.value(), e.attr("placeholder")].into_iter().flatten() {
                 v.chars().for_each(|c| chars.insert(c));
             }
-            used.insert((s.families, s.font_weight, s.italic));
+            used.insert((
+                s.families,
+                s.font_weight,
+                wide(s.font_variants.stretch),
+                s.italic,
+            ));
         }
         let mut wanted = vec![false; faces.len()];
-        for (families, weight, italic) in used {
+        for (families, weight, stretch, italic) in used {
             for fam in families.iter().copied().take_while(|&f| f != 0) {
                 let of_family = faces
                     .iter()
                     .enumerate()
                     .filter(|(_, f)| f.desc.family == fam)
                     .map(|(i, f)| (i, &f.desc));
-                for i in rush_font::face::select(of_family, weight, italic) {
+                for i in rush_font::face::select(of_family, weight, stretch, italic) {
                     if chars.any_in(faces[i].desc.ranges.ranges()) {
                         wanted[i] = true;
                     }

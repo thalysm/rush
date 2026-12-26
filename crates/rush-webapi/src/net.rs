@@ -70,6 +70,8 @@ struct Job {
     req: Request,
     loader: Arc<dyn ResourceLoader>,
     stream: bool,
+    /// Um script clássico: vale aprontar o código antes de entregá-lo.
+    classic: bool,
     encoding: &'static Encoding,
 }
 
@@ -253,6 +255,14 @@ fn run(out: &Out, turn: &Turn<String, Job>, job: Job) {
         let r = job.loader.request(&job.req);
         other = Some(match job.req.destination {
             Destination::Style => r.map(|r| whole_sheet(r, &job)),
+            Destination::Script if job.classic => {
+                if let Some(r) = r.as_ref().ok().filter(|r| r.ok()) {
+                    let page = Some(job.encoding);
+                    let src = rush_engine::decode_in(&r.body, &r.content_type(), page).0;
+                    job.loader.prepare_code(&src);
+                }
+                r
+            }
             _ => r,
         });
     }
@@ -309,12 +319,18 @@ impl Net {
 
     /// Começa a buscar (resposta inteira); devolve o id do pedido.
     pub fn start(&mut self, req: Request, prio: u8, loader: Arc<dyn ResourceLoader>) -> u32 {
-        self.enqueue(req, prio, loader, false)
+        self.enqueue(req, prio, loader, false, false)
+    }
+
+    /// Como [`Net::start`], para um script clássico: ele chega com o código
+    /// já compilado.
+    pub fn start_script(&mut self, req: Request, prio: u8, loader: Arc<dyn ResourceLoader>) -> u32 {
+        self.enqueue(req, prio, loader, false, true)
     }
 
     /// Começa a buscar entregando o corpo em fluxo ([`Part`]).
     pub fn start_stream(&mut self, req: Request, prio: u8, loader: Arc<dyn ResourceLoader>) -> u32 {
-        self.enqueue(req, prio, loader, true)
+        self.enqueue(req, prio, loader, true, false)
     }
 
     fn enqueue(
@@ -323,6 +339,7 @@ impl Net {
         prio: u8,
         loader: Arc<dyn ResourceLoader>,
         stream: bool,
+        classic: bool,
     ) -> u32 {
         let id = self.new_id();
         self.in_flight += 1;
@@ -368,6 +385,7 @@ impl Net {
             req,
             loader,
             stream,
+            classic,
             encoding: self.encoding,
         };
         self.crew.push(origin, prio, job);

@@ -37,7 +37,7 @@ pub mod value;
 #[allow(clippy::wrong_self_convention)]
 mod vm;
 
-pub use code_cache::{build_code, CodeStore};
+pub use code_cache::{build_code, store_key, CodeStore};
 pub use lexer::SyntaxError;
 pub use parser::{parse_module, parse_script};
 pub use value::{ObjRef, Value};

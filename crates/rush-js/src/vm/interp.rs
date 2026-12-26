@@ -301,9 +301,24 @@ impl Runtime {
                             continue;
                         }
                     }
+                    let from = match obj {
+                        Value::Object(o) => self.heap.obj(o).shape,
+                        _ => DICT_SHAPE,
+                    };
                     tri!(self.set_prop(obj, site.key, v, code.strict));
                     if let Value::Object(o) = obj {
-                        if let Some(ic) = self.ic_for_set(o, site.key) {
+                        let to = self.heap.obj(o).shape;
+                        if self.heap.added_by_set(from, site.key, to) {
+                            // Propriedade nova: o próximo objeto igual pula
+                            // a busca (`add_by_ic`).
+                            site.ic.set(crate::bytecode::Ic {
+                                shape: from,
+                                slot: 0,
+                                holder: IC_ADD,
+                                holder_shape: to,
+                                epoch: self.heap.epoch,
+                            });
+                        } else if let Some(ic) = self.ic_for_set(o, site.key) {
                             site.ic.set(ic);
                         }
                     }
@@ -2243,7 +2258,7 @@ impl Runtime {
     }
 }
 
-fn miss_trace_filter() -> Option<&'static str> {
+pub(super) fn miss_trace_filter() -> Option<&'static str> {
     static F: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     F.get_or_init(|| std::env::var("RUSH_JS_MISS").ok().filter(|s| !s.is_empty()))
         .as_deref()

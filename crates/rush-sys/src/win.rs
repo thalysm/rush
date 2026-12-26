@@ -69,8 +69,9 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
     GetExitCodeProcess, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcessToken,
-    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
-    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+    ResumeThread, SetPriorityClass, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED,
+    EXTENDED_STARTUPINFO_PRESENT, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
@@ -910,6 +911,16 @@ impl Child {
 
     pub fn cpu_time(&self) -> Option<Duration> {
         cpu_time_of(raw(&self.process))
+    }
+
+    pub fn set_front(&self, front: bool) {
+        let class = match front {
+            true => ABOVE_NORMAL_PRIORITY_CLASS,
+            false => NORMAL_PRIORITY_CLASS,
+        };
+        // SAFETY: handle do processo, com acesso total. Falhar só deixa a
+        // prioridade como estava.
+        unsafe { SetPriorityClass(raw(&self.process), class) };
     }
 
     pub fn kill(&self) {

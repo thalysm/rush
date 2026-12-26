@@ -732,10 +732,11 @@ fn refresh_styles(s: &mut State, ctx: &rush_style::StyleContext) {
                 c.sheets = rush_style::SheetSet::of(&s.sheets);
                 c.sheets_gen = s.sheets_gen;
                 f.extend(ch.forced);
-                if ch.removed {
-                    c.inv = rush_style::Invalidation::new(&s.sheets);
-                    c.inv.learn(doc);
-                } else if c.inv.extend(&ch.added) {
+                let learn = match ch.removed {
+                    true => c.inv.replace(&s.sheets, &ch.added),
+                    false => c.inv.extend(&ch.added),
+                };
+                if learn {
                     c.inv.learn(doc);
                 }
                 f

@@ -89,7 +89,7 @@ impl Hidden {
             let key = IndexKey::of(doc, author, &env);
             match memo.index.as_ref().filter(|ix| ix.key == key) {
                 Some(ix) => ix.clone(),
-                None => Arc::new(OwnedIndex::build(doc, author, &env)),
+                None => OwnedIndex::shared(doc, author, &env),
             }
         });
         let cascade = Cascade::with_index(doc, author, ctx, owned.clone());

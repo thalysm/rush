@@ -26,6 +26,8 @@ pub struct FontVariants {
     pub settings_extra: u16,
     /// `font-variation-settings`: id de `font_settings` (0 = `normal`).
     pub variations: u16,
+    /// `font-stretch` em décimos de porcento (0 = `normal`, 100%).
+    pub stretch: u16,
     /// `FontFeatures::NO_*` de `font-optical-sizing` e `font-synthesis`.
     pub flags: u8,
 }
@@ -43,6 +45,7 @@ impl FontVariants {
             mask: m,
             extra: self.settings_extra,
             variations: self.variations,
+            stretch: self.stretch,
             flags: self.flags,
         }
     }

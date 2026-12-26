@@ -6,7 +6,7 @@
 //! raras detectariam (o objetivo é executar o código real da web); erros que
 //! mudam o significado do programa são sempre recusados.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::lexer::{Lexer, SyntaxError, Tok, TplChunk, P};
@@ -908,7 +908,7 @@ impl<'s> Parser<'s> {
             default: None,
             namespace: None,
             named: Vec::new(),
-            source: Rc::from(Vec::new()),
+            source: Arc::from(Vec::new()),
         };
         if !matches!(self.lx.tok, Tok::Str { .. }) {
             let mut need_more = true;
@@ -1730,7 +1730,7 @@ impl<'s> Parser<'s> {
     fn key_fn_name(&self, key: &PropKey) -> Option<Atom> {
         match key {
             PropKey::Name(n) => Some(n.clone()),
-            PropKey::Private(n) => Some(Rc::from(format!("#{n}"))),
+            PropKey::Private(n) => Some(Arc::from(format!("#{n}"))),
             _ => None,
         }
     }
@@ -1943,7 +1943,7 @@ impl<'s> Parser<'s> {
             start,
             end: self.lx.prev_end as u32,
         };
-        Ok(Expr::new(start, ExprKind::Arrow(Rc::new(f))))
+        Ok(Expr::new(start, ExprKind::Arrow(Arc::new(f))))
     }
 
     // -------------------------------------------------------------- padrões
@@ -2138,7 +2138,7 @@ impl<'s> Parser<'s> {
         start: u32,
         is_async: bool,
         name_optional: bool,
-    ) -> PResult<Rc<Function>> {
+    ) -> PResult<Arc<Function>> {
         if is_async {
             self.bump()?;
         }
@@ -2174,7 +2174,7 @@ impl<'s> Parser<'s> {
         start: u32,
         name: Option<Atom>,
         mut flags: FnFlags,
-    ) -> PResult<Rc<Function>> {
+    ) -> PResult<Arc<Function>> {
         let saved = self.ctx;
         self.ctx.yield_kw = flags.is_generator;
         self.ctx.await_kw = flags.is_async;
@@ -2212,7 +2212,7 @@ impl<'s> Parser<'s> {
         flags.strict = strict;
         flags.simple_params =
             rest.is_none() && params.iter().all(|p| matches!(p, Pattern::Ident(..)));
-        Ok(Rc::new(Function {
+        Ok(Arc::new(Function {
             name,
             params,
             rest,
@@ -2225,7 +2225,7 @@ impl<'s> Parser<'s> {
 
     // -------------------------------------------------------------- classes
 
-    fn parse_class(&mut self, start: u32, name_required: bool) -> PResult<Rc<Class>> {
+    fn parse_class(&mut self, start: u32, name_required: bool) -> PResult<Arc<Class>> {
         self.bump()?; // `class`
         let saved_strict = self.ctx.strict;
         self.ctx.strict = true;
@@ -2234,7 +2234,7 @@ impl<'s> Parser<'s> {
         r
     }
 
-    fn parse_class_inner(&mut self, start: u32, name_required: bool) -> PResult<Rc<Class>> {
+    fn parse_class_inner(&mut self, start: u32, name_required: bool) -> PResult<Arc<Class>> {
         let name = if matches!(self.lx.tok, Tok::Ident { .. }) && !self.is_kw("extends") {
             Some(self.binding_ident()?)
         } else if name_required {
@@ -2264,7 +2264,7 @@ impl<'s> Parser<'s> {
                     let f = self.parse_static_block(mstart)?;
                     members.push(ClassMember {
                         is_static: true,
-                        key: PropKey::Name(Rc::from("")),
+                        key: PropKey::Name(Arc::from("")),
                         kind: ClassMemberKind::StaticBlock(f),
                     });
                     continue;
@@ -2344,7 +2344,7 @@ impl<'s> Parser<'s> {
                 let e = self.parse_assign(false);
                 self.ctx = saved;
                 let e = e?;
-                Some(Rc::new(Function {
+                Some(Arc::new(Function {
                     name: self.key_fn_name(&key),
                     params: Vec::new(),
                     rest: None,
@@ -2375,7 +2375,7 @@ impl<'s> Parser<'s> {
         }
         let end = self.lx.end as u32;
         self.bump()?; // `}`
-        Ok(Rc::new(Class {
+        Ok(Arc::new(Class {
             name,
             superclass,
             constructor,
@@ -2385,7 +2385,7 @@ impl<'s> Parser<'s> {
         }))
     }
 
-    fn parse_static_block(&mut self, start: u32) -> PResult<Rc<Function>> {
+    fn parse_static_block(&mut self, start: u32) -> PResult<Arc<Function>> {
         let saved = self.ctx;
         self.ctx.in_function = false; // `return` é proibido
         self.ctx.in_derived = false;
@@ -2394,7 +2394,7 @@ impl<'s> Parser<'s> {
         let r = self.parse_block();
         self.ctx = saved;
         let body = r?;
-        Ok(Rc::new(Function {
+        Ok(Arc::new(Function {
             name: None,
             params: Vec::new(),
             rest: None,

@@ -233,6 +233,8 @@ struct BlockKey {
     rtl: bool,
     /// Dentro de colunas: o bloco diz onde pode ser cortado.
     breaks: bool,
+    /// `line-clamp` que chega do bloco de fora ([`Lay::clamp_for`]).
+    clamp: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -630,6 +632,7 @@ pub fn layout_with_cache(
         last_text: 0,
         line_of: (NodeId::ROOT, 0, false),
         inside: None,
+        clamp: (0, NodeId::ROOT),
         stats: Stats::default(),
         floats: Vec::new(),
         asked: std::cell::Cell::new(f32::INFINITY),
@@ -1326,6 +1329,8 @@ struct Lay<'a> {
     line_of: (NodeId, u8, bool),
     /// Item de lista cujo marcador vai na primeira linha que ele tiver.
     inside: Option<NodeId>,
+    /// Linhas que o bloco em construção pode mostrar (0: todas).
+    clamp: (u32, NodeId),
     stats: Stats,
     /// Flutuantes do contexto de formatação de bloco atual (coordenadas da
     /// página); cada raiz de BFC começa uma lista nova.
@@ -2765,6 +2770,27 @@ impl<'a> Lay<'a> {
             .is_some_and(|s| s.inh().rtl)
     }
 
+    /// O `line-clamp` do bloco de fora vale para as linhas de `node`? Só
+    /// quando ele é tudo o que há lá dentro (`<h3><a>título</a></h3>`, com o
+    /// `<a>` em bloco): com mais de um filho, cada um teria a sua conta.
+    fn clamp_for(&self, node: NodeId, s: &ComputedStyle) -> u32 {
+        let (n, of) = self.clamp;
+        if n == 0 || s.display != Display::Block || self.doc.parent(node) != Some(of) {
+            return 0;
+        }
+        let blank = |c: NodeId| match self.doc.data(c) {
+            NodeData::Text(t) => t.trim().is_empty(),
+            NodeData::Element(_) => false,
+            _ => true,
+        };
+        let alone = self.doc.children(of).all(|c| c == node || blank(c));
+        if alone {
+            n
+        } else {
+            0
+        }
+    }
+
     /// Diagrama um elemento como caixa de bloco. `y` é o topo da border box;
     /// devolve a altura da border box.
     fn block_ex(&mut self, node: NodeId, x: f32, y: f32, cb_w: f32, force: Force) -> f32 {
@@ -2797,6 +2823,7 @@ impl<'a> Lay<'a> {
             alpha: self.alpha.to_bits(),
             fixed_mode: self.fixed_mode,
             breaks: self.break_log.is_some(),
+            clamp: self.clamp_for(node, s),
         };
         if !bfc {
             self.ask_floats(y);
@@ -2896,6 +2923,8 @@ impl<'a> Lay<'a> {
         let entry_kept = self.kept;
         let outer_asked = self.asked.replace(f32::INFINITY);
         let outer_base = self.base_acc.take();
+        let clamp = s.ext().line_clamp.map_or(bkey.clamp, |n| n.max(1));
+        let outer_clamp = std::mem::replace(&mut self.clamp, (clamp, node));
         let outer_ext = std::mem::replace(&mut self.line_ext, [f32::MIN; 2]);
         let (saved, box_key) = self.enter(node, s);
         let parent_cb_h = self.cb_h;
@@ -3214,6 +3243,7 @@ impl<'a> Lay<'a> {
         if dy != 0.0 {
             self.shift(content_mark, None, 0.0, dy);
         }
+        self.clamp = outer_clamp;
         let base = std::mem::replace(&mut self.base_acc, outer_base)
             .map(|(first, last)| (first - y + dy, last - y + dy));
 

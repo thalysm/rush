@@ -153,10 +153,10 @@ pub(crate) struct DebugSite {
     pub(crate) pos: u32,
     /// É um `debugger;`.
     pub(crate) statement: bool,
-    pub(crate) scope: Option<Rc<StaticScope>>,
+    pub(crate) scope: Option<std::sync::Arc<StaticScope>>,
 }
 
-fn chain_len(mut s: Option<&Rc<StaticScope>>) -> usize {
+fn chain_len(mut s: Option<&std::sync::Arc<StaticScope>>) -> usize {
     let mut n = 0;
     while let Some(x) = s {
         n += 1;
@@ -541,7 +541,7 @@ impl Runtime {
 
     /// Ambientes do quadro com os nomes de cada um, do mais interno para
     /// fora.
-    fn debug_chain(&self, frame: usize) -> Option<Vec<(Rc<StaticScope>, EnvRef)>> {
+    fn debug_chain(&self, frame: usize) -> Option<Vec<(std::sync::Arc<StaticScope>, EnvRef)>> {
         let i = self.frames.len().checked_sub(frame + 1)?;
         let f = &self.frames[i];
         let pc = if frame == 0 { self.pc } else { f.pc };
